@@ -46,7 +46,55 @@
     border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; display: none;
     line-height: 1.5; z-index: 4; color: var(--ink2); }
   #help b { color: var(--ink); }
+  /* browser_visond (a session with data/player.json): white background, dark lettering */
+  body.visond { --bg: #ffffff; --panel: #f4f5f6; --ink: #16191d; --ink2: #3f4650; --ink3: #7a828b;
+    --line: #d5d9de; --accent: #1f6fd0; }
+  body.visond #bar input, body.visond #bar select, body.visond #bar button { background: #ffffff; }
+  body.visond #hover { background: rgba(255,255,255,0.95); }
+  body.visond #box { background: rgba(0,0,0,0.06); }
+  body.visond #help { max-height: calc(100% - 90px); overflow-y: auto; }
+  /* The menu bar is one row in the original viewer and scrolls sideways when the window is too
+     narrow. Here it wraps onto more rows instead, and the plot and the panels start under it
+     (--barh is the bar's height, set in visond_mode.js). */
+  body.visond #bar { height: auto; min-height: 44px; flex-wrap: wrap; row-gap: 6px; padding: 6px 12px;
+    overflow: visible; }
+  body.visond #bar .sep { display: none; }
+  body.visond #stage { top: var(--barh, 44px); }
+  body.visond #help, body.visond #vsound { top: calc(var(--barh, 44px) + 8px); }
+  /* the video above the lanes (video_panel.js): the panel is the window's width, the video keeps its
+     shape inside it and the rest is the page's white */
+  #vid { position: absolute; left: 0; top: 0; object-fit: contain; background: #ffffff; display: none;
+    pointer-events: none; }
+  #vidnote { position: absolute; display: none; text-align: center; color: var(--ink2); pointer-events: none; }
+  #vsound { position: absolute; right: 12px; top: 52px; width: 360px; max-width: calc(100% - 24px); max-height: calc(100% - 90px);
+    overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 10px 14px; display: none; z-index: 4; color: var(--ink2); box-shadow: 0 4px 18px rgba(0,0,0,0.15); }
+  #vsound b { display: block; color: var(--ink); margin: 8px 0 3px; }
+  #vsound b:first-child { margin-top: 0; }
+  #vsound .vrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  #vsound .vrow span { flex: 0 0 138px; }
+  #vsound select, #vsound input[type=number] { flex: 1; min-width: 0; background: #fff; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: inherit; }
+  #vsound input[type=range] { flex: 1; }
+  #vnow { margin-top: 4px; font-size: 12px; }
+  /* a narrow window (a phone held upright; Matt, 2026-12-06): the view options sit behind a View button,
+     the title is left out, and the panels use the window's width. viewer.js (compactView) makes the plot's
+     margins smaller at the same width (COMPACT_PX). */
+  #vviewbtn { display: none; }
+  @media (max-width: 639px) {
+    body.visond #bar { column-gap: 8px; padding: 5px 8px; }
+    body.visond #title { display: none; }
+    body.visond #vviewbtn { display: inline-block; }
+    body.visond:not(.vopen) #bar .vmore { display: none !important; }
+    body.visond #vsound, body.visond #help { left: 8px; right: 8px; width: auto; max-width: none; }
+  }
 </style>
+<!-- the instrument player in vendor/ (used only by visond_player.js) names its parts like this -->
+<script type="importmap">
+{ "imports": { "spessasynth_core": "./vendor/spessasynth_core/index.js",
+               "fflate": "./vendor/fflate/browser.js",
+               "stb-vorbis": "./vendor/stb-vorbis/index.js" } }
+</script>
 </head>
 <body>
 <div id="bar">
@@ -169,9 +217,12 @@
   if (location.protocol === "http:" && /(^|\.)steinmetzlab\.net$/.test(location.hostname))
     location.replace("https://" + location.host + location.pathname + location.search + location.hash);
 </script>
+<script src="visond_mode.js"></script>
 <script src="raw_underlay.js"></script>
 <script src="sonify.js"></script>
+<script src="visond_player.js"></script>
 <script src="traces.js"></script>
+<script src="video_panel.js"></script>
 <script src="viewer.js"></script>
 </body>
 </html>

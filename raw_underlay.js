@@ -884,6 +884,8 @@ void main() {
   }
 
   return { load, draw, key, drawLegend, status, toHash, fromHash, test, checkDraw,
+           // a ViSoND session has no raw voltage: never look for the hosted data
+           disable() { off = true; },
            get available() { return !!man; }, get info() { return info; }, get settings() { return { ...R }; },
            get manifest() { return man; }, get displayManifest() { return dman; },
            get level() { return info.active && shown ? shown.id : null; }, get lastLoad() { return loadLast; },

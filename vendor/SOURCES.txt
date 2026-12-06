@@ -1,0 +1,7 @@
+Third-party libraries used by visond_player.js, copied unchanged from the npm registry on 2026-12-01.
+Each download matched the registry's sha512 checksum.
+
+spessasynth_lib 4.4.11  Apache-2.0  https://registry.npmjs.org/spessasynth_lib/-/spessasynth_lib-4.4.11.tgz
+spessasynth_core 4.4.13 Apache-2.0  https://registry.npmjs.org/spessasynth_core/-/spessasynth_core-4.4.13.tgz
+fflate 0.8.3            MIT         https://registry.npmjs.org/fflate/-/fflate-0.8.3.tgz
+stb-vorbis 0.0.8        Apache-2.0  https://registry.npmjs.org/stb-vorbis/-/stb-vorbis-0.0.8.tgz

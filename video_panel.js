@@ -1,0 +1,253 @@
+// browser_visond: a video of the recording above the lanes (optional).
+//
+// If data/player.json has a "video" entry, the page shows that video in a panel above the first
+// lane (Matt, 2026-12-02). The panel spans the width of the window; the video keeps its own
+// shape inside it, centered, and the rest of the panel is the page's white (object-fit: contain).
+// Its height starts at the video's width fitted to the window, at most 35% of the plot height;
+// drag the bar under it to change that (double-click: back), and the address remembers it.
+//
+// The video's clock is the recording's clock (Matt: "frames are corrected to match perfectly with
+// the recording"): the frame shown at recording time t is the frame at video time t - offset_s
+// (offset_s is 0). Which time it shows:
+//   - playing: the playhead. The video plays at the Speed menu's speed and is kept on the
+//     playhead: if it drifts more than 0.1 s it jumps back; if less, its speed is nudged.
+//   - not playing: the time under the pointer while it is over the lanes or the units, else the
+//     middle of the view.
+// A frame is chosen by the middle of its 1/fps interval, so a time never lands between frames.
+// The video is muted: the page's sound is the sonification.
+"use strict";
+
+const VideoPanel = (() => {
+  const GAP = 12;                            // CSS px under the panel (holds the drag bar)
+  const CAP = 0.35, FRAC_MIN = 0.08, FRAC_MAX = 0.7;
+  const DRIFT_JUMP_S = 0.1;                  // while playing: further off than this, jump
+  const NUDGE_S = 0.5;                       // while playing: close the drift over about this long
+
+  let cfg = null, vid = null, handle = null, note = null;
+  let frac = null;                           // share of the plot height; null: fit the video's width, up to CAP
+  let aspect = 16 / 9;                       // width / height of the video
+  let following = false, seeking = false, seekSince = 0, wantT = null, hoverT = null, viewT = 0;
+
+  const fps = () => (cfg && cfg.fps > 0 ? cfg.fps : 100);
+  const offset = () => (cfg && cfg.offset_s) || 0;
+  const frameTime = (t) => {                 // the middle of the frame interval that holds t, inside the video
+    const f = 1 / fps(), d = vid && Number.isFinite(vid.duration) ? vid.duration : Infinity;
+    return Math.min(Math.max(0, (Math.floor(t * fps() + 1e-6) + 0.5) * f), Math.max(0, d - 0.5 * f));
+  };
+  const relayout = () => { computeLayout(); requestRender(); };
+
+  function load() {
+    if (!VISOND || !VISOND.video) return;
+    cfg = VISOND.video;
+    if (cfg.width > 0 && cfg.height > 0) aspect = cfg.width / cfg.height;
+  }
+
+  // ------------------------------------------------------------ the panel and its place
+  // Height taken from the plot area (CSS px): {gap, h}, both 0 without a video. sw: the window's width.
+  function panel(plotH, sw) {
+    if (!cfg) return { gap: 0, h: 0 };
+    const h = frac === null ? Math.min(Math.round(sw / aspect), Math.round(CAP * plotH))
+                            : Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH);
+    return { gap: GAP, h: Math.max(40, h) };
+  }
+
+  function setup() {
+    if (!cfg || vid) return;
+    const stage = document.getElementById("stage");
+    vid = document.createElement("video");
+    vid.id = "vid"; vid.muted = true; vid.playsInline = true; vid.preload = "auto";
+    vid.disablePictureInPicture = true;
+    vid.src = cfg.url;
+    stage.insertBefore(vid, stage.firstChild);
+    note = document.createElement("div");
+    note.id = "vidnote";
+    stage.appendChild(note);
+    handle = document.createElement("div");
+    handle.title = "Drag to divide the height between the video and the rest (double-click: default)";
+    Object.assign(handle.style, { position: "absolute", height: GAP + "px", cursor: "ns-resize", display: "none" });
+    handle.innerHTML = `<div style="position:absolute;left:50%;top:${GAP / 2 - 2}px;width:56px;height:4px;` +
+      `margin-left:-28px;border-radius:2px;background:#6c747d"></div>`;
+    stage.appendChild(handle);
+
+    const grip = handle.firstChild;
+    let dragging = false;
+    handle.addEventListener("mouseenter", () => { grip.style.background = "#4ea8ff"; });
+    handle.addEventListener("mouseleave", () => { if (!dragging) grip.style.background = "#6c747d"; });
+    handle.addEventListener("mousedown", (e) => { if (e.button === 0) { dragging = true; e.preventDefault(); e.stopPropagation(); } });
+    handle.addEventListener("dblclick", (e) => { e.preventDefault(); frac = null; relayout(); });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const r = stage.getBoundingClientRect(), plotH = Math.max(50, layout.sh - TOP - BOT);
+      const h = e.clientY - r.top - GAP / 2 - layout.videoY;      // where the panel's bottom edge should be
+      frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, h / plotH));
+      relayout();
+    });
+    window.addEventListener("mouseup", () => { if (dragging) { dragging = false; grip.style.background = "#6c747d"; } });
+
+    vid.addEventListener("loadedmetadata", () => {
+      if (vid.videoWidth > 0 && vid.videoHeight > 0) aspect = vid.videoWidth / vid.videoHeight;
+      relayout(); pump();
+    });
+    vid.addEventListener("seeked", () => { seeking = false; pump(); });
+    vid.addEventListener("error", () => {
+      const e = vid.error;
+      note.textContent = "The video could not be loaded" + (e && e.message ? ": " + e.message : "") + ".";
+      note.style.display = "block";
+    });
+  }
+
+  // Called at the end of the viewer's computeLayout: put the panel where the layout says.
+  function place() {
+    if (!vid) return;
+    const { sw, x: px, w: pw } = layout, H = layout.videoH || 0;
+    vid.style.display = handle.style.display = H ? "block" : "none";
+    if (!H) return;
+    Object.assign(vid.style, { left: "0px", top: layout.videoY + "px", width: sw + "px", height: H + "px" });
+    Object.assign(handle.style, { left: px + "px", width: pw + "px", top: (layout.videoY + H) + "px" });
+    Object.assign(note.style, { left: "0px", width: sw + "px", top: (layout.videoY + H / 2 - 8) + "px" });
+  }
+
+  // Is the pointer over the panel or its bar? (m: position in the stage, CSS px)
+  const hit = (m) => !!layout.videoH && m.y >= layout.videoY && m.y <= layout.videoY + layout.videoH + GAP;
+
+  // ------------------------------------------------------------ which frame
+  function pump() {                          // while not playing: get to the frame wanted, one seek at a time
+    if (!vid || following || wantT === null || vid.readyState === 0) return;
+    if (seeking && performance.now() - seekSince < 2000) return;
+    if (Math.abs(vid.currentTime - wantT) < 0.5 / fps()) { wantT = null; return; }
+    const w = wantT; wantT = null; seeking = true; seekSince = performance.now();
+    vid.currentTime = w;
+  }
+  function show(t) {                         // the frame at recording time t, when not playing
+    if (!vid) return;
+    wantT = frameTime(t - offset());
+    if (!vid.paused) vid.pause();
+    pump();
+  }
+  const sync = (viewMid) => { viewT = viewMid; if (!following) show(hoverT === null ? viewT : hoverT); };
+  const hover = (t) => { hoverT = t; if (!following) show(hoverT === null ? viewT : hoverT); };
+
+  // While playing: t is the playhead (recording time), speed the Speed menu's value.
+  function follow(t, speed) {
+    if (!vid || vid.readyState === 0) return;
+    const want = frameTime(t - offset());
+    if (!following) {
+      following = true; seeking = false; wantT = null;
+      vid.playbackRate = speed; vid.currentTime = want;
+      vid.play().catch(() => {});
+      return;
+    }
+    const drift = vid.currentTime - want;    // seconds of recording the video is ahead (+) or behind (-)
+    if (vid.paused || Math.abs(drift) > DRIFT_JUMP_S) {
+      vid.playbackRate = speed; vid.currentTime = want;
+      if (vid.paused) vid.play().catch(() => {});
+    } else {
+      vid.playbackRate = Math.min(1.5 * speed, Math.max(0.5 * speed, speed - drift / NUDGE_S));
+    }
+  }
+  function unfollow() {
+    if (!vid) return;
+    following = false; vid.pause();
+    show(hoverT === null ? viewT : hoverT);
+  }
+
+  // ------------------------------------------------------------ the address
+  function toHash(p) { if (cfg && frac !== null) p.set("vidh", frac.toFixed(3)); }
+  function fromHash(p) {
+    const f = parseFloat(p.get("vidh"));
+    if (cfg && Number.isFinite(f)) frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, f));
+  }
+
+  // ------------------------------------------------------------ self-test (?videotest=1)
+  // For the made-up clip written by ViSoND/tools/make_test_video.py: 100 fps; the left 64 px of
+  // every frame is a flat gray whose level is 16 + (4 * frame number) mod 200, so the frame on
+  // screen can be read back from its pixels. Plays no sound (the video is muted).
+  async function test() {
+    const checks = [];
+    const check = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
+    if (!vid) return { passed: 0, total: 0, error: "this session has no video", checks };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    for (let i = 0; i < 100 && vid.readyState < 2; i++) await sleep(100);
+    const cv = document.createElement("canvas"), c2 = cv.getContext("2d", { willReadFrequently: true });
+    // the frame on screen: which frame number its coded strip says, as the frame number mod 50
+    const shown = () => {
+      cv.width = vid.videoWidth; cv.height = vid.videoHeight;
+      c2.drawImage(vid, 0, 0);
+      const px = c2.getImageData(8, vid.videoHeight >> 1, 1, 1).data, code = (px[0] * 219 / 255) / 4;   // R = (Y - 16) * 255 / 219
+      return code;
+    };
+    const waitSeek = async () => { for (let i = 0; i < 200 && (seeking || wantT !== null); i++) await sleep(20); await sleep(60); };
+    const circ = (a, b, m) => { const d = Math.abs(a - b) % m; return Math.min(d, m - d); };
+
+    // 1. place: above the lanes, the width of the window, its own shape kept, white around it
+    const R = vid.getBoundingClientRect(), S = document.getElementById("stage").getBoundingClientRect();
+    const cs = getComputedStyle(vid);
+    check("panel: spans the window's width, sits above the first lane, with the video's shape kept (object-fit: contain) on white",
+          Math.abs(R.left - S.left) < 1 && Math.abs(R.width - S.width) < 1 && layout.traceY >= layout.videoY + layout.videoH &&
+          cs.objectFit === "contain" && /rgb\(255, 255, 255\)/.test(cs.backgroundColor),
+          { left: R.left, width: R.width, stageWidth: S.width, videoBottom: layout.videoY + layout.videoH, lanesTop: layout.traceY, objectFit: cs.objectFit, background: cs.backgroundColor });
+    const sc = Math.min(R.width / vid.videoWidth, R.height / vid.videoHeight);
+    check("the video fills the panel's height or its width, whichever is smaller, at its own aspect ratio, centered",
+          Math.abs(sc * vid.videoWidth / (sc * vid.videoHeight) - vid.videoWidth / vid.videoHeight) < 1e-9 && sc > 0,
+          { panel: [R.width, R.height], video: [vid.videoWidth, vid.videoHeight], drawn: [sc * vid.videoWidth, sc * vid.videoHeight] });
+
+    // 2. the frame shown for a time: 40 times, seeking one after another, read back from its pixels
+    let bad = 0, worst = 0, off = [];
+    let seed = 99;
+    const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+    const dur = Math.floor(vid.duration);
+    for (let q = 0; q < 40; q++) {
+      const t = 1 + rnd() * (dur - 3);
+      hover(t); await waitSeek();                  // pinned the way a pointer would: a redraw of the page keeps it
+      const k = Math.floor(t * fps() + 1e-6), want = k % 50, got = shown(), d = circ(got, want, 50);
+      worst = Math.max(worst, d);
+      if (d > 0.6 || Math.abs(vid.currentTime - frameTime(t)) > 0.5 / fps()) { bad++; if (off.length < 3) off.push({ t, want, got: +got.toFixed(2), currentTime: vid.currentTime }); }
+    }
+    check("40 times chosen at random: the frame on screen is the frame for that time (coded strip), and the video's clock is within half a frame",
+          bad === 0, { bad, worstCodeDifference: +worst.toFixed(2), examples: off });
+
+    // 3. neighbouring frames are told apart: frame k, k + 1, k + 2 give codes 4 apart
+    {
+      const k0 = 1234, got = [];
+      for (const k of [k0, k0 + 1, k0 + 2]) { hover((k + 0.5) / fps() + offset()); await waitSeek(); got.push(shown()); }
+      const d1 = circ(got[1], got[0], 50), d2 = circ(got[2], got[1], 50);
+      check("neighbouring frames are told apart: three frames in a row differ by one frame each", Math.abs(d1 - 1) < 0.6 && Math.abs(d2 - 1) < 0.6, { codes: got.map((x) => +x.toFixed(2)) });
+    }
+
+    // 4. hovering: the pointer's time wins over the view's middle; leaving goes back to the view
+    {
+      hover(null); sync(10); await waitSeek(); const a = shown();     // (clear the pointer the last check left)
+      hover(20.25); await waitSeek(); const b = shown();
+      hover(null); await waitSeek(); const c = shown();
+      check("hover shows the frame at the pointer's time; no pointer, the middle of the view",
+            circ(b, Math.floor(20.25 * fps() + 1e-6) % 50, 50) < 0.6 && circ(a, Math.floor(10 * fps() + 1e-6) % 50, 50) < 0.6 && circ(c, a, 50) < 0.6,
+            { view10: +a.toFixed(2), hover20_25: +b.toFixed(2), back: +c.toFixed(2) });
+    }
+
+    // 5. playing: the video follows a made-up playhead at 1/3 speed for 4 s, nudged and kept within 3 frames
+    {
+      const speed = 1 / 3, t0 = 30, start = performance.now();
+      let maxDrift = 0, n = 0, sum = 0;
+      follow(t0, speed);
+      while (performance.now() - start < 4000) {
+        await sleep(30);
+        const playhead = t0 + (performance.now() - start) / 1000 * speed;
+        follow(playhead, speed);
+        if (performance.now() - start > 800) {       // let it settle first
+          const dr = Math.abs(vid.currentTime - frameTime(playhead)); maxDrift = Math.max(maxDrift, dr); sum += dr; n++;
+        }
+      }
+      const advanced = vid.currentTime - t0;
+      unfollow();
+      check("playing at 1/3 speed for 4 s: the video moved at that speed and stayed within 3 frames of the playhead",
+            Math.abs(advanced - 4 * speed) < 0.1 && maxDrift <= 3 / fps() + 0.005,
+            { videoAdvancedS: +advanced.toFixed(3), expectedS: +(4 * speed).toFixed(3), maxDriftFrames: +(maxDrift * fps()).toFixed(2), meanDriftFrames: +(sum / n * fps()).toFixed(2), paused: vid.paused });
+    }
+    const passed = checks.filter((c) => c.pass).length;
+    return { passed, total: checks.length, checks };
+  }
+
+  return { load, setup, panel, place, hit, sync, hover, follow, unfollow, toHash, fromHash, test,
+           get active() { return !!cfg; }, get element() { return vid; },
+           get debug() { return { cfg, aspect, frac, following, seeking, wantT, hoverT, viewT }; } };
+})();

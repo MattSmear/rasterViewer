@@ -15,10 +15,46 @@
 //     visible at any zoom. The mean, minimum and maximum of a column are exact (no sample is
 //     skipped or counted twice): see aggregate().
 //
+// A trace of "kind": "blocks" in traces.json is a recording too long to hold in the page, such as
+// 3 hours of audio at 30 kHz (webview.py write_audio_trace). Its "file" lists, for each block of
+// "block" samples, the smallest, the largest and the sum; "raw_file" holds every sample as 16-bit
+// numbers, and the page fetches a piece of it by byte range only when the view is narrow enough to
+// show single samples (at most RAW_MAX_SAMPLES in view). It is drawn the same way as any trace
+// (mean as the line, smallest to largest as the band) from the samples when they are at hand, and
+// otherwise from the blocks, each block counted in exactly one screen column (a column's edges
+// are moved to the nearest block edge: less than one block of samples, 32, in a column of hundreds).
+//
+// A trace of "kind": "spectrogram" is a picture of the sound over time (webview.py write_spectrogram):
+// "levels" lists files of bytes, frame after frame, each frame its "n_bins" frequencies from 0 up; level 0
+// is every frame (the sound's spectrum, "hop" samples after the last), each coarser level the average
+// power of "pool" frames of the one below. A byte is a level in dB, evenly from store[0] (byte 0) to
+// store[1] (byte 255). The page fetches pieces of the level files by byte range, picks the coarsest
+// level whose frames are no longer than a screen column, and shows in each column, at each frequency,
+// the average power of the frames in it (each frame in exactly one column, the column's edges moved to
+// frame edges), in dB, in the colors of ropa from db[0] (white) to db[1] (yellow), cut at both ends.
+// The average of power, not the largest value: the largest of hundreds of quiet frames is already loud.
+//
+// A host that cannot serve byte ranges, or limits the size of a file (GitHub Pages: 100 MB), is given the
+// same data cut into files: an entry of traces.json may list "parts" (a file cut in pieces, joined in
+// order), a trace of blocks may give "raw_pieces" (an address with {n} for the number of a piece of the
+// raw file, "raw_pad" digits; with "raw_codec": "flac" each piece is a FLAC file, decoded here to the
+// exact samples), and each level of a spectrogram "pieces" and "pad" in the same way. A piece is then
+// fetched whole. An address starting with / or http is used as it is, any other is
+// taken from the data folder.
+//
 // Right-click a lane to hide it; traces that are not shown are listed at the bottom left, click
 // one to show it. A trace listed with "show": false in traces.json starts out not shown.
 // Drag the bar between the raster and the traces to divide the height between them.
-// ?tracetest=1 runs a self-test.
+// ?tracetest=1 runs a self-test; ?audiotest=1 one for a trace of blocks (below), on the page's own audio.
+//
+// A ViSoND session (data/player.json, see visond_mode.js) changes two things:
+//   - the panel sits ABOVE the raster, so the page reads, from the top: breathing, sniff
+//     inhalations, units;
+//   - after the traces of traces.json it adds a lane of the sniff inhalations, drawn from the
+//     same list the player sounds (VISOND.sniff): one mark per inhalation, at its time, in the
+//     row of its sniff-rate bin (the fastest sniffing on top). It is the sniff track of the
+//     midimatrix as a piano roll. A mark means at least one inhalation of that bin in that
+//     screen column; zoomed in, each mark is one inhalation.
 "use strict";
 
 const Traces = (() => {
@@ -27,6 +63,7 @@ const Traces = (() => {
   const MIN_LANE = 10;       // CSS px: the least height of a lane
   const F = 4;               // each pyramid level summarizes F entries of the level below
   const FRAC_DEFAULT = 0.25, FRAC_MIN = 0.04, FRAC_MAX = 0.8;
+  const fracDefault = () => (VISOND ? 0.3 : FRAC_DEFAULT);   // two lanes above the raster need more room
   const POS = "40,210,90", NEG = "245,60,50", SHADE_MAX = 0.95;
   const FILE = "traces.json", FORMAT = "rasterViewer-traces-1";
 
@@ -34,14 +71,16 @@ const Traces = (() => {
   let frac = FRAC_DEFAULT;   // share of the plot height given to the trace panel
   let cv = null, g = null, handle = null, chips = null;
   let hoverX = null;         // pointer x over the panel (CSS px in the stage), or null
+  let hoverY = null;         // pointer y over the panel (CSS px from its top), or null
   let loadError = null;
 
   // ------------------------------------------------------------ data
   // levels[0] is the samples themselves; entry j of level k summarizes samples
   // [j * F^k, (j + 1) * F^k): smallest, largest, sum and number of the non-missing ones.
-  function buildPyramid(v) {
-    const levels = [{ n: v.length }];
-    let n = v.length, prev = null;
+  // base: for a trace of blocks, the blocks themselves ({ n, mn, mx, sum, cnt }) in place of samples.
+  function buildPyramid(v, base) {
+    const levels = [base || { n: v.length }];
+    let n = levels[0].n, prev = base || null;
     while (n > F) {
       const m = Math.ceil(n / F);
       const mn = new Float32Array(m).fill(Infinity), mx = new Float32Array(m).fill(-Infinity);
@@ -66,12 +105,13 @@ const Traces = (() => {
 
   // Smallest, largest, sum and count of the non-missing samples with index in [ia, ib).
   // Exact: the range is split into whole pyramid entries, at most 2 (F - 1) per level.
+  // For a trace of blocks (no samples, tr.v is null) the indexes are those of blocks.
   function aggregate(tr, ia, ib, o = {}) {
     const v = tr.v, lv = tr.levels, top = lv.length - 1;
-    let lo = Math.max(0, ia), hi = Math.min(tr.n, ib), k = 0;
+    let lo = Math.max(0, ia), hi = Math.min(lv[0].n, ib), k = 0;
     let mn = Infinity, mx = -Infinity, sum = 0, cnt = 0;
     const take = (i) => {
-      if (k === 0) {
+      if (k === 0 && v) {
         const x = v[i];
         if (x === x) { if (x < mn) mn = x; if (x > mx) mx = x; sum += x; cnt++; }
       } else {
@@ -97,10 +137,298 @@ const Traces = (() => {
     let ylim = Array.isArray(d.ylim) && d.ylim[1] > d.ylim[0] ? d.ylim.slice(0, 2) : null;
     if (!ylim) ylim = lo < hi ? [Math.min(lo, 0), Math.max(hi, 0)] : [-1, 1];
     return { name: d.name, label: d.label || d.name, unit: d.unit || "", t0: d.t0, dt: d.dt, n: d.n,
-             ylim, v, levels: buildPyramid(v), hidden: d.show === false, rect: null, info: d };
+             ylim, v, levels: buildPyramid(v), hidden: d.show === false, rect: null, info: d,
+             // a ViSoND session: a plain line on white (the self-test's own traces keep the original look)
+             style: VISOND ? VisondMode.TRACE_STYLE : null, shade: !VISOND,
+             // a ViSoND session draws no numbers on a trace's axis (Matt, 2026-12-02)
+             axis: !VISOND };
+  }
+
+  // ------------------------------------------------------------ a trace of blocks (see the top of this file)
+  const RAW_MAX_SAMPLES = 1 << 19;       // a view with more samples than this is drawn from the blocks
+  const RAW_KEEP = 64;                   // pieces of the raw file kept in memory (the least recently used go)
+
+  // d: the entry of traces.json; buf: the contents of its block file (smallest and largest, 16-bit
+  // numbers, then the sums, 32-bit, one of each per block).
+  function makeBlocksTrace(d, buf) {
+    const nb = d.n_blocks, B = d.block;
+    if (!(nb > 0) || !(B >= 1 && B <= 255) || buf.byteLength !== nb * 8 || Math.ceil(d.n / B) !== nb)
+      throw new Error(`trace ${d.name}: its block file does not match its list`);
+    if (!(d.dt > 0) || !Number.isFinite(d.t0) || !Array.isArray(d.ylim) || !(d.ylim[1] > d.ylim[0]))
+      throw new Error(`trace ${d.name}: bad t0, dt or ylim`);
+    const base = { n: nb, mn: new Int16Array(buf, 0, nb), mx: new Int16Array(buf, 2 * nb, nb),
+                   sum: new Int32Array(buf, 4 * nb, nb), cnt: new Uint8Array(nb).fill(B) };
+    base.cnt[nb - 1] = d.n - B * (nb - 1);
+    return { name: d.name, label: d.label || d.name, unit: d.unit || "", t0: d.t0, dt: d.dt, n: d.n,
+             ylim: d.ylim.slice(0, 2), v: null, blocks: base, B, levels: buildPyramid(null, base),
+             raw: { url: d.raw_file ? DATA + d.raw_file : null, pieces: d.raw_pieces || null, pad: d.raw_pad || 0, codec: d.raw_codec || null, fs: Math.round(1 / d.dt), C: d.chunk, cache: new Map(), pending: new Set(), failed: null },
+             hidden: d.show === false, rect: null, info: d,
+             style: VISOND ? VisondMode.TRACE_STYLE : null, shade: !VISOND, axis: !VISOND };
+  }
+
+  // A FLAC file of n 16-bit samples at fs Hz, decoded to the samples themselves. An offline context made
+  // at the file's own rate does not resample (an ordinary context would, to its own rate), and FLAC is
+  // lossless; but how a browser turns a 16-bit number into a float differs (Chrome divides a positive one by
+  // 32767 and a negative one by 32768), so the numbers are turned back by each rule in turn and kept only if
+  // the smallest, the largest and the sum of every block of the piece equal the block file's, which was made
+  // from the samples before they were encoded. A piece no rule satisfies is an error, never a wrong number.
+  const FLAC_RULES = [(f) => (f < 0 ? Math.round(f * 32768) : Math.round(f * 32767)), (f) => Math.round(f * 32768)];
+  async function decodeFlac(buf, n, fs, what, tr, c) {
+    let b;
+    try { b = await new OfflineAudioContext(1, n, fs).decodeAudioData(buf); }
+    catch (err) { throw new Error(`${what}: this browser could not decode it (${err.message || err})`); }
+    if (b.sampleRate !== fs || b.length !== n) throw new Error(`${what}: decoded to ${b.length} samples at ${b.sampleRate} Hz, wanted ${n} at ${fs}`);
+    const f = b.getChannelData(0), B = tr.B, bl = tr.blocks, j0 = c * tr.raw.C / B;
+    const order = tr.raw.rule === undefined ? FLAC_RULES.map((_, i) => i) : [tr.raw.rule, ...FLAC_RULES.map((_, i) => i).filter((i) => i !== tr.raw.rule)];
+    for (const r of order) {
+      const out = new Int16Array(n), rule = FLAC_RULES[r];
+      for (let i = 0; i < n; i++) out[i] = rule(f[i]);
+      let ok = true;
+      for (let j = 0; j * B < n && ok; j++) {
+        let mn = 32767, mx = -32768, sum = 0;
+        for (let i = j * B, e = Math.min(n, i + B); i < e; i++) { const v = out[i]; if (v < mn) mn = v; if (v > mx) mx = v; sum += v; }
+        ok = mn === bl.mn[j0 + j] && mx === bl.mx[j0 + j] && sum === bl.sum[j0 + j];
+      }
+      if (ok) { tr.raw.rule = r; return out; }
+    }
+    throw new Error(`${what}: the decoded samples do not match the audio's summary`);
+  }
+
+  // The samples [ia, ib) of a trace of blocks as an Int16Array, or null while a piece of the raw file
+  // they lie in has not arrived (it is asked for, and the panel is drawn again when it comes).
+  function rawWindow(tr, ia, ib) {
+    const R = tr.raw, C = R.C, c0 = Math.floor(ia / C), c1 = Math.floor((ib - 1) / C);
+    let missing = false;
+    for (let c = c0; c <= c1; c++) {
+      const piece = R.cache.get(c);
+      if (piece) { R.cache.delete(c); R.cache.set(c, piece); }      // most recently used last
+      else { missing = true; requestPiece(tr, c); }
+    }
+    if (missing) return null;
+    const w = new Int16Array(ib - ia);
+    for (let c = c0; c <= c1; c++) {
+      const a = Math.max(ia, c * C), b = Math.min(ib, (c + 1) * C);
+      w.set(R.cache.get(c).subarray(a - c * C, b - c * C), a - ia);
+    }
+    return w;
+  }
+
+  async function requestPiece(tr, c) {
+    const R = tr.raw;
+    if (R.pending.has(c) || R.failed) return;
+    R.pending.add(c);
+    try {
+      const a = c * R.C * 2, b = Math.min(tr.n, (c + 1) * R.C) * 2 - 1;
+      const url = R.pieces ? pieceUrl(R.pieces, c, R.pad) : R.url;
+      // a file of its own for each piece, or one file and a byte range of it
+      const resp = R.pieces ? await fetch(url) : await fetch(url, { headers: { Range: `bytes=${a}-${b}` } });
+      if (resp.status !== 206 && resp.status !== 200) throw new Error(`${url}: HTTP ${resp.status}`);
+      let buf = await resp.arrayBuffer();
+      if (R.codec === "flac") {
+        R.cache.set(c, await decodeFlac(buf, (b - a + 1) / 2, R.fs, url, tr, c));
+      } else {
+        if (resp.status === 200 && !R.pieces) buf = buf.slice(a, b + 1);          // a server that ignores ranges sent it all
+        if (buf.byteLength !== b - a + 1) throw new Error(`${url}: ${buf.byteLength} bytes, wanted ${b - a + 1}`);
+        R.cache.set(c, new Int16Array(buf));
+      }
+      while (R.cache.size > RAW_KEEP) R.cache.delete(R.cache.keys().next().value);
+    } catch (err) {
+      R.failed = err.message; console.error("audio samples not loaded:", err);
+    } finally {
+      R.pending.delete(c);
+    }
+    draw();
+  }
+
+  // ------------------------------------------------------------ a spectrogram lane (see the top of this file)
+  const SPEC_KEEP = 96;                  // pieces kept in memory (the least recently used go)
+
+  // The colors of ropa, 256 of them from low to high, as RGBA bytes (read when first drawn: meta.json
+  // may not have arrived yet when the lane is made). A session exported without ropa gets gray.
+  function specLut() {
+    const lut = new Uint8ClampedArray(256 * 4), cm = meta.colormaps && (meta.colormaps.ropa || meta.colormaps.grayscale);
+    for (let i = 0; i < 256; i++) {
+      lut[4 * i] = cm ? cm[3 * i] : i; lut[4 * i + 1] = cm ? cm[3 * i + 1] : i; lut[4 * i + 2] = cm ? cm[3 * i + 2] : i; lut[4 * i + 3] = 255;
+    }
+    return lut;
+  }
+
+  function makeSpecTrace(d) {
+    if (!(d.n_bins > 1) || !Array.isArray(d.levels) || !d.levels.length || !(d.piece >= 1) || !Array.isArray(d.db) || !(d.db[1] > d.db[0]))
+      throw new Error(`trace ${d.name}: its list is incomplete`);
+    return { name: d.name, label: d.label || d.name, unit: d.unit || "", spec: true, t0: d.t0, dt: d.dt, n: d.n,
+             ylim: Array.isArray(d.ylim) ? d.ylim.slice(0, 2) : [0, d.n_bins * d.bin_hz / 2000], v: null,
+             nb: d.n_bins, binHz: d.bin_hz, piece: d.piece, pool_: d.pool || 8, levels: d.levels, db: d.db,
+             store: Array.isArray(d.store) ? d.store : d.db, lut: null, pow: null, idx1: null,
+             cache: new Map(), pending: new Set(), failed: null, shown: null, key: null,
+             hidden: d.show === false, rect: null, info: d,
+             style: VISOND ? VisondMode.TRACE_STYLE : null, axis: true };
+  }
+
+  // Frames [p * piece, (p + 1) * piece) of level k as a Uint8Array, or null while they have not arrived
+  // (they are asked for, and the panel is drawn again when they come).
+  function specPiece(tr, k, p) {
+    const key = k * 1e6 + p, hit = tr.cache.get(key);
+    if (hit) { tr.cache.delete(key); tr.cache.set(key, hit); return hit; }
+    requestSpecPiece(tr, k, p);
+    return null;
+  }
+
+  async function requestSpecPiece(tr, k, p) {
+    const key = k * 1e6 + p;
+    if (tr.pending.has(key) || tr.failed) return;
+    tr.pending.add(key);
+    try {
+      const L = tr.levels[k], a = p * tr.piece * tr.nb, b = Math.min(L.frames, (p + 1) * tr.piece) * tr.nb - 1;
+      const url = L.pieces ? pieceUrl(L.pieces, p, L.pad) : DATA + L.file;
+      const resp = L.pieces ? await fetch(url) : await fetch(url, { headers: { Range: `bytes=${a}-${b}` } });
+      if (resp.status !== 206 && resp.status !== 200) throw new Error(`${url}: HTTP ${resp.status}`);
+      let buf = await resp.arrayBuffer();
+      if (resp.status === 200 && !L.pieces) buf = buf.slice(a, b + 1);          // a server that ignores ranges sent it all
+      if (buf.byteLength !== b - a + 1) throw new Error(`${url}: ${buf.byteLength} bytes, wanted ${b - a + 1}`);
+      tr.cache.set(key, new Uint8Array(buf)); tr.key = null;
+      while (tr.cache.size > SPEC_KEEP) tr.cache.delete(tr.cache.keys().next().value);
+    } catch (err) {
+      tr.failed = err.message; console.error("spectrogram not loaded:", err);
+    } finally {
+      tr.pending.delete(key);
+    }
+    draw();
+  }
+
+  // The level a view uses: the coarsest whose frames are no longer than a device column (level 0 if
+  // even its frames are longer).
+  function specLevel(tr, perCol) {
+    let k = 0;
+    while (k + 1 < tr.levels.length && tr.levels[k + 1].hop <= perCol) k++;
+    return k;
+  }
+
+  // For a byte: its power, and its color index (0 to 255 over db[0] to db[1], cut) for a column of one frame.
+  function specTables(tr) {
+    const [s0, s1] = tr.store, [c0, c1] = tr.db;
+    tr.pow = new Float64Array(256); tr.idx1 = new Uint8Array(256);
+    for (let v = 0; v < 256; v++) {
+      const dB = s0 + v / 255 * (s1 - s0);
+      tr.pow[v] = Math.pow(10, dB / 10);
+      tr.idx1[v] = Math.round(255 * Math.min(1, Math.max(0, (dB - c0) / (c1 - c0))));
+    }
+  }
+
+  // The columns of the lane R: for each device column, at each frequency, the average power of the frames
+  // in it, as a color index (0 to 255 over db[0] to db[1]). img[c * nb + b]; missing counts the frames whose
+  // piece has not arrived (left out for now).
+  function specColumns(tr, R, vw) {
+    if (!tr.pow) specTables(tr);
+    const nCol = Math.max(1, Math.round(R.w * vw.dpr)), nb = tr.nb, pow = tr.pow, idx1 = tr.idx1, [c0, c1] = tr.db;
+    const tOfX = (x) => vw.t0 + (x - R.x + vw.shift) / R.w * vw.span;
+    const sampleAt = (c) => Math.ceil((tOfX(R.x + c / vw.dpr) - tr.t0) / tr.dt);        // as the audio lane's columns
+    const perCol = vw.span / nCol / tr.dt, k = specLevel(tr, perCol), F = tr.levels[k].hop, nfr = tr.levels[k].frames;
+    const frameEdge = (c) => Math.min(nfr, Math.max(0, Math.round(sampleAt(c) / F)));
+    const img = new Uint8Array(nCol * nb), acc = new Float64Array(nb);
+    let missing = 0, ja = frameEdge(0);
+    for (let c = 0; c < nCol; c++) {
+      const jb = frameEdge(c + 1), sa = sampleAt(c), sb = sampleAt(c + 1);
+      let j0 = ja, j1 = jb;
+      ja = jb;
+      if (sb <= 0 || sa >= tr.n) continue;                                              // no sound here
+      if (j1 <= j0) { j0 = Math.min(nfr - 1, Math.max(0, Math.floor(sa / F))); j1 = j0 + 1; }   // narrower than a frame: its frame
+      acc.fill(0);
+      let cnt = 0, one = null, oneOff = 0;
+      for (let j = j0; j < j1; j++) {
+        const p = Math.floor(j / tr.piece), data = specPiece(tr, k, p);
+        if (!data) { missing++; continue; }
+        const off = (j - p * tr.piece) * nb;
+        for (let b = 0; b < nb; b++) acc[b] += pow[data[off + b]];
+        cnt++; one = data; oneOff = off;
+      }
+      const o = c * nb;
+      if (cnt === 1) for (let b = 0; b < nb; b++) img[o + b] = idx1[one[oneOff + b]];
+      else if (cnt > 1) for (let b = 0; b < nb; b++) {
+        const dB = 10 * Math.log10(acc[b] / cnt);
+        img[o + b] = Math.round(255 * Math.min(1, Math.max(0, (dB - c0) / (c1 - c0))));
+      }
+    }
+    return { img, nCol, nb, k, missing, perCol };
+  }
+
+  // The lane R: white, the columns in the colors of ropa (high frequencies on top), the lane's border.
+  function drawSpectrogram(ctx, tr, R, vw) {
+    const key = [vw.t0, vw.span, vw.shift, vw.dpr, R.x, R.w, tr.cache.size].join(",");
+    if (!tr.shown || tr.key !== key) {
+      const S = specColumns(tr, R, vw), { img, nCol, nb } = S;
+      if (!tr.cvs || tr.cvs.width !== nCol || tr.cvs.height !== nb) {
+        tr.cvs = document.createElement("canvas"); tr.cvs.width = nCol; tr.cvs.height = nb;
+        tr.cx = tr.cvs.getContext("2d"); tr.id = tr.cx.createImageData(nCol, nb);
+      }
+      const px = tr.id.data, lut = tr.lut || (tr.lut = specLut());
+      for (let c = 0; c < nCol; c++) {
+        for (let b = 0; b < nb; b++) {
+          const v = img[c * nb + b] * 4, o = ((nb - 1 - b) * nCol + c) * 4;
+          px[o] = lut[v]; px[o + 1] = lut[v + 1]; px[o + 2] = lut[v + 2]; px[o + 3] = 255;
+        }
+      }
+      tr.cx.putImageData(tr.id, 0, 0);
+      tr.shown = S; tr.key = S.missing ? null : key;                                    // not kept while pieces are on their way
+    }
+    const st = tr.style || { bg: "#ffffff", border: null };
+    ctx.save();
+    ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
+    ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(tr.cvs, 0, 0, tr.shown.nCol, tr.shown.nb, R.x, R.y, R.w, R.h);
+    if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
+    ctx.restore();
+    return tr.shown;
+  }
+
+  // What the pointer at (x, y), CSS px in the panel, is over in the spectrogram lane R: its frequency (kHz)
+  // and the level there (dB), or null when the pointer is not in the lane.
+  function specReadout(tr, x, y, R, vw) {
+    const S = tr.shown;
+    if (!S || y === null || y < R.y || y > R.y + R.h || x < R.x || x >= R.x + R.w) return null;
+    const c = Math.min(S.nCol - 1, Math.max(0, Math.floor((x - R.x) * vw.dpr)));
+    const b = Math.min(S.nb - 1, Math.max(0, Math.floor((R.y + R.h - y) / R.h * S.nb)));
+    const v = S.img[c * S.nb + b], [lo, hi] = tr.db;           // v: the color index, lo (0) up to hi (255) dB
+    return { khz: b * tr.binHz / 1000, byte: v, db: lo + v / 255 * (hi - lo),
+             text: `${(b * tr.binHz / 1000).toFixed(1)} kHz, ${v === 0 ? "≤ " + lo.toFixed(0) : v === 255 ? "≥ " + hi.toFixed(0) : (lo + v / 255 * (hi - lo)).toFixed(0)} dB` };
+  }
+
+  // The sniff inhalations of a ViSoND session as a lane of marks (see the top of this file).
+  // sn is VISOND.sniff: times_s and bins of the sniff notes, n_bins, bin_edges_hz, note_ms.
+  function makeEvents(sn, style) {
+    return { name: "sniff_inhalations", label: "Sniffs per s", unit: "Hz", events: true,
+             t: sn.times_s, bins: sn.bins, n: sn.times_s.length, nBins: sn.n_bins,
+             edges: sn.bin_edges_hz || null, dur: sn.note_ms / 1000, ylim: [0, 1],
+             hidden: false, rect: null, info: {}, style };
   }
 
   async function load() {
+    await loadFile();
+    if (VISOND && VISOND.sniff) list.push(makeEvents(VISOND.sniff, VisondMode.TRACE_STYLE));
+    if (VISOND) frac = fracDefault();
+  }
+
+  // The files of a list fetched whole (at once) and joined in order.
+  async function fetchParts(files) {
+    const bufs = await Promise.all(files.map(async (f) => {
+      const r = await fetch(DATA + f);
+      if (!r.ok) throw new Error(`${f}: HTTP ${r.status}`);
+      return r.arrayBuffer();
+    }));
+    if (bufs.length === 1) return bufs[0];
+    const out = new Uint8Array(bufs.reduce((n, b) => n + b.byteLength, 0));
+    let at = 0;
+    for (const b of bufs) { out.set(new Uint8Array(b), at); at += b.byteLength; }
+    return out.buffer;
+  }
+  // The address of piece n for an address with {n} in it, padded to `pad` digits.
+  function pieceUrl(pattern, n, pad) {
+    const u = pattern.replace("{n}", String(n).padStart(pad || 0, "0"));
+    return /^(https?:)?\/\//.test(u) || u.startsWith("/") ? u : DATA + u;
+  }
+
+  async function loadFile() {
     try {
       const resp = await fetch(DATA + FILE);
       if (!resp.ok) return;                                   // no traces for this data set
@@ -108,9 +436,9 @@ const Traces = (() => {
       if (man.format !== FORMAT) throw new Error("unknown format " + man.format);
       const out = [];
       for (const d of man.traces) {
-        const r = await fetch(DATA + d.file);
-        if (!r.ok) throw new Error(`${d.file}: HTTP ${r.status}`);
-        out.push(makeTrace(d, new Float32Array(await r.arrayBuffer())));
+        if (d.kind === "spectrogram") { out.push(makeSpecTrace(d)); continue; }      // fetched in pieces, as needed
+        const buf = await fetchParts(d.parts || [d.file]);
+        out.push(d.kind === "blocks" ? makeBlocksTrace(d, buf) : makeTrace(d, new Float32Array(buf)));
       }
       list = out;
     } catch (err) {
@@ -123,7 +451,61 @@ const Traces = (() => {
   // ctx: 2D context in CSS px. R: {x, y, w, h}, the lane. vw: {t0, span, shift, dpr}: time t is
   // drawn at x = R.x + (t - t0) / span * R.w - shift (shift: see Sonify.shiftCss).
   // Returns what it drew, for the readout and the self-test.
+  // A trace of blocks: from the samples themselves when they are at hand (the view holds at most
+  // RAW_MAX_SAMPLES), otherwise from the blocks. Gives the same kind of result as lanePath, with the
+  // smallest and largest value of each column too (colMn, colMx), and the samples used (win, from
+  // sample winStart) when there are any.
+  function lanePathBlocks(tr, R, vw) {
+    const tOfX = (x) => vw.t0 + (x - R.x + vw.shift) / R.w * vw.span;
+    const xOfT = (t) => R.x + (t - vw.t0) / vw.span * R.w - vw.shift;
+    const nCol = Math.max(1, Math.round(R.w * vw.dpr));
+    const perCol = vw.span / nCol / tr.dt;                    // samples per device column
+    const segs = [];
+    let cur = null;
+    const push = (x, m, lo, hi) => {
+      if (!cur) { cur = { x: [], m: [], lo: [], hi: [] }; segs.push(cur); }
+      cur.x.push(x); cur.m.push(m); cur.lo.push(lo); cur.hi.push(hi);
+    };
+    const sampleAt = (c) => Math.ceil((tOfX(R.x + c / vw.dpr) - tr.t0) / tr.dt);   // first sample of column c
+    const wa = Math.max(0, sampleAt(0) - 1), wb = Math.min(tr.n, sampleAt(nCol) + 1);
+    const win = wb > wa && wb - wa <= RAW_MAX_SAMPLES && !tr.raw.failed ? rawWindow(tr, wa, wb) : null;
+    if (win && perCol < 2) {                                  // every sample is a point of the line
+      for (let i = wa; i < wb; i++) { const x = win[i - wa]; push(xOfT(tr.t0 + i * tr.dt), x, x, x); }
+      return { segs, aggregated: false, perCol, nCol, win, winStart: wa };
+    }
+    const colMean = new Float64Array(nCol).fill(NaN), colCnt = new Uint32Array(nCol), colSum = new Float64Array(nCol);
+    const colMn = new Float64Array(nCol).fill(NaN), colMx = new Float64Array(nCol).fill(NaN);
+    const fill = (c, cnt, sum, mn, mx) => {
+      colCnt[c] = cnt; colSum[c] = sum;
+      if (cnt) { colMean[c] = sum / cnt; colMn[c] = mn; colMx[c] = mx; push(R.x + (c + 0.5) / vw.dpr, sum / cnt, mn, mx); } else cur = null;
+    };
+    if (win) {                                                // column c holds the samples from sampleAt(c) up to sampleAt(c + 1)
+      let ia = sampleAt(0);
+      for (let c = 0; c < nCol; c++) {
+        const ib = sampleAt(c + 1);
+        let mn = Infinity, mx = -Infinity, sum = 0, cnt = 0;
+        for (let i = Math.max(ia, wa, 0), e = Math.min(ib, wb); i < e; i++) {
+          const x = win[i - wa]; if (x < mn) mn = x; if (x > mx) mx = x; sum += x; cnt++;
+        }
+        fill(c, cnt, sum, mn, mx); ia = ib;
+      }
+    } else {                                                  // blocks: each lies in exactly one column
+      const nb = tr.blocks.n, B = tr.B, o = {};
+      const blockEdge = (c) => Math.min(nb, Math.max(0, Math.round(sampleAt(c) / B)));
+      let ja = blockEdge(0);
+      for (let c = 0; c < nCol; c++) {
+        const jb = blockEdge(c + 1), sa = sampleAt(c), sb = sampleAt(c + 1);
+        let j0 = ja, j1 = jb;
+        if (sb <= 0 || sa >= tr.n) { fill(c, 0, 0, 0, 0); ja = jb; continue; }      // no data here
+        if (j1 <= j0) { j0 = Math.min(nb - 1, Math.max(0, Math.floor(sa / B))); j1 = j0 + 1; }   // narrower than a block: its block
+        aggregate(tr, j0, j1, o); fill(c, o.cnt, o.sum, o.mn, o.mx); ja = jb;
+      }
+    }
+    return { segs, aggregated: true, perCol, nCol, colMean, colCnt, colSum, colMn, colMx, win, winStart: wa };
+  }
+
   function lanePath(tr, R, vw) {
+    if (tr.blocks) return lanePathBlocks(tr, R, vw);
     const tOfX = (x) => vw.t0 + (x - R.x + vw.shift) / R.w * vw.span;
     const xOfT = (t) => R.x + (t - vw.t0) / vw.span * R.w - vw.shift;
     const nCol = Math.max(1, Math.round(R.w * vw.dpr));
@@ -176,22 +558,23 @@ const Traces = (() => {
     const yOf = (v) => R.y + (hi - v) / (hi - lo) * R.h;
     const y0 = Math.min(R.y + R.h, Math.max(R.y, yOf(0)));    // zero, or the nearest edge of the lane
     const P = lanePath(tr, R, vw);
+    const st = tr.style || { bg: "#000000", line: "#ffffff", zero: "#8a8f96", band: "rgba(255,255,255,0.30)", border: null };
     ctx.save();
     ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
-    ctx.fillStyle = "#000000"; ctx.fillRect(R.x, R.y, R.w, R.h);
+    ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
     // a lone point (data on one side only) is drawn half a sample wide
     const half = Math.max(0.5 / vw.dpr, 0.5 * tr.dt / vw.span * R.w);
     const xs = (s) => s.x.length > 1 ? s.x : [s.x[0] - half, s.x[0] + half];
     const ys = (s, a) => s.x.length > 1 ? a : [a[0], a[0]];
     ctx.fillStyle = shadeGradient(ctx, R, lo, hi);
-    for (const s of P.segs) {
+    for (const s of tr.shade === false ? [] : P.segs) {
       const x = xs(s), m = ys(s, s.m);
       ctx.beginPath(); ctx.moveTo(x[0], y0);
       for (let i = 0; i < x.length; i++) ctx.lineTo(x[i], yOf(m[i]));
       ctx.lineTo(x[x.length - 1], y0); ctx.closePath(); ctx.fill();
     }
     if (P.aggregated) {                                       // smallest to largest value of each column
-      ctx.fillStyle = "rgba(255,255,255,0.30)";
+      ctx.fillStyle = st.band;
       for (const s of P.segs) {
         const x = xs(s), a = ys(s, s.hi), b = ys(s, s.lo);
         ctx.beginPath(); ctx.moveTo(x[0], yOf(a[0]));
@@ -200,19 +583,20 @@ const Traces = (() => {
         ctx.closePath(); ctx.fill();
       }
     }
-    if (lo <= 0 && hi >= 0) {
-      ctx.strokeStyle = "#8a8f96"; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
+    if (st.zero && lo <= 0 && hi >= 0) {
+      ctx.strokeStyle = st.zero; ctx.lineWidth = 1; ctx.setLineDash([4, 4]);
       const yz = Math.round(yOf(0) * vw.dpr) / vw.dpr + 0.5 / vw.dpr;
       ctx.beginPath(); ctx.moveTo(R.x, yz); ctx.lineTo(R.x + R.w, yz); ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.25; ctx.lineJoin = "round";
+    ctx.strokeStyle = st.line; ctx.lineWidth = 1.25; ctx.lineJoin = "round";
     for (const s of P.segs) {
       const x = xs(s), m = ys(s, s.m);
       ctx.beginPath(); ctx.moveTo(x[0], yOf(m[0]));
       for (let i = 1; i < x.length; i++) ctx.lineTo(x[i], yOf(m[i]));
       ctx.stroke();
     }
+    if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
     ctx.restore();
     return P;
   }
@@ -220,14 +604,66 @@ const Traces = (() => {
   // The value shown for the pointer at x (CSS px), given what drawLane drew (P): the mean of
   // the device column under the pointer when the line is a mean, otherwise the nearest sample.
   // Returns {v, x}: the value (null where there is no data) and where to draw the cursor line.
+  // A trace of blocks also gives lo and hi: the smallest and largest sample of that column.
   function valueAt(tr, P, x, R, vw) {
     if (P.aggregated) {
       const c = Math.min(P.nCol - 1, Math.max(0, Math.floor((x - R.x) * vw.dpr)));
-      return { v: P.colCnt[c] ? P.colMean[c] : null, x: R.x + (c + 0.5) / vw.dpr };
+      const has = P.colCnt[c] > 0;
+      return { v: has ? P.colMean[c] : null, x: R.x + (c + 0.5) / vw.dpr,
+               lo: has && P.colMn ? P.colMn[c] : null, hi: has && P.colMx ? P.colMx[c] : null };
     }
     const t = vw.t0 + (x - R.x + vw.shift) / R.w * vw.span;
     const i = Math.round((t - tr.t0) / tr.dt);
-    return { v: i >= 0 && i < tr.n && tr.v[i] === tr.v[i] ? tr.v[i] : null, x };
+    if (tr.v) return { v: i >= 0 && i < tr.n && tr.v[i] === tr.v[i] ? tr.v[i] : null, x };
+    return { v: P.win && i >= P.winStart && i < P.winStart + P.win.length ? P.win[i - P.winStart] : null, x };
+  }
+
+  // ------------------------------------------------------------ the sniff inhalation lane
+  // Marks of the lane tr in R. An inhalation at time t in bin b is a mark from x(t) to x(t + the
+  // note's length), at least one device pixel wide, in the b-th row of the lane counted from the
+  // bottom (n_bins rows). Two inhalations of one bin in one device column share a mark.
+  function drawEvents(ctx, tr, R, vw) {
+    const st = tr.style, n = tr.nBins, rh = R.h / n, dpr = vw.dpr;
+    const xOfT = (t) => R.x + (t - vw.t0) / vw.span * R.w - vw.shift;
+    const tL = vw.t0 + vw.shift / R.w * vw.span, tR = tL + vw.span;      // the lane's time range
+    ctx.save();
+    ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
+    ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
+    ctx.fillStyle = st.line;
+    const w = Math.max(1 / dpr, tr.dur / vw.span * R.w), gap = rh >= 4 ? 1 : 0, mh = Math.max(1 / dpr, rh - gap);
+    const last = new Float64Array(n).fill(-Infinity);
+    let drawn = 0;
+    for (let i = lowerBound(tr.t, tL - tr.dur); i < tr.n && tr.t[i] <= tR; i++) {
+      const b = tr.bins[i], x = Math.floor(xOfT(tr.t[i]) * dpr) / dpr;
+      if (x === last[b]) continue;
+      last[b] = x;
+      ctx.fillRect(x, R.y + (n - 1 - b) * rh + gap / 2, w, mh);
+      drawn++;
+    }
+    if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
+    ctx.restore();
+    return { drawn, w, mh, rh };
+  }
+
+  // Indices of the inhalations whose mark lies within tol CSS px of x (a position in the stage).
+  function eventsNear(tr, x, R, vw, tol = 2) {
+    const tOfX = (xx) => vw.t0 + (xx - R.x + vw.shift) / R.w * vw.span, out = [];
+    const b = tOfX(x + tol);
+    for (let i = lowerBound(tr.t, tOfX(x - tol) - tr.dur); i < tr.n && tr.t[i] <= b; i++) out.push(i);
+    return out;
+  }
+  // The lines of the readout for those inhalations.
+  function eventsText(tr, idx) {
+    if (!idx.length) return ["no inhalation here"];
+    const fmt = (x) => String(+x.toPrecision(3));
+    const range = (b0, b1) => tr.edges ? `${fmt(tr.edges[b0])} to ${fmt(tr.edges[b1 + 1])} Hz` : `bin ${b0} to ${b1}`;
+    if (idx.length > 1) {
+      let lo = Infinity, hi = -Infinity;
+      for (const i of idx) { lo = Math.min(lo, tr.bins[i]); hi = Math.max(hi, tr.bins[i]); }
+      return [`${idx.length} inhalations`, range(lo, hi)];
+    }
+    const i = idx[0], b = tr.bins[i], note = Sonify.sniffNote ? Sonify.sniffNote(b) : null;
+    return [range(b, b), ...(note ? [`plays ${note}`] : []), `${tr.t[i].toFixed(3)} s`];
   }
 
   // ------------------------------------------------------------ the panel
@@ -236,12 +672,14 @@ const Traces = (() => {
     : String(+x.toPrecision(3))).replace(/-/g, "−");
 
   // Height taken from the plot area (CSS px): {gap, h}, both 0 when no trace is shown.
-  function panel(plotH) {
+  // plotH: the plot area's height, which the share is of; avail: what is left of it when a video
+  // takes the top (the same as plotH when there is none).
+  function panel(plotH, avail = plotH) {
     const n = visible().length;
     if (!n) return { gap: 0, h: 0 };
     const hMin = n * MIN_LANE + (n - 1) * LANE_GAP;          // every lane keeps some height
     const h = Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH);
-    return { gap: GAP, h: Math.max(hMin, Math.min(h, plotH - GAP - 50)) };
+    return { gap: GAP, h: Math.max(hMin, Math.min(h, avail - GAP - 50)) };
   }
 
   function setup() {
@@ -250,7 +688,8 @@ const Traces = (() => {
     cv = document.createElement("canvas");
     Object.assign(cv.style, { position: "absolute", left: "0", cursor: "crosshair", display: "none" });
     handle = document.createElement("div");
-    handle.title = "Drag to divide the height between the raster and the traces (double-click: default)";
+    handle.title = VISOND ? "Drag to divide the height between the lanes and the units (double-click: default)"
+      : "Drag to divide the height between the raster and the traces (double-click: default)";
     Object.assign(handle.style, { position: "absolute", height: GAP + "px", cursor: "ns-resize", display: "none" });
     handle.innerHTML = `<div style="position:absolute;left:50%;top:${GAP / 2 - 2}px;width:56px;height:4px;` +
       `margin-left:-28px;border-radius:2px;background:#6c747d"></div>`;
@@ -269,20 +708,23 @@ const Traces = (() => {
       if (e.button !== 0) return;
       dragging = true; e.preventDefault(); e.stopPropagation();
     });
-    handle.addEventListener("dblclick", (e) => { e.preventDefault(); frac = FRAC_DEFAULT; relayout(); });
+    handle.addEventListener("dblclick", (e) => { e.preventDefault(); frac = fracDefault(); relayout(); });
     window.addEventListener("mousemove", (e) => {
       if (!dragging) return;
       const r = stage.getBoundingClientRect(), plotH = Math.max(50, layout.sh - TOP - BOT);
       const y = e.clientY - r.top + GAP / 2;                  // where the panel's top edge should be
-      frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, (TOP + plotH - y) / plotH));
+      // below the raster: the panel runs from y to the bottom of the plot; above it (a ViSoND
+      // session): from the top of the plot to y - GAP
+      const share = VISOND ? (y - GAP - layout.traceY) / plotH : (TOP + plotH - y) / plotH;
+      frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, share));
       relayout();
     });
     window.addEventListener("mouseup", () => { if (dragging) { dragging = false; grip.style.background = "#6c747d"; } });
 
     cv.addEventListener("mousemove", (e) => {
-      hoverX = e.clientX - stage.getBoundingClientRect().left; draw();
+      hoverX = e.clientX - stage.getBoundingClientRect().left; hoverY = e.clientY - cv.getBoundingClientRect().top; draw();
     });
-    cv.addEventListener("mouseleave", () => { hoverX = null; draw(); });
+    cv.addEventListener("mouseleave", () => { hoverX = null; hoverY = null; draw(); });
     chips.addEventListener("mousedown", (e) => e.stopPropagation());   // not a click on the plot
     chips.addEventListener("click", (e) => {
       const name = e.target && e.target.dataset ? e.target.dataset.trace : null;
@@ -301,16 +743,19 @@ const Traces = (() => {
     if (H) {
       cv.width = Math.round(sw * dpr); cv.height = Math.round(H * dpr);
       Object.assign(cv.style, { top: layout.traceY + "px", width: sw + "px", height: H + "px" });
-      Object.assign(handle.style, { left: px + "px", width: pw + "px", top: (layout.traceY - GAP) + "px" });
+      // the drag bar sits between the panel and the raster
+      Object.assign(handle.style, { left: px + "px", width: pw + "px",
+                                    top: (VISOND ? layout.traceY + H : layout.traceY - GAP) + "px" });
     }
     const hid = list.filter((t) => t.hidden);
+    const what = VISOND ? ["lane", "Lanes"] : ["trace", "Behavioral traces"];
     chips.style.display = list.length || loadError ? "block" : "none";
-    chips.textContent = loadError ? `Behavioral traces could not be loaded: ${loadError}`
-      : !hid.length ? "Right-click a trace to hide it" : "Behavioral traces not shown (click one to show it): ";
+    chips.textContent = loadError ? `${what[1]} could not be loaded: ${loadError}`
+      : !hid.length ? `Right-click a ${what[0]} to hide it` : `${what[1]} not shown (click one to show it): `;
     if (!loadError) for (const t of hid) {
       const b = document.createElement("span");
       b.dataset.trace = t.name; b.title = "Show this trace"; b.textContent = t.label;
-      b.style.cssText = "cursor:pointer;color:#a9b0b8;border:1px solid #3a424b;border-radius:3px;padding:1px 5px;margin-right:4px";
+      b.style.cssText = `cursor:pointer;color:${THEME.ink2};border:1px solid ${THEME.chip};border-radius:3px;padding:1px 5px;margin-right:4px`;
       chips.appendChild(b);
     }
   }
@@ -321,10 +766,43 @@ const Traces = (() => {
     return vis.map((tr, i) => ({ tr, R: { x: layout.x, y: i * (lh + LANE_GAP), w: layout.w, h: lh } }));
   }
 
+  // The lane's name: to the left of the lane, with its unit on a second line (a lane has the room
+  // where the window is wide); in a narrow window (compactView) inside the lane's top left corner, on one line.
+  function laneName(g, tr, R, px, ink, ink2, withUnit) {
+    if (compactView()) {
+      const text = withUnit && tr.unit ? `${tr.label} (${tr.unit})` : tr.label;
+      g.font = "10px Arial"; g.textAlign = "left"; g.textBaseline = "top";
+      const w = g.measureText(text).width;
+      g.fillStyle = "rgba(255,255,255,0.78)"; g.fillRect(R.x + 2, R.y + 2, w + 6, 13);
+      g.fillStyle = ink2; g.fillText(text, R.x + 5, R.y + 4);
+      g.textAlign = "right"; g.textBaseline = "middle";    // the state the lane's tick labels expect
+      return;
+    }
+    g.textAlign = "right"; g.textBaseline = "middle";
+    const two = withUnit && R.h >= 30 && tr.unit;
+    g.font = "12px Arial"; g.fillStyle = ink;
+    g.fillText(tr.label, px - 40, R.y + R.h / 2 - (two ? 7 : 0));
+    if (two) { g.font = "11px Arial"; g.fillStyle = ink2; g.fillText(`(${tr.unit})`, px - 40, R.y + R.h / 2 + 8); }
+  }
+  // What is under the pointer: right of the lane (room is there when the window is wide), in a narrow
+  // window inside the lane, at its right.
+  function readoutText(g, text, R, px, pw, ink) {
+    g.textBaseline = "middle"; g.font = "12px Arial";
+    if (compactView()) {
+      g.font = "10px Arial"; g.textAlign = "right";
+      const w = g.measureText(text).width;
+      g.fillStyle = "rgba(255,255,255,0.85)"; g.fillRect(px + pw - w - 8, R.y + R.h - 15, w + 6, 13);
+      g.fillStyle = ink; g.textBaseline = "top"; g.fillText(text, px + pw - 5, R.y + R.h - 13);
+      return;
+    }
+    g.textAlign = "left"; g.fillStyle = ink;
+    g.fillText(text, px + pw + 8, R.y + R.h / 2);
+  }
+
   function draw() {
     if (!cv || !layout.traceH) return;
     const { dpr, sw, x: px, w: pw } = layout, H = layout.traceH;
-    const ink = "#e6e9ed", ink2 = "#a9b0b8", ink3 = "#6c747d";
+    const { ink, ink2, ink3 } = THEME;
     const vw = { t0: state.t0, span: state.t1 - state.t0, shift: Sonify.shiftCss, dpr };
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, sw, H);
@@ -332,40 +810,77 @@ const Traces = (() => {
     let lineX = hx;
     for (const { tr, R } of lanes()) {
       tr.rect = R;
+      if (tr.events) {                       // the sniff inhalations: marks, the rate range, a readout
+        drawEvents(g, tr, R, vw);
+        laneName(g, tr, R, px, ink, ink2, false);
+        if (tr.edges && R.h >= 24) {         // the rates at the bottom and top of the lane
+          g.font = "10px Arial"; g.fillStyle = ink3; g.strokeStyle = ink3; g.lineWidth = 1;
+          for (const [v, y, base] of [[tr.edges[tr.nBins], R.y, "top"], [tr.edges[0], R.y + R.h, "bottom"]]) {
+            g.beginPath(); g.moveTo(px - 4, y); g.lineTo(px, y); g.stroke();
+            g.textBaseline = base; g.fillText(fmtVal(v), px - 7, y);
+          }
+        }
+        if (hx !== null) {
+          const lines = eventsText(tr, eventsNear(tr, hx, R, vw)), lh = 13;
+          g.textAlign = "left"; g.textBaseline = "middle"; g.font = "11px Arial"; g.fillStyle = ink;
+          if (compactView()) readoutText(g, lines.join(" · "), R, px, pw, ink);
+          else lines.forEach((s, k) => g.fillText(s, px + pw + 8, R.y + R.h / 2 - lh * (lines.length - 1) / 2 + k * lh));
+        }
+        continue;
+      }
+      if (tr.spec) {                         // the spectrogram: ropa, a frequency axis, the frequency and level under the pointer
+        drawSpectrogram(g, tr, R, vw);
+        const [flo, fhi] = tr.ylim, fy = (v) => R.y + (fhi - v) / (fhi - flo) * R.h;
+        laneName(g, tr, R, px, ink, ink2, true);
+        g.font = "10px Arial"; g.fillStyle = ink3; g.strokeStyle = ink3; g.lineWidth = 1;
+        if (R.h >= 24) {
+          const ticks = [0, 5, 10, 15].filter((v) => v >= flo && v <= fhi);
+          for (const v of ticks) {
+            const y = fy(v), edge = v === fhi ? "top" : v === flo ? "bottom" : "middle";
+            if (edge === "middle" && (y - R.y < 12 || R.y + R.h - y < 12)) continue;
+            g.beginPath(); g.moveTo(px - 4, y); g.lineTo(px, y); g.stroke();
+            g.textBaseline = edge; g.fillText(String(v), px - 7, y);
+          }
+        }
+        const q = hx !== null ? specReadout(tr, hx, hoverY, R, vw) : null;
+        if (q) readoutText(g, q.text, R, px, pw, ink);
+        continue;
+      }
       const P = drawLane(g, tr, R, vw);
       const [lo, hi] = tr.ylim, yOf = (v) => R.y + (hi - v) / (hi - lo) * R.h;
       // name and unit, and the values at the top, at zero and at the bottom of the lane
-      g.textAlign = "right"; g.textBaseline = "middle";
-      const two = R.h >= 30 && tr.unit;
-      g.font = "12px Arial"; g.fillStyle = ink;
-      g.fillText(tr.label, px - 40, R.y + R.h / 2 - (two ? 7 : 0));
-      if (two) { g.font = "11px Arial"; g.fillStyle = ink2; g.fillText(`(${tr.unit})`, px - 40, R.y + R.h / 2 + 8); }
+      laneName(g, tr, R, px, ink, ink2, true);
       g.font = "10px Arial"; g.fillStyle = ink3; g.strokeStyle = ink3; g.lineWidth = 1;
       const tick = (v, base) => {
         const y = yOf(v);
         g.beginPath(); g.moveTo(px - 4, y); g.lineTo(px, y); g.stroke();
         g.textBaseline = base; g.fillText(fmtVal(v), px - 7, y);
       };
-      if (R.h >= 24) { tick(hi, "top"); tick(lo, "bottom"); }
-      if (lo < 0 && hi > 0 && yOf(0) - R.y >= 14 && R.y + R.h - yOf(0) >= 14) tick(0, "middle");
+      if (tr.axis !== false) {
+        if (R.h >= 24) { tick(hi, "top"); tick(lo, "bottom"); }
+        if (lo < 0 && hi > 0 && yOf(0) - R.y >= 14 && R.y + R.h - yOf(0) >= 14) tick(0, "middle");
+      }
       if (hx !== null) {
         const q = valueAt(tr, P, hx, R, vw);
         if (P.aggregated) lineX = q.x;                       // the middle of the column that is read
-        g.textAlign = "left"; g.textBaseline = "middle"; g.font = "12px Arial"; g.fillStyle = ink;
-        g.fillText(q.v === null ? "no data" : `${fmtVal(q.v)} ${tr.unit}`, px + pw + 8, R.y + R.h / 2);
+        // a trace of blocks: the smallest to the largest sample under the pointer (its mean is near zero)
+        readoutText(g, q.v === null ? "no data" : tr.blocks && q.lo !== null && q.lo !== undefined
+          ? `${fmtVal(q.lo)} to ${fmtVal(q.hi)}` : `${fmtVal(q.v)} ${tr.unit}`, R, px, pw, ink);
       }
     }
     const vline = (x, style) => {
       g.strokeStyle = style; g.lineWidth = 1;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
     };
-    if (hx !== null) vline(lineX, "rgba(255,255,255,0.45)");
-    if (Sonify.headX !== null) vline(Sonify.headX, "rgba(255,255,255,0.9)");
+    if (hx !== null) vline(lineX, THEME.hoverLine);
+    if (Sonify.headX !== null) vline(Sonify.headX, THEME.head);
   }
 
   // ------------------------------------------------------------ pointer (called by the viewer)
   // m: pointer position in the stage (CSS px). True when it is over the trace panel.
-  const hit = (m) => !!layout.traceH && m.y >= layout.traceY - GAP && m.y <= layout.traceY + layout.traceH;
+  const hit = (m) => !!layout.traceH && (VISOND
+    ? m.y >= layout.traceY && m.y <= layout.traceY + layout.traceH + GAP
+    : m.y >= layout.traceY - GAP && m.y <= layout.traceY + layout.traceH);
   function hideAt(m) {
     const y = m.y - layout.traceY;
     const L = lanes().find(({ R }) => y >= R.y - LANE_GAP / 2 && y <= R.y + R.h + LANE_GAP / 2);
@@ -405,8 +920,9 @@ const Traces = (() => {
     const same = (a, b) => a.mn === b.mn && a.mx === b.mx && a.cnt === b.cnt &&
       Math.abs(a.sum - b.sum) <= 1e-9 * (1 + Math.abs(b.sum));
 
+    const series = list.filter((t) => !t.events && !t.blocks && !t.spec);   // the traces of traces.json that hold samples (blocks: audioTest)
     // 1. the files: counts and sums recorded by prep_traces.py
-    for (const tr of list) {
+    for (const tr of series) {
       const b = brute(tr.v, 0, tr.n), d = tr.info;
       check(`${tr.name}: file matches the list (${tr.n} samples, ${b.cnt} with data)`,
             b.cnt === d.n_valid && Math.abs(b.sum - d.sum) <= 1e-6 * (1 + Math.abs(d.sum)),
@@ -419,7 +935,7 @@ const Traces = (() => {
       if (n > 600) for (let i = 300; i < 600; i++) v[i] = NaN;        // a long gap
       return { name: `synthetic series of ${n}`, v, n, levels: buildPyramid(v) };
     });
-    for (const tr of [...synth, ...list]) {
+    for (const tr of [...synth, ...series]) {
       let bad = 0, tried = 0;
       for (let q = 0; q < 2000; q++) {
         const a = Math.floor(rnd() * (tr.n + 20)) - 10;
@@ -522,9 +1038,16 @@ const Traces = (() => {
       check("panel: lanes fill the panel and share the raster's left and right edges",
             L[0].R.y === 0 && Math.abs(last.y + last.h - layout.traceH) < 1e-6 && L.every(({ R }) => R.x === layout.x && R.w === layout.w),
             { traceH: layout.traceH, n: L.length });
-      check("panel: sits below the raster, above the time axis",
-            layout.traceY >= layout.y + layout.h && Math.abs(layout.traceY + layout.traceH - layout.axisY) < 1e-6,
-            { rasterBottom: layout.y + layout.h, traceY: layout.traceY, axisY: layout.axisY });
+      if (VISOND) {            // a ViSoND session: lanes at the top of the plot, the raster under them, the axis last
+        check("panel: sits above the raster, under the overview strip, and the time axis is under the raster",
+              Math.abs(layout.traceY - Math.round((layout.videoY + layout.videoH + layout.videoGap) * layout.dpr) / layout.dpr) < 1e-6 &&
+              layout.y >= layout.traceY + layout.traceH + GAP - 1e-6 && Math.abs(layout.axisY - (layout.y + layout.h)) < 1e-6,
+              { traceY: layout.traceY, traceH: layout.traceH, rasterTop: layout.y, axisY: layout.axisY });
+      } else {
+        check("panel: sits below the raster, above the time axis",
+              layout.traceY >= layout.y + layout.h && Math.abs(layout.traceY + layout.traceH - layout.axisY) < 1e-6,
+              { rasterBottom: layout.y + layout.h, traceY: layout.traceY, axisY: layout.axisY });
+      }
       const hAll = layout.h;
       for (const t of list) t.hidden = true;
       computeLayout();
@@ -534,11 +1057,415 @@ const Traces = (() => {
       list.forEach((t, i) => { t.hidden = was[i]; }); frac = wasFrac;
       relayout();
     }
+    // 7. the sniff inhalation lane: every inhalation is a mark at its time and in its bin's row, and
+    // no other mark is drawn; the readout names the right inhalations
+    {
+      const n = 24, edges = Array.from({ length: n + 1 }, (_, i) => 1.75 * Math.pow(2, 3 * i / n));
+      const t = [], bins = [];
+      for (let i = 0; i < 400; i++) { t.push(0.2 + i * 0.0097 + rnd() * 0.004); bins.push(Math.floor(rnd() * n)); }
+      const lane = makeEvents({ times_s: t, bins, n_bins: n, bin_edges_hz: edges, note_ms: 10 },
+                               { bg: "#ffffff", line: "#7C3AED", border: null });
+      const c = document.createElement("canvas"); c.width = 500; c.height = 100;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      const R = { x: 10, y: 2, w: 480, h: 96 }, vw = { t0: 0, span: 4.8, shift: 0, dpr: 1 };  // 100 px a second, 4 px a bin
+      const info = drawEvents(x, lane, R, vw);
+      const pix = (xx, yy) => Array.from(x.getImageData(xx, yy, 1, 1).data);
+      const purple = (p) => Math.abs(p[0] - 124) < 12 && Math.abs(p[1] - 58) < 12 && Math.abs(p[2] - 237) < 12;
+      const white = (p) => p[0] > 250 && p[1] > 250 && p[2] > 250;
+      const colOf = (i) => Math.floor(R.x + t[i] / vw.span * R.w), rowOf = (b) => R.y + (n - 1 - b) * 4 + 1;
+      const have = new Set();
+      let missing = 0;
+      for (let i = 0; i < t.length; i++) {
+        have.add(colOf(i) + "," + bins[i]);
+        if (!purple(pix(colOf(i), rowOf(bins[i])))) missing++;
+      }
+      let extra = 0, tried = 0;
+      for (let q = 0; q < 600; q++) {
+        const col = R.x + Math.floor(rnd() * R.w), b = Math.floor(rnd() * n);
+        if (have.has(col + "," + b)) continue;
+        tried++; if (!white(pix(col, rowOf(b)))) extra++;
+      }
+      check(`sniff lane: each of ${t.length} inhalations is a mark at its time in its bin's row, and ${tried} cells without one are empty`,
+            missing === 0 && extra === 0 && info.drawn === have.size, { missing, extra, drawn: info.drawn, distinct: have.size });
+      const i = 150, near = eventsNear(lane, colOf(i) + 0.5, R, vw);
+      let empty = null;      // a stretch of the lane with no inhalation within 6 px of it
+      for (let xx = R.x + 3; xx < R.x + R.w - 3 && empty === null; xx++)
+        if (!eventsNear(lane, xx, R, vw, 6).length) empty = xx;
+      const one = eventsText(lane, [i]);
+      const want = `${+edges[bins[i]].toPrecision(3)} to ${+edges[bins[i] + 1].toPrecision(3)} Hz`;
+      check("sniff lane: the readout names the inhalation under the pointer, its rate range and its time; an empty stretch reads as none",
+            near.includes(i) && one[0] === want && one[one.length - 1] === `${t[i].toFixed(3)} s` &&
+            (empty === null || eventsText(lane, eventsNear(lane, empty, R, vw))[0] === "no inhalation here"),
+            { near, one, want, empty });
+      const real = list.find((q) => q.events);
+      if (real) check("sniff lane: the page's lane is made from the very list the player sounds",
+                      real.t === VISOND.sniff.times_s && real.bins === VISOND.sniff.bins && real.nBins === VISOND.sniff.n_bins,
+                      { n: real.n });
+    }
+    // 8. a trace of blocks, on samples made up here: the summaries, the columns drawn from the samples
+    // and from the blocks, and the readout, each against a plain loop over the samples
+    {
+      const B = 32, n = 100003, x = new Int16Array(n);
+      for (let i = 0; i < n; i++) x[i] = Math.round((rnd() - 0.5) * 200 + (i > 40000 && i < 52000 ? Math.sin(i / 9) * 20000 : 0));
+      const rawBrute = (a, b) => {
+        let mn = Infinity, mx = -Infinity, sum = 0, cnt = 0;
+        for (let i = Math.max(0, a); i < Math.min(n, b); i++) { const v = x[i]; if (v < mn) mn = v; if (v > mx) mx = v; sum += v; cnt++; }
+        return { mn, mx, sum, cnt };
+      };
+      const tr = synthBlocks(x, B, 1024), nb = tr.blocks.n;
+      {
+        let bad = 0, tried = 3000;
+        for (let q = 0; q < tried; q++) {
+          const ja = Math.floor(rnd() * (nb + 20)) - 10, jb = ja + (q % 3 === 0 ? Math.floor(rnd() * 6) : Math.floor(rnd() * nb));
+          if (!same(aggregate(tr, ja, jb), rawBrute(ja * B, jb * B))) bad++;
+        }
+        check(`blocks: ${nb} blocks of ${B} samples (the last holds ${tr.blocks.cnt[nb - 1]}); the summary of ${tried} ranges of blocks equals a loop over their samples`, bad === 0, { bad });
+      }
+      const R = { x: 20, y: 0, w: 333, h: 60 }, edgeS = (vw, c) => Math.ceil((vw.t0 + (c / vw.dpr + vw.shift) / R.w * vw.span - tr.t0) / tr.dt);
+      const colsRaw = [], colsBlk = [];
+      // from the samples: columns of many samples, one with the data's end in view, and a view with one sample or less per column
+      let okRaw = true; const dRaw = [];
+      for (const [t0, span, shift, dpr] of [[0.5, 0.3, 0, 1], [0.0, 3.6, 0.5, 2], [-0.2, 1.1, 0, 1.25], [1.0, 0.9, 0.8, 1]]) {
+        const vw = { t0, span, shift, dpr }, P = lanePath(tr, R, vw);
+        let bad = 0, cnt = 0;
+        for (let c = 0; c < P.nCol; c++) {
+          const w = rawBrute(edgeS(vw, c), edgeS(vw, c + 1)); cnt += P.colCnt[c];
+          if (P.colCnt[c] !== w.cnt || Math.abs(P.colSum[c] - w.sum) > 1e-9 || (w.cnt && (P.colMn[c] !== w.mn || P.colMx[c] !== w.mx))) bad++;
+        }
+        const want = rawBrute(edgeS(vw, 0), edgeS(vw, P.nCol)).cnt;
+        okRaw = okRaw && P.aggregated && P.win && bad === 0 && cnt === want; dRaw.push({ t0, span, bad, cnt, want, fromSamples: !!P.win });
+      }
+      check("blocks, view with samples at hand: every column holds exactly the samples that lie in it (count, sum, smallest, largest)", okRaw, dRaw);
+      {
+        const vw = { t0: 1.0, span: 0.004, shift: 0, dpr: 1 }, P = lanePath(tr, R, vw);   // 120 samples in 333 columns: one point per sample
+        const first = Math.max(0, Math.floor(1.0 / tr.dt) - 1);
+        const q = valueAt(tr, P, R.x + R.w / 2, R, vw), t = vw.t0 + (R.w / 2) / R.w * vw.span, i = Math.round(t / tr.dt);
+        check("blocks, view with fewer than 2 samples per column: every sample is a point of the line, and the readout is the sample under the pointer",
+              !P.aggregated && P.segs.length === 1 && P.segs[0].x.length >= 120 && P.segs[0].m[0] === x[first] && q.v === x[i],
+              { points: P.segs[0].x.length, first: P.segs[0].m[0], want: x[first], readout: q.v, wantReadout: x[i] });
+      }
+      tr.raw.failed = "no samples (test)";                                  // now only the blocks can be used
+      let okBlk = true; const dBlk = [];
+      const bEdge = (vw, c) => Math.min(nb, Math.max(0, Math.round(edgeS(vw, c) / B)));
+      for (const [t0, span, shift, dpr] of [[0.5, 0.3, 0, 1], [0.0, 3.6, 0.5, 2], [-0.2, 1.1, 0, 1.25], [1.0, 9, 0.8, 1], [2.0, 0.04, 0, 1]]) {
+        const vw = { t0, span, shift, dpr }, P = lanePath(tr, R, vw);
+        let bad = 0, cnt = 0, narrow = 0;
+        for (let c = 0; c < P.nCol; c++) {
+          const sa = edgeS(vw, c), sb = edgeS(vw, c + 1);
+          let j0 = bEdge(vw, c), j1 = bEdge(vw, c + 1), w;
+          if (sb <= 0 || sa >= n) w = { cnt: 0, sum: 0 };
+          else if (j1 <= j0) { narrow++; j0 = Math.min(nb - 1, Math.max(0, Math.floor(sa / B))); w = rawBrute(j0 * B, (j0 + 1) * B); }
+          else { w = rawBrute(j0 * B, j1 * B); cnt += w.cnt; }
+          if (P.colCnt[c] !== w.cnt || Math.abs(P.colSum[c] - w.sum) > 1e-9 || (w.cnt && (P.colMn[c] !== w.mn || P.colMx[c] !== w.mx))) bad++;
+        }
+        // columns that lie in the data and are not narrower than a block: together exactly the samples of the blocks between the view's two edges
+        const whole = narrow === 0 ? rawBrute(bEdge(vw, 0) * B, bEdge(vw, P.nCol) * B).cnt : cnt;
+        okBlk = okBlk && P.aggregated && !P.win && bad === 0 && cnt === whole; dBlk.push({ t0, span, bad, cnt, whole, narrow });
+      }
+      check("blocks, view too wide for the samples (or none at hand): every column holds exactly the samples of its blocks, each block in one column, none left out or counted twice; a column narrower than a block shows that block", okBlk, dBlk);
+      // drawing: a loud stretch (samples 40000 to 52000, 1.33 s to 1.73 s) is a pale band; the quiet rest is not
+      const cv2 = document.createElement("canvas"); cv2.width = 400; cv2.height = 100;
+      const x2 = cv2.getContext("2d", { willReadFrequently: true });
+      const st = { bg: "#ffffff", line: "#7C3AED", zero: null, band: "rgba(124,58,237,0.25)", border: null };
+      const trD = { ...tr, style: st, shade: false };
+      const lane = { x: 0, y: 0, w: 400, h: 100 };
+      const paint = (vw) => { x2.clearRect(0, 0, 400, 100); x2.fillStyle = "#fff"; x2.fillRect(0, 0, 400, 100); drawLane(x2, trD, lane, vw); };
+      const pix = (xx, yy) => Array.from(x2.getImageData(xx, yy, 1, 1).data);
+      const white = (p) => p[0] > 250 && p[1] > 250 && p[2] > 250, tinted = (p) => p[1] < 235 && p[0] > p[1];
+      const yHigh = 50 - Math.round(0.4 * 50);                          // 40% of the way from zero to the top
+      const views = [[1.0, 1.2, "block"], [1.0, 1.2, "samples"]];
+      const dd = [];
+      for (const [t0, span, how] of views) {
+        tr.raw.failed = how === "block" ? "no samples (test)" : null;
+        const vw = { t0, span, shift: 0, dpr: 1 };
+        paint(vw);
+        const xl = Math.floor((1.5 - t0) / span * 400), xq = Math.floor((1.1 - t0) / span * 400), xq2 = Math.floor((2.2 - t0) / span * 400);
+        dd.push({ how, loud: pix(xl, yHigh), quiet: pix(xq, yHigh), quiet2: pix(Math.min(399, xq2), yHigh) });
+      }
+      tr.raw.failed = null;
+      check("blocks, drawing: a loud stretch shows as the pale band, the quiet stretches do not, from the blocks and from the samples",
+            dd.every((q) => tinted(q.loud) && white(q.quiet) && white(q.quiet2)), dd);
+    }
+    // 9. a spectrogram lane, on frames made up here: the level chosen, the columns against a plain loop, one loud
+    // frame standing out at every zoom, the colors, and the readout
+    {
+      const nb = 129, hop = 128, pool = 8, piece = 64, n = 400000, nf0 = Math.ceil(n / hop), db = [20, 49.7], store = [0, 110.3];   // (not round numbers: no color index falls exactly between two; the bytes reach below the colors)
+      const lv = [new Uint8Array(nf0 * nb)];
+      for (let i = 0; i < lv[0].length; i++) lv[0][i] = Math.floor(rnd() * 41);        // a quiet floor: 0 to 18 dB, under the colors' 20
+      const noteJ = 1500, noteB = 40;                       // one loud frame at one frequency: 110 dB
+      lv[0][noteJ * nb + noteB] = 255;
+      for (let k = 1; k < 5; k++) {                         // levels as write_spectrogram makes them, the last group short (here with rounded bytes: the test only needs a set that is the same for the page and the loop)
+        const a0 = lv[k - 1], na = a0.length / nb, m = Math.ceil(na / pool), o = new Uint8Array(m * nb);
+        for (let g = 0; g < m; g++) for (let b = 0; b < nb; b++) {
+          let sum = 0, c = 0;
+          for (let j = g * pool; j < Math.min(na, (g + 1) * pool); j++) { sum += Math.pow(10, (store[0] + a0[j * nb + b] / 255 * (store[1] - store[0])) / 10); c++; }
+          o[g * nb + b] = Math.round(255 * Math.min(1, Math.max(0, (10 * Math.log10(sum / c) - store[0]) / (store[1] - store[0]))));
+        }
+        lv.push(o);
+      }
+      const mk = (frames) => {                              // a trace with every piece of every level at hand
+        const d = { name: "spec", label: "Spectrogram", unit: "kHz", kind: "spectrogram", n, t0: 0, dt: 1 / 30000, n_bins: nb, bin_hz: 30000 / 256,
+                    piece, db, store, ylim: [0, 15], levels: frames.map((a, k) => ({ file: `l${k}`, frames: a.length / nb, hop: hop * pool ** k })) };
+        const t = makeSpecTrace(d);
+        frames.forEach((a, k) => { for (let p = 0; p * piece * nb < a.length; p++) t.cache.set(k * 1e6 + p, a.slice(p * piece * nb, (p + 1) * piece * nb)); });
+        return t;
+      };
+      const tr = mk(lv);
+      const levelsAt = [10, 127, 128, 1023, 1024, 5000, 8192, 70000, 1e6].map((pc) => specLevel(tr, pc)).join();
+      check(`spectrogram: levels of ${lv.map((a) => a.length / nb).join(", ")} frames; the level used is the coarsest whose frames are no longer than a column`,
+            levelsAt === "0,0,0,0,1,1,2,3,4", { got: levelsAt });
+      const R = { x: 20, y: 0, w: 333, h: 100 };
+      const sampleAt = (vw, c) => Math.ceil((vw.t0 + (c / vw.dpr + vw.shift) / R.w * vw.span) / tr.dt);
+      const dec = (v) => Math.pow(10, (store[0] + v / 255 * (store[1] - store[0])) / 10);
+      const toIdx = (dB) => Math.round(255 * Math.min(1, Math.max(0, (dB - db[0]) / (db[1] - db[0]))));
+      let allOk = true; const dd = [];
+      for (const [t0, span, shift, dpr] of [[1.0, 0.4, 0, 1], [6.3, 0.3, 0.7, 2], [0, 13.4, 0, 1], [0, 13.4, 0, 2], [-1, 16, 0.5, 1.25], [5, 3, 0, 1], [0, 13.4, 0, 0.1]]) {
+        const vw = { t0, span, shift, dpr }, S = specColumns(tr, R, vw), k = S.k, F = tr.levels[k].hop, nfr = tr.levels[k].frames;
+        let bad = 0;
+        const edge = (c) => Math.min(nfr, Math.max(0, Math.round(sampleAt(vw, c) / F)));
+        for (let c = 0; c < S.nCol; c++) {
+          const sa = sampleAt(vw, c), sb = sampleAt(vw, c + 1);
+          let j0 = edge(c), j1 = edge(c + 1);
+          const exp = new Uint8Array(nb);
+          if (!(sb <= 0 || sa >= n)) {
+            if (j1 <= j0) { j0 = Math.min(nfr - 1, Math.max(0, Math.floor(sa / F))); j1 = j0 + 1; }
+            for (let b = 0; b < nb; b++) {
+              let sum = 0; for (let j = j0; j < j1; j++) sum += dec(lv[k][j * nb + b]);
+              exp[b] = toIdx(10 * Math.log10(sum / (j1 - j0)));
+            }
+          }
+          for (let b = 0; b < nb; b++) if (S.img[c * nb + b] !== exp[b]) { bad++; break; }
+        }
+        allOk = allOk && bad === 0 && S.missing === 0; dd.push({ t0, span, dpr, level: k, bad, missing: S.missing });
+      }
+      check("spectrogram: every column holds, at every frequency, the average power of exactly the frames in it (in dB, as a color index), at 7 views of every level", allOk, dd);
+      let keep = true; const kd = [];
+      for (const [t0, span, w, dpr] of [[0, 13.4, 333, 1], [0, 13.4, 60, 1], [0, 13.4, 20, 1], [0, 13.4, 600, 2], [6.0, 1.0, 333, 1], [6.38, 0.03, 333, 1]]) {
+        const Rv = { x: 20, y: 0, w, h: 100 }, vw = { t0, span, shift: 0, dpr }, S = specColumns(tr, Rv, vw);
+        const tNote = (noteJ * hop + hop / 2) / 30000, c = Math.floor((tNote - t0) / span * S.nCol);
+        const others = []; for (let cc = 0; cc < S.nCol; cc++) if (Math.abs(cc - c) > 2) others.push(S.img[cc * nb + noteB]);
+        others.sort((x, y) => x - y);
+        const med = others[others.length >> 1] || 0, at = Math.max(...[c - 1, c, c + 1].filter((cc) => cc >= 0 && cc < S.nCol).map((cc) => S.img[cc * nb + noteB]));
+        const found = at >= med + 20; keep = keep && found; kd.push({ span, nCol: S.nCol, level: S.k, atNote: at, median: med, found });
+      }
+      check("spectrogram: one loud frame at one frequency stands out from the quiet ones at every zoom, from 30 ms to the whole recording (the average power of its column is far above the others')", keep, kd);
+      // colors: a block of the top byte is ropa's top color, zeros are white; the readout
+      const blk = new Uint8Array(nf0 * nb); for (let j = 1000; j < 2000; j++) for (let b = 60; b < 70; b++) blk[j * nb + b] = 255;
+      const tb = mk([blk, ...[1, 2, 3, 4].map((k) => { const m = Math.ceil(nf0 / pool ** k), o = new Uint8Array(m * nb); for (let j = 0; j < m; j++) if (j * pool ** k < 2000 && (j + 1) * pool ** k > 1000) for (let b = 60; b < 70; b++) o[j * nb + b] = 255; return o; })]);
+      const cvs = document.createElement("canvas"); cvs.width = 400; cvs.height = 120;
+      const cx = cvs.getContext("2d", { willReadFrequently: true });
+      const lane = { x: 0, y: 10, w: 400, h: 100 }, vw = { t0: 0, span: 13.4, shift: 0, dpr: 1 };
+      cx.fillStyle = "#fff"; cx.fillRect(0, 0, 400, 120);
+      tb.style = { bg: "#ffffff", border: null };
+      drawSpectrogram(cx, tb, lane, vw);
+      const lut = specLut(), top = [lut[255 * 4], lut[255 * 4 + 1], lut[255 * 4 + 2]];
+      const xIn = Math.floor((1500 * hop / 30000) / 13.4 * 400), yIn = Math.round(lane.y + lane.h - (65.5 / nb) * lane.h), xOut = 20, yOut = 20;
+      const pin = Array.from(cx.getImageData(xIn, yIn, 1, 1).data), pout = Array.from(cx.getImageData(xOut, yOut, 1, 1).data);
+      const near = (p, q) => q.every((v, i) => Math.abs(p[i] - v) <= 8);
+      const rd = specReadout(tb, xIn, yIn, lane, vw);
+      check("spectrogram: a block at 110 dB (above the colors' top, 50 dB) is drawn in ropa's top color, a quiet stretch at 0 dB (under the colors' bottom, 20 dB) in its bottom color (white); the readout gives its frequency and level",
+            near(pin, top) && near(pout, [lut[0], lut[1], lut[2]]) && rd && rd.byte === 255 && rd.text.startsWith(`${(65 * 30000 / 256 / 1000).toFixed(1)} kHz`) && rd.text.endsWith("≥ 50 dB"),
+            { pin, top, pout, rd });
+      check("spectrogram: the colors are the page's ropa (first white, last yellow) for a session that carries it",
+            !meta.colormaps || !meta.colormaps.ropa || (lut[0] === meta.colormaps.ropa[0] && lut[255 * 4 + 2] === meta.colormaps.ropa[255 * 3 + 2] && top[0] > 240 && top[2] < 40),
+            { first: [lut[0], lut[1], lut[2]], last: top });
+    }
     const passed = checks.filter((c) => c.pass).length;
     return { passed, total: checks.length, checks, traces: list.map((t) => t.name) };
   }
 
-  return { load, setup, panel, place, draw, hit, hideAt, toHash, fromHash, test,
+  // A trace of blocks made from samples in memory, for the self-test: the block file as webview.py
+  // writes it, and the pieces of the raw file already at hand.
+  function synthBlocks(x, B, C) {
+    const n = x.length, nb = Math.ceil(n / B), buf = new ArrayBuffer(nb * 8);
+    const mn = new Int16Array(buf, 0, nb), mx = new Int16Array(buf, 2 * nb, nb), sm = new Int32Array(buf, 4 * nb, nb);
+    for (let j = 0; j < nb; j++) {
+      let a = 32767, b = -32768, s = 0;
+      for (let i = j * B; i < Math.min(n, (j + 1) * B); i++) { const v = x[i]; if (v < a) a = v; if (v > b) b = v; s += v; }
+      mn[j] = a; mx[j] = b; sm[j] = s;
+    }
+    const tr = makeBlocksTrace({ name: "synthetic", n, n_blocks: nb, block: B, t0: 0, dt: 1 / 30000, chunk: C,
+                                 ylim: [-32768, 32767], raw_file: "none" }, buf);
+    for (let c = 0; c * C < n; c++) tr.raw.cache.set(c, x.slice(c * C, Math.min(n, (c + 1) * C)));
+    return tr;
+  }
+
+  // ------------------------------------------------------------ self-test of a trace of blocks (?audiotest=1)
+  // On the page's own audio: the block file against the raw file, and columns drawn from each against
+  // a plain loop. Reads pieces of the raw file by byte range, so it takes a few seconds.
+  async function audioTest() {
+    const checks = [];
+    const check = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
+    const tr = list.find((t) => t.blocks);
+    if (!tr) return { passed: 0, total: 0, error: "this session has no trace of blocks", checks };
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const get = async (a, b) => {                              // samples [a, b) of the raw file, waited for
+      for (let i = 0; i < 600; i++) { const w = rawWindow(tr, a, b); if (w) return w; await sleep(25); }
+      throw new Error(`samples ${a} to ${b} did not arrive${tr.raw.failed ? ": " + tr.raw.failed : ""}`);
+    };
+    let seed = 4242;
+    const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+    const B = tr.B, C = tr.raw.C, nb = tr.blocks.n, d = tr.info;
+    // 1. the block file against the list's own totals
+    {
+      let sum = 0, cnt = 0, lo = Infinity, hi = -Infinity;
+      for (let j = 0; j < nb; j++) { sum += tr.blocks.sum[j]; cnt += tr.blocks.cnt[j]; if (tr.blocks.mn[j] < lo) lo = tr.blocks.mn[j]; if (tr.blocks.mx[j] > hi) hi = tr.blocks.mx[j]; }
+      check(`the block file matches the list: ${d.n.toLocaleString()} samples, their sum, and the lane's range (smallest to largest sample)`,
+            cnt === d.n && sum === d.sum && lo === d.ylim[0] && hi === d.ylim[1], { cnt, n: d.n, sum, listSum: d.sum, lo, hi, ylim: d.ylim });
+    }
+    // 2. the block file against the raw file: every block of 40 pieces of the raw file, spread over the recording
+    {
+      const nPieces = Math.ceil(d.n / C), picks = new Set([0, nPieces - 1]);
+      while (picks.size < Math.min(40, nPieces)) picks.add(Math.floor(rnd() * nPieces));
+      let blocks = 0, bad = 0;
+      for (const c of picks) {
+        const a = c * C, b = Math.min(d.n, a + C), w = await get(a, b);
+        for (let j = a / B; j < Math.ceil(b / B); j++) {
+          let mn = 32767, mx = -32768, s = 0;
+          for (let i = j * B; i < Math.min(b, (j + 1) * B); i++) { const v = w[i - a]; if (v < mn) mn = v; if (v > mx) mx = v; s += v; }
+          blocks++; if (mn !== tr.blocks.mn[j] || mx !== tr.blocks.mx[j] || s !== tr.blocks.sum[j]) bad++;
+        }
+      }
+      check(`the block file against the raw file: all ${blocks.toLocaleString()} blocks of ${picks.size} pieces of it (smallest, largest, sum)`, bad === 0, { bad, blocks });
+    }
+    // 3. the lane at views of every width: columns from the samples (narrow views) and from the blocks (wide ones)
+    {
+      const R = { x: 20, y: 0, w: 640, h: 60 };
+      const edgeS = (vw, c) => Math.ceil((vw.t0 + (c / vw.dpr + vw.shift) / R.w * vw.span - tr.t0) / tr.dt);
+      const detail = []; let ok = true;
+      for (const span of [0.004, 0.05, 0.4, 2, 9, 17, 18, 60, 600, 10812]) {
+        const t0 = span >= 10000 ? 0 : 10 + rnd() * (d.n * tr.dt - span - 20), vw = { t0, span, shift: 0, dpr: 2 };
+        let P = lanePath(tr, R, vw);
+        for (let i = 0; i < 600 && P.win === null && span * 1 / tr.dt <= RAW_MAX_SAMPLES - 4; i++) { await sleep(25); P = lanePath(tr, R, vw); }   // the pieces arrive
+        const a = edgeS(vw, 0), b = edgeS(vw, P.nCol);
+        // the same samples, got straight from the raw file (up to 20 s: the rest is read from the blocks' own samples)
+        let bad = 0, cnt = 0, via = P.win ? "samples" : "blocks";
+        // (a block of margin each side: the columns drawn from blocks have their edges moved to block edges)
+        const w0 = Math.max(0, a - B), w = b - a <= 60 * 30000 ? await get(w0, Math.min(d.n, b + B)) : null;
+        if (!P.aggregated) {                                       // fewer than 2 samples per column: one point per sample
+          for (let k = 0; k < P.segs[0].m.length; k++) if (P.segs[0].m[k] !== w[P.winStart + k - w0]) bad++;
+          ok = ok && bad === 0 && P.segs[0].m.length >= b - a; detail.push({ span, via: "one point per sample", bad, points: P.segs[0].m.length, samplesInView: b - a });
+          continue;
+        }
+        for (let c = 0; c < P.nCol; c++) {
+          let sa = edgeS(vw, c), sb = edgeS(vw, c + 1);
+          if (!P.win && w) {                                       // from the blocks: the column's edges move to the nearest block edge
+            const j0 = Math.min(nb, Math.max(0, Math.round(sa / B))), j1 = Math.min(nb, Math.max(0, Math.round(sb / B)));
+            if (j1 > j0) { sa = j0 * B; sb = j1 * B; } else sa = sb = null;     // (a narrower column is not compared)
+          }
+          if (sa === null || !w) { cnt += P.colCnt[c]; continue; }
+          let mn = Infinity, mx = -Infinity, s = 0, k = 0;
+          for (let i = Math.max(sa, w0, 0); i < Math.min(sb, w0 + w.length, d.n); i++) { const v = w[i - w0]; if (v < mn) mn = v; if (v > mx) mx = v; s += v; k++; }
+          cnt += P.colCnt[c];
+          if (P.colCnt[c] !== k || Math.abs(P.colSum[c] - s) > 1e-6 || (k && (P.colMn[c] !== mn || P.colMx[c] !== mx))) bad++;
+        }
+        if (!w) {                                                  // too wide to read the samples back: the columns together are the blocks between the view's edges
+          const j0 = Math.min(nb, Math.max(0, Math.round(a / B))), j1 = Math.min(nb, Math.max(0, Math.round(b / B)));
+          let whole = 0, lo = Infinity, hi = -Infinity, cLo = Infinity, cHi = -Infinity;
+          for (let j = j0; j < j1; j++) { whole += tr.blocks.cnt[j]; lo = Math.min(lo, tr.blocks.mn[j]); hi = Math.max(hi, tr.blocks.mx[j]); }
+          for (let c = 0; c < P.nCol; c++) if (P.colCnt[c]) { cLo = Math.min(cLo, P.colMn[c]); cHi = Math.max(cHi, P.colMx[c]); }
+          if (cnt !== whole || cLo !== lo || cHi !== hi) bad++;
+          detail.push({ span, via, bad, cnt, whole, lo: [cLo, lo], hi: [cHi, hi] });
+        } else detail.push({ span, via, bad, cnt, samplesInView: b - a });
+        ok = ok && bad === 0;
+      }
+      check("the lane at 10 widths, 4 ms to the whole recording: every column equals a plain loop over the raw samples (from the samples when the view holds " +
+            RAW_MAX_SAMPLES + " or fewer, from the blocks otherwise, its edges moved to block edges)", ok, detail);
+    }
+    // 4. the spectrogram, if the session has one: its bytes against the formula worked out here from the raw samples
+    // (a plain DFT, in float64), its coarser levels against the average power of the finer, and its columns at 8 widths
+    const sp = list.find((t) => t.spec);
+    if (sp) {
+      const piece = async (k, p) => { for (let i = 0; i < 600; i++) { const a = specPiece(sp, k, p); if (a) return a; await sleep(25); } throw new Error(`level ${k} piece ${p} did not arrive${sp.failed ? ": " + sp.failed : ""}`); };
+      const nb = sp.nb, N = sp.info.window, H = sp.info.hop, [s0, s1] = sp.store, [c0, c1] = sp.db, nf = sp.levels[0].frames;
+      const byteOf = (dB) => Math.round(255 * Math.min(1, Math.max(0, (dB - s0) / (s1 - s0))));
+      const decPow = (v) => Math.pow(10, (s0 + v / 255 * (s1 - s0)) / 10);
+      const w = Array.from({ length: N }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N));
+      const w2 = w.reduce((a, x) => a + x * x, 0);
+      const cosT = Array.from({ length: N }, (_, i) => Math.cos(2 * Math.PI * i / N)), sinT = Array.from({ length: N }, (_, i) => Math.sin(2 * Math.PI * i / N));
+      const expected = async (j) => {                           // the bytes of frame j from the samples
+        const a = j * H - (N - H) / 2, s = new Float64Array(N), lo_ = Math.max(a, 0), hi_ = Math.min(a + N, d.n);
+        if (hi_ > lo_) { const raw = await get(lo_, hi_); for (let i = lo_; i < hi_; i++) s[i - a] = raw[i - lo_]; }
+        let mean = 0; for (let i = 0; i < N; i++) mean += s[i]; mean /= N;
+        for (let i = 0; i < N; i++) s[i] = (s[i] - mean) * w[i];
+        const out = new Uint8Array(nb);
+        for (let b = 0; b < nb; b++) {
+          let re = 0, im = 0;
+          for (let i = 0; i < N; i++) { const ph = (b * i) % N; re += s[i] * cosT[ph]; im -= s[i] * sinT[ph]; }
+          out[b] = byteOf(10 * Math.log10((re * re + im * im) / w2 + 1e-10));
+        }
+        return out;
+      };
+      const picks = new Set([0, 1, 2, nf - 2, nf - 1]);
+      while (picks.size < 24) picks.add(Math.floor(rnd() * nf));
+      let cells = 0, off = 0, worst = 0;
+      for (const j of picks) {
+        const want = await expected(j), p = Math.floor(j / sp.piece), data = await piece(0, p), o = (j - p * sp.piece) * nb;
+        for (let b = 0; b < nb; b++) { const df = Math.abs(want[b] - data[o + b]); cells++; if (df) off++; if (df > worst) worst = df; }
+      }
+      check(`the spectrogram's level 0 against the formula worked out here from the raw samples: ${picks.size} frames (the first, the last, the rest spread over the recording), a plain DFT in float64`,
+            worst <= 1 && off / cells < 0.01, { cells, notExact: off, worstDifference: worst });
+      let pooledBad = 0, pooledTried = 0, pooledWorst = 0;
+      for (let k = 1; k < sp.levels.length; k++) {
+        for (let q = 0; q < 12; q++) {
+          const j = q === 0 ? sp.levels[k].frames - 1 : Math.floor(rnd() * sp.levels[k].frames), sum = new Float64Array(nb), atFloor = new Uint8Array(nb);
+          let cnt = 0;
+          for (let c = j * sp.pool_; c < Math.min(sp.levels[k - 1].frames, (j + 1) * sp.pool_); c++) {
+            const p = Math.floor(c / sp.piece), data = await piece(k - 1, p), o = (c - p * sp.piece) * nb;
+            // a frame of level k - 1 stands for pool ** (k - 1) frames of level 0, except the last, which may stand for fewer
+            const span1 = sp.pool_ ** (k - 1), wt = (Math.min(nf, (c + 1) * span1) - c * span1) / span1;
+            for (let b = 0; b < nb; b++) { sum[b] += wt * decPow(data[o + b]); if (data[o + b] === 0) atFloor[b] = 1; }
+            cnt += wt;
+          }
+          const p = Math.floor(j / sp.piece), data = await piece(k, p), o = (j - p * sp.piece) * nb;
+          // (a frame below the bottom of the range is stored as that bottom, so a bin with one is left out here)
+          let worstHere = 0; for (let b = 0; b < nb; b++) if (!atFloor[b]) worstHere = Math.max(worstHere, Math.abs(byteOf(10 * Math.log10(sum[b] / cnt)) - data[o + b]));
+          pooledTried++; pooledWorst = Math.max(pooledWorst, worstHere); if (worstHere > 2) pooledBad++;
+        }
+      }
+      check(`the spectrogram's coarser levels: ${pooledTried} frames of levels 1 to ${sp.levels.length - 1} (the last of each among them) each equal the average power of their ${sp.pool_} frames of the level below (the last frame of a level standing for fewer than a full group, weighted for that), to 2 bytes (bytes are rounded at every level; bins where a frame sits at the bottom of the range, where everything below it is stored alike, are left out)`, pooledBad === 0, { pooledBad, pooledWorst });
+      const Rs = { x: 20, y: 0, w: 640, h: 100 }, ddv = []; let okv = true;
+      for (const span of [0.05, 0.4, 3, 20, 120, 900, 3600, 10812]) {
+        const t0 = span >= 10000 ? 0 : 20 + rnd() * (d.n * sp.dt - span - 40), vw = { t0, span, shift: 0, dpr: 2 };
+        let S = null;
+        for (let i = 0; i < 400; i++) { S = specColumns(sp, Rs, vw); if (!S.missing) break; await sleep(25); }
+        const k = S.k, F = sp.levels[k].hop, nfr = sp.levels[k].frames;
+        const sampleAt = (c) => Math.ceil((vw.t0 + (c / vw.dpr) / Rs.w * vw.span - sp.t0) / sp.dt);
+        const edge = (c) => Math.min(nfr, Math.max(0, Math.round(sampleAt(c) / F)));
+        let bad = 0, frames = 0;
+        for (let c = 0; c < S.nCol; c += 7) {                          // every 7th column
+          const sa = sampleAt(c), sb = sampleAt(c + 1); let j0 = edge(c), j1 = edge(c + 1);
+          const exp = new Uint8Array(nb);
+          if (!(sb <= 0 || sa >= sp.n)) {
+            if (j1 <= j0) { j0 = Math.min(nfr - 1, Math.max(0, Math.floor(sa / F))); j1 = j0 + 1; }
+            const sum = new Float64Array(nb);
+            for (let j = j0; j < j1; j++) { const p = Math.floor(j / sp.piece), data = await piece(k, p), o = (j - p * sp.piece) * nb; frames++; for (let b = 0; b < nb; b++) sum[b] += decPow(data[o + b]); }
+            for (let b = 0; b < nb; b++) exp[b] = Math.round(255 * Math.min(1, Math.max(0, (10 * Math.log10(sum[b] / (j1 - j0)) - c0) / (c1 - c0))));
+          }
+          for (let b = 0; b < nb; b++) if (S.img[c * nb + b] !== exp[b]) { bad++; break; }
+        }
+        okv = okv && bad === 0 && !S.missing; ddv.push({ span, level: k, framesChecked: frames, bad });
+      }
+      check("the spectrogram lane at 8 widths, 50 ms to the whole recording: every 7th column equals the average power of the frames in it (dB, as a color index), read back from the files", okv, ddv);
+    }
+    const passed = checks.filter((c) => c.pass).length;
+    return { passed, total: checks.length, checks, pieces: tr.raw.cache.size, failed: tr.raw.failed };
+  }
+
+  // The audio of a session that has a trace of blocks, for the player: null when there is none, otherwise
+  // { fs, n, failed, window(a, b), prefetch(a, b) }. window gives the samples [a, b) as an Int16Array, or
+  // null while a piece of the file they lie in has not arrived (it is asked for); prefetch only asks.
+  function audio() {
+    const t = list.find((q) => q.blocks);
+    if (!t) return null;
+    const pieces = (a, b) => { const C = t.raw.C, out = []; for (let c = Math.floor(a / C); c <= Math.floor((b - 1) / C); c++) out.push(c); return out; };
+    return { fs: Math.round(1 / t.dt), n: t.n, get failed() { return t.raw.failed; },
+             window: (a, b) => { a = Math.max(0, a); b = Math.min(t.n, b); return b > a && !t.raw.failed ? rawWindow(t, a, b) : null; },
+             prefetch: (a, b) => { a = Math.max(0, a); b = Math.min(t.n, b); if (b > a) for (const c of pieces(a, b)) if (!t.raw.cache.has(c)) requestPiece(t, c); } };
+  }
+
+  return { load, setup, panel, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, audio,
            get count() { return list.length; },
-           get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt }; } };
+           get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt,
+                                  drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout }; } };
 })();

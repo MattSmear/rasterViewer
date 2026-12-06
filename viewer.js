@@ -11,7 +11,13 @@
 "use strict";
 
 const DATA = "data/";
-const L = 150, RM = 118, TOP = 52, BOT = 50;  // stage margins (CSS px) around the raster
+let TOP = 52;                                 // (a ViSoND session, which has no overview strip, makes it smaller)
+const L = 150, RM = 118, BOT = 50;            // stage margins (CSS px) around the raster
+// A ViSoND page in a narrow window (a phone held upright; Matt, 2026-12-06: "the text takes too much space")
+// has smaller margins, the axis titles and track names left out, the lanes' names inside the lanes, the
+// colour bar narrow with no title, and a menu of fewer controls (visond_mode.js, index.html).
+const COMPACT_PX = 640, L_COMPACT = 52, RM_COMPACT = 44;
+function compactView() { return typeof VISOND !== "undefined" && !!VISOND && window.innerWidth < COMPACT_PX; }
 const OV_Y = 8, OV_H = 30;                      // overview strip (CSS px from stage top)
 const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 
@@ -43,25 +49,43 @@ let altHeld = false;    // Alt / Option held: the tooltip follows the pointer
 async function fetchBinary(url, label) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
+  // Content-Length is the number of bytes sent. A host that compresses the file (Content-Encoding,
+  // as GitHub Pages does) sends fewer bytes than arrive once decoded, and a host that streams
+  // sends no length at all. Only when the length can be trusted is the buffer made in advance;
+  // otherwise the pieces are kept and joined at the end.
   const total = +resp.headers.get("Content-Length");
-  const buf = new Uint8Array(total);
+  const sized = total > 0 && !resp.headers.get("Content-Encoding");
+  const buf = sized ? new Uint8Array(total) : null, chunks = [];
   const reader = resp.body.getReader();
   let got = 0, lastShow = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    buf.set(value, got); got += value.length;
+    if (buf) buf.set(value, got); else chunks.push(value);
+    got += value.length;
     if (got - lastShow > 8e6) {
       lastShow = got;
-      document.getElementById("loadMsg").textContent =
-        `Loading ${label}: ${(got / 1e6).toFixed(0)} of ${(total / 1e6).toFixed(0)} MB`;
+      document.getElementById("loadMsg").textContent = sized
+        ? `Loading ${label}: ${(got / 1e6).toFixed(0)} of ${(total / 1e6).toFixed(0)} MB`
+        : `Loading ${label}: ${(got / 1e6).toFixed(0)} MB`;
     }
   }
-  return buf.buffer;
+  if (buf) {
+    if (got !== total) throw new Error(`${url}: ${got} bytes arrived, ${total} expected`);
+    return buf.buffer;
+  }
+  const out = new Uint8Array(got);
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.length; }
+  return out.buffer;
 }
 
 async function load() {
-  const raw = RawUnderlay.load();        // optional: raw voltage (raw_underlay.js), found meanwhile
+  // browser_visond: a session written by ViSoND/webview.py brings its own look and player
+  const vis = await fetch(DATA + "player.json");
+  if (vis.ok) { VisondMode.enter(await vis.json()); RawUnderlay.disable(); Sonify = VisondPlayer; }
+  const raw = VISOND ? null : RawUnderlay.load();   // optional: raw voltage (raw_underlay.js), found meanwhile
+  VideoPanel.load();                     // optional: a video of the recording, ViSoND sessions only (video_panel.js)
   const beh = Traces.load();             // optional: behavioral traces (traces.js)
   meta = await (await fetch(DATA + "meta.json")).json();
   N = meta.n_rows; FS = meta.fs; TS = meta.t_start;
@@ -308,6 +332,7 @@ uniform highp usampler2D u_bounds;  // R32UI, (W+1) x 1: first tick of each colu
 uniform float u_fs, u_eps, u_h;
 uniform vec2 u_c1, u_c2;       // weights of (A, B) for the two outputs
 uniform int u_H, u_rlo, u_norm, u_depth;
+uniform sampler2D u_rowscale;  // RG32F, 1024 wide: each row's 5th percentile rate and 1 / (95th - 5th percentile)
 out vec4 o;
 vec2 cnt(int j, int r) {       // (output 1, output 2) counts of texel (j, r)
   vec2 ab = vec2(texelFetch(u_counts, ivec2(j, r), 0).r, texelFetch(u_counts2, ivec2(j, r), 0).r);
@@ -316,6 +341,14 @@ vec2 cnt(int j, int r) {       // (output 1, output 2) counts of texel (j, r)
 vec4 rowinfo(int i) { return texelFetch(u_rowinfo, ivec2(i % 1024, i / 1024), 0); }
 int orderAt(int p) { return int(texelFetch(u_order, ivec2(p % 1024, p / 1024), 0).r); }
 float weight(int row) { return (u_norm == 1) ? 1.0 / (rowinfo(row).z + u_eps) : 1.0; }
+// What one row adds to a cell, before the overlap weight. Normally its count times its weight. In
+// percentile mode (u_norm == 2, a ViSoND session) its firing rate over the column, scaled so that the
+// row's 5th percentile rate is 0 and its 95th is 1, and cut to 0..1; the cell then averages those.
+vec2 contrib(int row, vec2 c, float dtSec) {
+  if (u_norm != 2) return weight(row) * c;
+  vec2 ls = texelFetch(u_rowscale, ivec2(row % 1024, row / 1024), 0).rg;
+  return clamp((c / dtSec - ls.x) * ls.y, 0.0, 1.0);
+}
 void main() {
   int j = int(gl_FragCoord.x);
   int k = u_H - 1 - int(gl_FragCoord.y);          // k = 0 is the top cell row
@@ -335,7 +368,7 @@ void main() {
       float ov = (p == ib ? fb : 1.0) - (p == ia ? fa : 0.0);
       if (ov <= 0.0) continue;
       int row = orderAt(p);
-      num += ov * weight(row) * cnt(j, row - u_rlo);
+      num += ov * contrib(row, cnt(j, row - u_rlo), dtSec);
       den += ov;
     }
   } else {
@@ -344,7 +377,7 @@ void main() {
     vec2 numEq = vec2(0.0);
     for (int i = ia; i < iend; i++) {
       float lo = (rowinfo(i).w - w0) * 0.1;
-      vec2 wc = weight(i) * cnt(j, i - u_rlo);
+      vec2 wc = contrib(i, cnt(j, i - u_rlo), dtSec);
       numEq += wc;
       float ov = (min(b, lo + u_h) - max(a, lo)) / u_h;
       if (ov <= 0.0) continue;
@@ -356,7 +389,7 @@ void main() {
     // calling the cell empty.
     if (den <= 0.0) { num = numEq / float(iend - ia); den = 1.0; }
   }
-  vec2 v = den > 0.0 ? num / (den * dtSec) : vec2(-2.0);
+  vec2 v = den > 0.0 ? (u_norm == 2 ? num / den : num / (den * dtSec)) : vec2(-2.0);
   o = vec4(v.x, den, v.y, 1.0);
 }`;
 const FS_CMAP = `#version 300 es
@@ -366,8 +399,13 @@ uniform float u_lmin, u_lmax;
 uniform int u_overlay;         // 1: r through u_lut plus b through u_lut2, added
 uniform vec4 u_under;          // fragment-coordinate box (x0, y0, x1, y1) with raw voltage underneath
 uniform float u_ualpha;        // opacity of the cells with spikes in that box; < 0: no such box
+uniform int u_light;           // 1: white background, so the two overlay ramps are multiplied
+uniform int u_linear;          // 1: the color range is linear (u_lmin, u_lmax are the values); 0: logarithmic (their logs)
 out vec4 o;
-float tOf(float v) { return v > 0.0 ? clamp((log(v) - u_lmin) / (u_lmax - u_lmin), 0.0, 1.0) : 0.0; }
+float tOf(float v) {
+  if (u_linear == 1) return clamp((v - u_lmin) / (u_lmax - u_lmin), 0.0, 1.0);
+  return v > 0.0 ? clamp((log(v) - u_lmin) / (u_lmax - u_lmin), 0.0, 1.0) : 0.0;
+}
 vec4 lut(sampler2D s, float t) { return texelFetch(s, ivec2(int(t * 255.0 + 0.5), 0), 0); }
 void main() {
   vec4 val = texelFetch(u_val, ivec2(gl_FragCoord.xy), 0);
@@ -384,7 +422,8 @@ void main() {
     alpha = u_ualpha;
   }
   if (u_overlay == 1) {
-    o = vec4(min(lut(u_lut, tOf(v)).rgb + lut(u_lut2, tOf(val.b)).rgb, 1.0), alpha);
+    vec3 a = lut(u_lut, tOf(v)).rgb, b = lut(u_lut2, tOf(val.b)).rgb;
+    o = vec4(u_light == 1 ? a * b : min(a + b, 1.0), alpha);
     return;
   }
   o = vec4(lut(u_lut, tOf(v)).rgb, alpha);
@@ -437,17 +476,29 @@ function initGL() {
     info[4 * i + 2] = meta.rows.r0[i]; info[4 * i + 3] = LAY.depth.local10[i];
   }
   res.rowinfo = makeTex(1024, H, gl.RGBA32F, gl.RGBA, gl.FLOAT, info);
+  // percentile mode (a ViSoND session): each row's 5th percentile rate and 1 / (95th - 5th)
+  if (meta.rows.rate_p05) {
+    const sc = new Float32Array(1024 * H * 2);
+    for (let i = 0; i < N; i++) {
+      sc[2 * i] = meta.rows.rate_p05[i];
+      sc[2 * i + 1] = 1 / (meta.rows.rate_p95[i] - meta.rows.rate_p05[i]);
+    }
+    res.rowscale = makeTex(1024, H, gl.RG32F, gl.RG, gl.FLOAT, sc);
+  }
   for (const L of Object.values(LAY)) {        // position -> row, exact in float32 (N < 2^24)
     const o = new Float32Array(1024 * H); o.set(L.order);
     L.orderTex = makeTex(1024, H, gl.R32F, gl.RED, gl.FLOAT, o);
   }
   res.lut = makeTex(256, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null);
-  const ramp = (r, g, b) => {   // black to (r, g, b), linear
-    const px = new Uint8Array(256 * 4);
-    for (let i = 0; i < 256; i++) px.set([r * i, g * i, b * i, 255], 4 * i);
+  const ramp = (r, g, b) => {   // black (white when VISOND) to (r, g, b), linear
+    const px = new Uint8Array(256 * 4), from = VISOND ? 255 : 0;
+    for (let i = 0; i < 256; i++)
+      px.set([r, g, b].map((c) => Math.round(from + (255 * c - from) * i / 255)).concat(255), 4 * i);
     return makeTex(256, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, px);
   };
-  res.lutBurst = ramp(1, 0, 1); res.lutTonic = ramp(0, 1, 0);   // magenta + green = white
+  // magenta + green = white on black; on white the two multiply toward dark
+  res.lutBurst = VISOND ? ramp(0.85, 0, 0.75) : ramp(1, 0, 1);
+  res.lutTonic = VISOND ? ramp(0, 0.6, 0.15) : ramp(0, 1, 0);
   res.counts = { tex: null, fbo: gl.createFramebuffer(), w: 0, h: 0 };
   res.counts2 = { tex: null, fbo: gl.createFramebuffer(), w: 0, h: 0 };
   res.vals = { tex: null, fbo: gl.createFramebuffer(), w: 0, h: 0 };
@@ -728,8 +779,13 @@ function countSpikes(v, W, method, rlo, rhi, set = SETS.all, target = res.counts
   return { i0, i1, rlo, R, path: useSearch ? "search" : "points" };
 }
 
-// v = {T0, dT (ticks), n0, n1 (Y of layout L)}, grid W x H, norm (bool), eps. Leaves values in
-// res.vals.
+// How a cell's value is made: 0 the rate in spikes/s; 1 rate / (session mean + eps), the original
+// "norm"; 2 percentile mode (a ViSoND session): each row's rate scaled between its 5th and 95th
+// percentile and cut to 0..1, then averaged over the rows in the cell. Accepts the old booleans.
+const modeCode = (m) => (m === "pct" || m === 2 ? 2 : m === true || m === "norm" || m === 1 ? 1 : 0);
+
+// v = {T0, dT (ticks), n0, n1 (Y of layout L)}, grid W x H, norm (mode, see modeCode), eps. Leaves
+// values in res.vals.
 function computeValues(v, W, H, norm, eps, method = COUNT_MODE, L = lay(), spikes = state.spikes) {
   const SM = SPIKE_MODES[spikes];
   if (SM.A !== "all" || SM.B) ensureBursts();
@@ -780,7 +836,10 @@ function computeValues(v, W, H, norm, eps, method = COUNT_MODE, L = lay(), spike
   gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, L.orderTex);
   gl.uniform1i(A.u.u_order, 4);
   gl.uniform1f(A.u.u_h, L.unit); gl.uniform1i(A.u.u_depth, L.frac ? 0 : 1);
-  gl.uniform1i(A.u.u_H, H); gl.uniform1i(A.u.u_rlo, rlo); gl.uniform1i(A.u.u_norm, norm ? 1 : 0);
+  gl.uniform1i(A.u.u_H, H); gl.uniform1i(A.u.u_rlo, rlo); gl.uniform1i(A.u.u_norm, modeCode(norm));
+  if (modeCode(norm) === 2 && !res.rowscale) throw new Error("this session has no per-unit percentiles (meta.json rows.rate_p05)");
+  gl.activeTexture(gl.TEXTURE6); gl.bindTexture(gl.TEXTURE_2D, res.rowscale || res.rowinfo);
+  gl.uniform1i(A.u.u_rowscale, 6);
   gl.bindVertexArray(res.emptyVao);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   return { ...c, path: c2 && c2.path !== c.path ? `${c.path}+${c2.path}` : c.path,
@@ -801,7 +860,11 @@ function drawColormapped(W, H, s, under = null) {
   gl.uniform1i(C.u.u_lut, 1);
   gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, res.lutTonic);
   gl.uniform1i(C.u.u_lut2, 2); gl.uniform1i(C.u.u_overlay, over ? 1 : 0);
-  gl.uniform1f(C.u.u_lmin, Math.log(s.vmin)); gl.uniform1f(C.u.u_lmax, Math.log(s.vmax));
+  gl.uniform1i(C.u.u_light, VISOND ? 1 : 0);
+  const linear = state.mode === "pct";        // percentile mode runs 0 to 1 on a linear scale
+  gl.uniform1i(C.u.u_linear, linear ? 1 : 0);
+  gl.uniform1f(C.u.u_lmin, linear ? s.vmin : Math.log(s.vmin));
+  gl.uniform1f(C.u.u_lmax, linear ? s.vmax : Math.log(s.vmax));
   gl.bindVertexArray(res.emptyVao);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
@@ -862,15 +925,23 @@ function cellCPU(v, W, H, j, k, norm, eps, L = lay(), spikes = state.spikes) {
     if (fl) { if (fl[s] & 1) cnt.burst[q]++; if (fl[s] & 2) cnt.onset[q]++; }
   }
   const num = [0, 0], tot = { all: 0, burst: 0, onset: 0 };
+  const nt = Math.ceil(c1) - Math.ceil(c0), nm = modeCode(norm), dtS = nt / FS;
+  const clamp01 = (x) => Math.min(1, Math.max(0, x));
   for (let p = pa; p < pb; p++) {
-    const q = p - pa, w = norm ? 1 / (meta.rows.r0[L.order[p]] + eps) : 1;
+    const q = p - pa, row = L.order[p], w = nm === 1 ? 1 / (meta.rows.r0[row] + eps) : 1;
     const a = cnt[SM.A][q], b = SM.B ? cnt[SM.B][q] : 0;
-    num[0] += ovs[q] * w * (SM.c1[0] * a + SM.c1[1] * b);
-    num[1] += ovs[q] * w * (SM.c2[0] * a + SM.c2[1] * b);
+    const x1 = SM.c1[0] * a + SM.c1[1] * b, x2 = SM.c2[0] * a + SM.c2[1] * b;
+    if (nm === 2 && nt > 0) {       // the row's rate between its own 5th and 95th percentile, cut to 0..1
+      const lo5 = meta.rows.rate_p05[row], sc = 1 / (meta.rows.rate_p95[row] - lo5);
+      num[0] += ovs[q] * clamp01((x1 / dtS - lo5) * sc);
+      num[1] += ovs[q] * clamp01((x2 / dtS - lo5) * sc);
+    } else {
+      num[0] += ovs[q] * w * x1;
+      num[1] += ovs[q] * w * x2;
+    }
     if (ovs[q] > 0) for (const key in tot) tot[key] += cnt[key][q];
   }
-  const nt = Math.ceil(c1) - Math.ceil(c0);
-  const val = (x) => nt <= 0 ? -1 : den > 0 ? x / (den * nt / FS) : -2;
+  const val = (x) => nt <= 0 ? -1 : den > 0 ? (nm === 2 ? x / den : x / (den * nt / FS)) : -2;
   return { value: val(num[0]), value2: val(num[1]), neurons: den, spikes: tot.all,
            burstSpikes: fl ? tot.burst : null, onsets: fl ? tot.onset : null,
            a: sp.a, b: sp.b, seg: sp.seg, dtSec: nt / FS };
@@ -881,16 +952,24 @@ function computeLayout() {
   const stage = document.getElementById("stage");
   const dpr = window.devicePixelRatio || 1;
   const sw = stage.clientWidth, sh = stage.clientHeight;
-  const pw = Math.max(50, sw - L - RM), phAll = Math.max(50, sh - TOP - BOT);
-  const tp = Traces.panel(phAll);          // height for the behavioral traces under the raster
-  const ph = phAll - tp.gap - tp.h;
+  const cp = compactView(), mL = cp ? L_COMPACT : L, mR = cp ? RM_COMPACT : RM;
+  const pw = Math.max(50, sw - mL - mR), phAll = Math.max(50, sh - TOP - BOT);
+  const vp = VideoPanel.panel(phAll, sw);   // height for the video above the lanes (a ViSoND session; 0 without one)
+  const tp = Traces.panel(phAll, phAll - vp.gap - vp.h);   // height for the behavioral traces under the raster
+  const ph = phAll - vp.gap - vp.h - tp.gap - tp.h;
   const b = state.block;
   const W = Math.max(4, Math.floor(pw * dpr / b)), H = Math.max(4, Math.floor(ph * dpr / b));
-  const x0 = Math.round(L * dpr) / dpr, y0 = Math.round(TOP * dpr) / dpr;  // whole device px
-  layout = { dpr, sw, sh, W, H, x: x0, y: y0, w: W * b / dpr, h: H * b / dpr };
+  const x0 = Math.round(mL * dpr) / dpr, y0 = Math.round(TOP * dpr) / dpr;  // whole device px
+  // A ViSoND session stacks, from the top: the video (if it has one), the lanes (sniff signal,
+  // sniffs per second), then the units. The original viewer puts its traces under the raster.
+  const lanesTop = Math.round((TOP + vp.h + vp.gap) * dpr) / dpr;
+  const ry = VISOND ? Math.round((TOP + vp.h + vp.gap + tp.h + tp.gap) * dpr) / dpr : y0;
+  layout = { dpr, sw, sh, W, H, x: x0, y: ry, w: W * b / dpr, h: H * b / dpr };
   // the trace panel (traceH is 0 without one) and the time axis below everything
-  layout.traceY = layout.y + layout.h + tp.gap; layout.traceH = tp.h;
-  layout.axisY = layout.traceY + tp.h;
+  if (VISOND) {
+    layout.videoY = y0; layout.videoH = vp.h; layout.videoGap = vp.gap;
+    layout.traceY = lanesTop; layout.traceH = tp.h; layout.axisY = layout.y + layout.h;
+  } else { layout.traceY = layout.y + layout.h + tp.gap; layout.traceH = tp.h; layout.axisY = layout.traceY + tp.h; }
   cvs.width = W; cvs.height = H;
   Object.assign(cvs.style, { left: layout.x + "px", top: layout.y + "px",
                              width: layout.w + "px", height: layout.h + "px" });
@@ -899,6 +978,7 @@ function computeLayout() {
   ov.style.width = sw + "px"; ov.style.height = sh + "px";
   ctx = ov.getContext("2d");
   Traces.place();
+  VideoPanel.place();
 }
 
 // The grid of the view. j0 (optional, an integer): the columns are those of the grid starting at
@@ -937,13 +1017,14 @@ function render() {
   clampView();     // the shortest allowed window depends on the current grid width
   const v = viewGrid(), s = state[state.mode];
   const t = performance.now();
-  const r = computeValues(v, layout.W, layout.H, state.mode === "norm", state.eps);
+  const r = computeValues(v, layout.W, layout.H, state.mode, state.eps);
   drawColormapped(layout.W, layout.H, s, RawUnderlay.draw());
   lastDraw = { ...r, ms: performance.now() - t };
   Sonify.afterRender();    // while playing: schedule the sound of the columns just drawn
   if (pinned && pinned.key !== viewKey()) pinned = null;   // a pin lasts until the view changes
   drawOverlay();
   Traces.draw();
+  VideoPanel.sync(0.5 * (state.t0 + state.t1));
   updateStatus();
   showHover(altHeld && lastMouse ? lastMouse : pinned);
   scheduleHash();
@@ -971,23 +1052,33 @@ function drawOverlay() {
   const { dpr, x: px, y: py, w: pw, h: ph } = layout;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, layout.sw, layout.sh);
-  const ink = "#e6e9ed", ink2 = "#a9b0b8", ink3 = "#6c747d";
+  const { ink, ink2, ink3 } = THEME;
   ctx.font = "12px Arial"; ctx.fillStyle = ink2; ctx.strokeStyle = ink3; ctx.lineWidth = 1;
 
-  // overview strip: population rate over the whole session, current window marked
-  const pop = meta.pop_rate_1s, pmax = Math.max(...pop.slice(2, -1));
-  const ox = (t) => px + (t - TS) / (TE - TS) * pw;
-  ctx.fillStyle = "#2f3842";
-  ctx.beginPath(); ctx.moveTo(ox(TS), OV_Y + OV_H);
-  for (let i = Math.ceil(TS); i < Math.floor(TE); i++)
-    ctx.lineTo(ox(i + 0.5), OV_Y + OV_H - Math.min(1, pop[i] / pmax) * OV_H);
-  ctx.lineTo(ox(TE), OV_Y + OV_H); ctx.closePath(); ctx.fill();
-  const wx0 = ox(state.t0), wx1 = Math.max(ox(state.t1), wx0 + 2);
-  ctx.fillStyle = "rgba(78,168,255,0.22)"; ctx.fillRect(wx0, OV_Y, wx1 - wx0, OV_H);
-  ctx.strokeStyle = "#4ea8ff"; ctx.strokeRect(wx0 + 0.5, OV_Y + 0.5, wx1 - wx0 - 1, OV_H - 1);
+  // overview strip: the population rate over the whole session, the current window marked. A ViSoND
+  // session has no strip: no population rate (Matt, 2026-12-01: "population rate is useless"), and
+  // then no empty box either (2026-12-02: "Get rid of the empty whole session box").
+  if (!VISOND) {
+    const ox = (t) => px + (t - TS) / (TE - TS) * pw;
+    const pop = meta.pop_rate_1s, pmax = Math.max(...pop.slice(2, -1));
+    ctx.fillStyle = THEME.pop;
+    ctx.beginPath(); ctx.moveTo(ox(TS), OV_Y + OV_H);
+    for (let i = Math.ceil(TS); i < Math.floor(TE); i++)
+      ctx.lineTo(ox(i + 0.5), OV_Y + OV_H - Math.min(1, pop[i] / pmax) * OV_H);
+    ctx.lineTo(ox(TE), OV_Y + OV_H); ctx.closePath(); ctx.fill();
+    const wx0 = ox(state.t0), wx1 = Math.max(ox(state.t1), wx0 + 2);
+    ctx.fillStyle = "rgba(78,168,255,0.22)"; ctx.fillRect(wx0, OV_Y, wx1 - wx0, OV_H);
+    ctx.strokeStyle = "#4ea8ff"; ctx.strokeRect(wx0 + 0.5, OV_Y + 0.5, wx1 - wx0 - 1, OV_H - 1);
+  }
+  if (VISOND) {        // on white, the raster's pale cells need an edge
+    ctx.strokeStyle = THEME.ink3; ctx.lineWidth = 1;
+    ctx.strokeRect(px - 0.5, py - 0.5, pw + 1, ph + 1);
+  }
   ctx.fillStyle = ink2; ctx.textAlign = "right"; ctx.textBaseline = "middle";
-  ctx.fillText("Population rate,", px - 8, OV_Y + 8);
-  ctx.fillText("whole session", px - 8, OV_Y + 22);
+  if (!VISOND) {
+    ctx.fillText("Population rate,", px - 8, OV_Y + 8);
+    ctx.fillText("whole session", px - 8, OV_Y + 22);
+  }
   RawUnderlay.drawLegend(ctx);
   ctx.font = "12px Arial"; ctx.lineWidth = 1;
 
@@ -1022,6 +1113,10 @@ function drawOverlay() {
     ctx.fillStyle = ink2; ctx.textAlign = "right"; ctx.textBaseline = "middle";
     for (let q = Math.ceil(state.n0 / st) * st; q <= state.n1; q += st)
       ctx.fillText(q.toLocaleString("en-US"), px - 16, yOf(q));
+    if (VISOND) for (const sg of meta.segments) {      // name each track beside its band
+      const ya = Math.max(py, yOf(sg.start)), yb = Math.min(py + ph, yOf(sg.end));
+      if (yb - ya >= 14 && !compactView()) ctx.fillText(`track ${sg.probe + 1}`, px - 46, (ya + yb) / 2);
+    }
   } else {
     // probe and shank bands with labels; clicking a label (or band) zooms to it
     const probeExt = {};
@@ -1052,28 +1147,29 @@ function drawOverlay() {
     }
   }
   ctx.restore();
-  ctx.save(); ctx.translate(16, py + ph / 2); ctx.rotate(-Math.PI / 2);
+  if (!compactView()) { ctx.save(); ctx.translate(16, py + ph / 2); ctx.rotate(-Math.PI / 2);
   ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = "12px Arial";
   ctx.fillText(L.name === "rows" ? "Neuron (probe, shank, depth: shallow at top)"
     : L.name === "depth" ? `Position along shank, to scale (${DEPTH_H} µm per neuron; shallow at top)`
-    : "Neuron, " + (L.axis || "Rastermap order"), 0, 0);
-  ctx.restore();
+    : VISOND && L.axis ? L.axis : "Neuron, " + (L.axis || "Rastermap order"), 0, 0);
+  ctx.restore(); }
 
   // pinned tooltip: outline the cell it describes
   if (pinned) {
     const { W, H } = layout, j = Math.floor((pinned.x - px) / pw * W), k = Math.floor((pinned.y - py) / ph * H);
-    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1;
+    ctx.strokeStyle = THEME.strong; ctx.lineWidth = 1;
     ctx.strokeRect(px + j * pw / W - 1.5, py + k * ph / H - 1.5, pw / W + 3, ph / H + 3);
   }
 
   // colorbar
-  const s = state[state.mode], cx = px + pw + 18, cw = 14, over = state.spikes === "overlay";
+  const cp = compactView(), s = state[state.mode], cx = px + pw + (cp ? 6 : 18), cw = cp ? 8 : 14, over = state.spikes === "overlay";
   const lut = meta.colormaps[s.cmap];
   for (let i = 0; i < ph; i++) {
     const t = 1 - (i + 0.5) / ph, q = Math.round(t * 255);
     if (over) {     // burst (magenta) and tonic (green) ramps side by side
-      ctx.fillStyle = `rgb(${q},0,${q})`; ctx.fillRect(cx, py + i, cw / 2, 1.5);
-      ctx.fillStyle = `rgb(0,${q},0)`; ctx.fillRect(cx + cw / 2, py + i, cw / 2, 1.5);
+      const toward = (c) => c.map((x) => Math.round(255 + (x - 255) * q / 255)).join(",");
+      ctx.fillStyle = VISOND ? `rgb(${toward([217, 0, 191])})` : `rgb(${q},0,${q})`; ctx.fillRect(cx, py + i, cw / 2, 1.5);
+      ctx.fillStyle = VISOND ? `rgb(${toward([0, 153, 38])})` : `rgb(0,${q},0)`; ctx.fillRect(cx + cw / 2, py + i, cw / 2, 1.5);
     } else {
       ctx.fillStyle = `rgb(${lut[3 * q]},${lut[3 * q + 1]},${lut[3 * q + 2]})`;
       ctx.fillRect(cx, py + i, cw, 1.5);
@@ -1081,26 +1177,36 @@ function drawOverlay() {
   }
   if (over) {
     ctx.font = "10px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-    ctx.fillStyle = "#e05ad0"; ctx.fillText("B", cx + cw / 4, py - 2);
-    ctx.fillStyle = "#5ad05a"; ctx.fillText("T", cx + 3 * cw / 4, py - 2);
+    ctx.fillStyle = THEME.burst; ctx.fillText("B", cx + cw / 4, py - 2);
+    ctx.fillStyle = THEME.tonic; ctx.fillText("T", cx + 3 * cw / 4, py - 2);
   }
-  ctx.font = "11px Arial"; ctx.fillStyle = ink2; ctx.textAlign = "left"; ctx.textBaseline = "middle";
-  const l0 = Math.log10(s.vmin), l1 = Math.log10(s.vmax);
-  const mult = (l1 - l0) > 2.5 ? [1] : (l1 - l0) > 1.2 ? [1, 3] : [1, 2, 5];
-  for (let d = Math.floor(l0); d <= Math.ceil(l1); d++)
-    for (const m of mult) {
-      const val = m * Math.pow(10, d), lv = Math.log10(val);
-      if (lv < l0 - 1e-9 || lv > l1 + 1e-9) continue;
-      const yy = py + ph - (lv - l0) / (l1 - l0) * ph;
-      ctx.strokeStyle = ink2; ctx.beginPath(); ctx.moveTo(cx + cw, yy); ctx.lineTo(cx + cw + 4, yy); ctx.stroke();
-      ctx.fillText(fmtCbar(val), cx + cw + 7, yy);
-    }
-  ctx.save(); ctx.translate(cx + cw + 62, py + ph / 2); ctx.rotate(-Math.PI / 2);
+  ctx.font = (cp ? "10px" : "11px") + " Arial"; ctx.fillStyle = ink2; ctx.textAlign = "left"; ctx.textBaseline = "middle";
+  const tick = (val, yy) => {
+    ctx.strokeStyle = ink2; ctx.beginPath(); ctx.moveTo(cx + cw, yy); ctx.lineTo(cx + cw + 4, yy); ctx.stroke();
+    ctx.fillText(fmtCbar(val), cx + cw + 7, yy);
+  };
+  if (state.mode === "pct") {       // a linear scale: three ticks, bottom, middle, top
+    for (const f of [0, 0.5, 1]) tick(s.vmin + f * (s.vmax - s.vmin), py + ph - f * ph);
+  } else {
+    const l0 = Math.log10(s.vmin), l1 = Math.log10(s.vmax);
+    const mult = (l1 - l0) > 2.5 ? [1] : (l1 - l0) > 1.2 ? [1, 3] : [1, 2, 5];
+    for (let d = Math.floor(l0); d <= Math.ceil(l1); d++)
+      for (const m of mult) {
+        const val = m * Math.pow(10, d), lv = Math.log10(val);
+        if (lv < l0 - 1e-9 || lv > l1 + 1e-9) continue;
+        tick(val, py + ph - (lv - l0) / (l1 - l0) * ph);
+      }
+  }
+  // The label. A ViSoND session reads it downward, its bottom toward the bar (Matt, 2026-12-02:
+  // "rotate the label 180 degrees so that its bottom faces the color bar"); the original reads upward.
+  if (cp) { ctx.fillStyle = ink2; ctx.textAlign = "center"; ctx.textBaseline = "bottom"; ctx.fillText("rate", cx + cw / 2 + 4, py - 3); Sonify.drawHead(ctx); return; }   // (the title is in Help)
+  ctx.save(); ctx.translate(cx + cw + 62, py + ph / 2); ctx.rotate(VISOND ? Math.PI / 2 : -Math.PI / 2);
   ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.font = "12px Arial";
   const what = { all: "firing rate", tonic: "tonic firing rate", burst: "burst-spike rate",
                  onset: "burst rate", overlay: "burst (B) and tonic (T) rates" }[state.spikes];
   const unit = state.spikes === "onset" ? "bursts/s" : "spikes/s";
-  ctx.fillText(state.mode === "abs" ? `Mean ${what} (${unit})`
+  ctx.fillText(state.mode === "pct" ? "Spikes per s (normalized)"
+               : state.mode === "abs" ? `Mean ${what} (${unit})`
                : `${what[0].toUpperCase() + what.slice(1)} / (session mean + ${state.eps} spikes/s)`, 0, 0);
   ctx.restore();
   Sonify.drawHead(ctx);
@@ -1112,7 +1218,10 @@ function updateStatus() {
   const { W, H, dpr } = layout, b = state.block;
   const dt = (state.t1 - state.t0) / W, dn = (state.n1 - state.n0) / H;
   const nsp = lastDraw.i1 - lastDraw.i0;
-  document.getElementById("status").textContent =
+  // in a ViSoND session the rows are units, and the sound's state comes first
+  const words = (text) => VISOND ? text.replace(/\bpositions\b/g, "units").replace(/\bneurons\b/g, "units") : text;
+  const sound = VISOND ? Sonify.status().replace(/^ · /, "") : "";
+  document.getElementById("status").textContent = (sound ? sound + " · " : "") + words(
     `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)}) · ` +
     (state.ymode === "depth"
       ? `${state.n0.toFixed(0)} to ${state.n1.toFixed(0)} µm of stacked shanks · ` +
@@ -1125,7 +1234,8 @@ function updateStatus() {
     (state.spikes !== "all" && burst.flags ? `bursts: ${SETS.onset.n.toLocaleString("en-US")} ` +
       `(${(100 * SETS.burst.n / ticks.length).toFixed(1)}% of spikes) at ≥${burst.params.S} ms silence, ` +
       `ISI ≤${burst.params.M} ms, ≥${burst.params.K} spikes · ` : "") +
-    `counted by ${lastDraw.path} · ${lastDraw.ms.toFixed(1)} ms to submit` + Sonify.status() + RawUnderlay.status();
+    `counted by ${lastDraw.path} · ${lastDraw.ms.toFixed(1)} ms to submit`) +
+    (VISOND ? "" : Sonify.status() + RawUnderlay.status());
 }
 
 // ---------------------------------------------------------------- hover
@@ -1136,7 +1246,7 @@ function showHover(m) {
   const lx = m.x - px, ly = m.y - py;
   if (lx < 0 || ly < 0 || lx >= pw || ly >= ph) { el.style.display = "none"; return; }
   const j = Math.min(W - 1, Math.floor(lx / pw * W)), k = Math.min(H - 1, Math.floor(ly / ph * H));
-  const v = viewGrid(), norm = state.mode === "norm", L = lay();
+  const v = viewGrid(), norm = state.mode, L = lay();
   const c = cellCPU(v, W, H, j, k, norm, state.eps, L);
   const t = state.t0 + lx / pw * (state.t1 - state.t0);
   const y = state.n0 + ly / ph * (state.n1 - state.n0);
@@ -1162,19 +1272,25 @@ function showHover(m) {
     }
   }
   const unit = state.spikes === "onset" ? "bursts/s" : "spikes/s";
-  const fmtV = (x) => norm ? `${x.toPrecision(3)} (rate / (session mean + ε))` : `${x.toPrecision(4)} ${unit}`;
+  const fmtV = (x) => norm === "pct" ? `${x.toPrecision(2)} (0 = the unit's 5th percentile rate, 1 = its 95th)`
+    : norm === "norm" ? `${x.toPrecision(3)} (rate / (session mean + ε))` : `${x.toPrecision(4)} ${unit}`;
   const valTxt = c.value === -1 ? "no samples in this column" : c.value === -2 ? "no neurons in this cell"
     : state.spikes === "overlay" ? `burst ${fmtV(c.value)}, tonic ${fmtV(c.value2)}`
     : `${SPIKE_MODES[state.spikes].label.toLowerCase()}: ${fmtV(c.value)}`;
   const burstTxt = c.burstSpikes === null ? "" :
     ` (${c.burstSpikes} in ${c.onsets} burst${c.onsets === 1 ? "" : "s"}, ${c.spikes - c.burstSpikes} tonic)`;
+  if (VISOND && L.frac) {     // unit number, track and average firing rate
+    const row = L.order[Math.min(N - 1, Math.floor(yc))];
+    neuronTxt = `${R.cluster[row]}, track ${R.probe[row] + 1}, average ${R.r0[row].toFixed(2)} spikes/s` +
+      (R.rate_p05 ? `, 5th to 95th percentile ${+R.rate_p05[row].toPrecision(3)} to ${+R.rate_p95[row].toPrecision(3)} spikes/s` : "");
+  }
   el.innerHTML =
     `<span class="k">Time</span> ${t.toFixed(4)} s<br>` +
-    `<span class="k">Neuron</span> ${neuronTxt}<br>` +
-    `<span class="k">Cell</span> ${c.spikes} spikes${burstTxt} over ${c.neurons.toPrecision(3)} neurons × ${fmtDur(c.dtSec)}<br>` +
+    `<span class="k">${VISOND ? "Unit" : "Neuron"}</span> ${neuronTxt}<br>` +
+    `<span class="k">Cell</span> ${c.spikes} spikes${burstTxt} over ${c.neurons.toPrecision(3)} ${VISOND ? "units" : "neurons"} × ${fmtDur(c.dtSec)}<br>` +
     `<span class="k">Value</span> ${valTxt}`;
   el.style.display = "block";
-  const bx = m.x + 16 + el.offsetWidth > layout.sw ? m.x - el.offsetWidth - 12 : m.x + 16;
+  const bx = m.x + 16 + el.offsetWidth > layout.sw ? Math.max(4, m.x - el.offsetWidth - 12) : m.x + 16;
   const by = m.y + 16 + el.offsetHeight > layout.sh ? m.y - el.offsetHeight - 12 : m.y + 16;
   el.style.left = bx + "px"; el.style.top = by + "px";
 }
@@ -1221,7 +1337,7 @@ function setupInteraction() {
     if (IS_MAC && e.ctrlKey) d *= 6;
     const f = Math.exp(d * 0.0015);
     const inLeft = m.x < layout.x, inPlotX = m.x >= layout.x && m.x <= layout.x + layout.w;
-    if (!Traces.hit(m) && (inLeft || (e.shiftKey && inPlotX)))   // over the traces: always time
+    if (!Traces.hit(m) && !VideoPanel.hit(m) && (inLeft || (e.shiftKey && inPlotX)))   // over the traces or the video: always time
       zoomNeurons(f, Math.min(Math.max(nAt(m.y), state.n0), state.n1));
     else zoomTime(f, Math.min(Math.max(tAt(m.x), state.t0), state.t1));
   }, { passive: false });
@@ -1249,11 +1365,11 @@ function setupInteraction() {
     if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
     const hb = e.button === 0 && hitAt(m);
     if (hb) { state.n0 = hb.n0; state.n1 = hb.n1; clampView(); requestRender(); e.preventDefault(); return; }
-    if (m.y >= OV_Y && m.y <= OV_Y + OV_H && m.x >= layout.x && m.x <= layout.x + layout.w) {
+    if (!VISOND && m.y >= OV_Y && m.y <= OV_Y + OV_H && m.x >= layout.x && m.x <= layout.x + layout.w) {
       drag = { kind: "overview" }; jumpOverview(m.x); return;
     }
     // over the behavioral traces: right-click hides one; drags change time only
-    const inTr = Traces.hit(m);
+    const inTr = Traces.hit(m) || VideoPanel.hit(m);
     if (inTr && e.button === 2) { Traces.hideAt(m); e.preventDefault(); return; }
     // Ctrl + drag, Cmd + drag (macOS) or right-drag
     const boxMode = e.ctrlKey || (IS_MAC && e.metaKey) || e.button === 2;
@@ -1265,6 +1381,9 @@ function setupInteraction() {
   window.addEventListener("mousemove", (e) => {
     const m = toLocal(e);
     lastMouse = m; altHeld = e.altKey;
+    // the video shows the time under the pointer while it is over the lanes or the units
+    VideoPanel.hover(!drag && m.x >= layout.x && m.x <= layout.x + layout.w && m.y >= layout.traceY && m.y <= layout.axisY
+                     ? tAt(m.x) : null);
     stage.style.cursor = !drag && hitAt(m) ? "pointer" : "";
     if (drag) drag.maxd = Math.max(drag.maxd || 0, Math.hypot(m.x - drag.x, m.y - drag.y));
     if (drag && drag.kind === "pan" && Sonify.playing && drag.maxd < 4) {
@@ -1312,7 +1431,7 @@ function setupInteraction() {
     }
     drag = null;
   });
-  stage.addEventListener("mouseleave", () => { lastMouse = null; showHover(pinned); });
+  stage.addEventListener("mouseleave", () => { lastMouse = null; VideoPanel.hover(null); showHover(pinned); });
   // Alt (Option on a Mac) held: the tooltip follows the pointer
   const setAlt = (on) => { altHeld = on; showHover(on && lastMouse ? lastMouse : pinned); };
   window.addEventListener("keydown", (e) => { if (e.key === "Alt") { e.preventDefault(); setAlt(true); } });
@@ -1359,6 +1478,7 @@ function syncControls() {
   document.getElementById("eps").value = state.eps;
   document.getElementById("eps").disabled = state.mode !== "norm";
   document.getElementById("epsWrap").style.opacity = state.mode === "norm" ? 1 : 0.45;
+  document.getElementById("epsWrap").style.display = VISOND ? (state.mode === "norm" ? "" : "none") : "";   // only the "norm" scale has an epsilon
   document.getElementById("block").value = String(state.block);
   document.getElementById("ymode").value = state.ymode;
   document.getElementById("spikes").value = state.spikes;
@@ -1387,9 +1507,9 @@ function setupControls() {
   });
   on("block", "change", (e) => { state.block = +e.target.value; computeLayout(); requestRender(); });
   for (const id of ["vmin", "vmax"]) on(id, "change", (e) => {
-    const x = parseFloat(e.target.value), s = state[state.mode];
-    if (x > 0) s[id] = x;
-    if (s.vmin >= s.vmax) s.vmax = s.vmin * 10;
+    const x = parseFloat(e.target.value), s = state[state.mode], lin = state.mode === "pct";
+    if (lin ? x >= 0 : x > 0) s[id] = x;      // the linear (percentile) scale may start at 0
+    if (s.vmin >= s.vmax) s.vmax = lin ? s.vmin + 1 : s.vmin * 10;
     syncControls(); requestRender();
   });
   on("cmap", "change", (e) => { state[state.mode].cmap = e.target.value; syncControls(); requestRender(); });
@@ -1434,6 +1554,7 @@ function scheduleHash() {
     RawUnderlay.toHash(p);
     Sonify.toHash(p);
     Traces.toHash(p);
+    VideoPanel.toHash(p);
     history.replaceState(null, "", location.pathname + location.search + "#" + p);
   }, 300);
 }
@@ -1450,15 +1571,16 @@ function readHash() {
     const x = parseFloat(p.get(k)); if (Number.isFinite(x)) state[k] = x;
   }
   const e = parseFloat(p.get("eps")); if (Number.isFinite(e) && e >= 0) state.eps = e;
-  if (p.has("mode")) state.mode = p.get("mode") === "norm" ? "norm" : "abs";
+  if (p.has("mode")) state.mode = p.get("mode") === "norm" ? "norm" : p.get("mode") === "pct" && state.pct ? "pct" : "abs";
   if (p.has("block")) state.block = Math.max(1, parseInt(p.get("block")));
-  const s = state[state.mode];
+  const s = state[state.mode], lin = state.mode === "pct";
   const a = parseFloat(p.get("vmin")), b = parseFloat(p.get("vmax"));
-  if (a > 0) s.vmin = a;
-  if (b > s.vmin) s.vmax = b; else if (s.vmax <= s.vmin) s.vmax = s.vmin * 10;
+  if (lin ? a >= 0 : a > 0) s.vmin = a;
+  if (b > s.vmin) s.vmax = b; else if (s.vmax <= s.vmin) s.vmax = lin ? s.vmin + 1 : s.vmin * 10;
   if (p.has("cmap") && meta.colormaps[p.get("cmap")]) s.cmap = p.get("cmap");
   Sonify.fromHash(p);
   Traces.fromHash(p);
+  VideoPanel.fromHash(p);
 }
 
 // ---------------------------------------------------------------- self-test (?test=1)
@@ -1553,18 +1675,101 @@ async function runTests() {
   return out;
 }
 
+// ---------------------------------------------------------------- self-test (?pcttest=1)
+// Percentile mode, in a session with per-row percentiles (a ViSoND one). (1) The percentiles in
+// meta.json against a recount from the spikes here, in 1 s bins. (2) The GPU's cells against
+// cellCPU's float64 cells, for several views and each way of counting. (3) One row cut into 1 s
+// columns, so that every cell is that row's own count in a second, against the scaling worked out
+// by hand from the spikes.
+function runPctTest() {
+  const checks = [];
+  const check = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
+  if (!res.rowscale) return { passed: 0, total: 0, error: "this session has no per-unit percentiles", checks };
+  const Lx = lay(), W = layout.W, H = layout.H, R = meta.rows;
+  let seed = 4242;
+  const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+  const clamp01 = (x) => Math.min(1, Math.max(0, x));
+  const pctile = (sorted, q) => {            // numpy's default: linear between the two nearest
+    const pos = q / 100 * (sorted.length - 1), a = Math.floor(pos), b = Math.min(sorted.length - 1, a + 1);
+    return sorted[a] + (sorted[b] - sorted[a]) * (pos - a);
+  };
+
+  // 1. the percentiles, recounted
+  const nb = Math.floor(meta.rate_percentile_bins ? meta.rate_percentile_bins : TE);
+  const binS = meta.rate_percentile_bin_s, per = Math.round(binS * FS);
+  const counts = Array.from({ length: N }, () => new Float64Array(nb));
+  for (let s = 0; s < ticks.length; s++) { const b = Math.floor(ticks[s] / per); if (b < nb) counts[rows[s]][b] += 1 / binS; }
+  let worst = 0, bad = 0;
+  for (let r = 0; r < N; r++) {
+    const sorted = Float64Array.from(counts[r]).sort();
+    const d = Math.max(Math.abs(pctile(sorted, 5) - R.rate_p05[r]), Math.abs(pctile(sorted, 95) - R.rate_p95[r]));
+    worst = Math.max(worst, d); if (d > 2e-6) bad++;
+    if (!(R.rate_p95[r] > R.rate_p05[r])) bad++;
+  }
+  check(`percentiles: all ${N} rows' 5th and 95th percentile of rate in ${binS} s bins (${nb} bins) equal a recount from the spikes, and 95th > 5th`,
+        bad === 0, { worstDifference: worst, bad });
+
+  // 2. GPU against CPU
+  const m1 = TS + 0.3 * (TE - TS), m2 = TS + 0.6 * (TE - TS);       // windows placed by the session's length
+  const t0s = [[TS, TE], [m1, Math.min(TE, m1 + 30)], [m1, m1 + 0.05], [m2, m2 + 0.5]];
+  const spans = [[0, Lx.Y], [10, Math.min(Lx.Y, 40)]];
+  const methods = res.search ? ["points", "search"] : ["points"];
+  for (const mode of ["pct", "abs", "norm"]) for (const method of methods) {      // abs and norm are the original scalings
+    let n = 0, badCells = 0, maxRel = 0, extremes = 0;
+    for (const [a, b] of t0s) for (const [n0, n1] of spans) {
+      const v = { T0: a * FS, dT: (b - a) * FS / W, n0, n1 };
+      computeValues(v, W, H, mode, state.eps, method, Lx, "all");
+      const g = readValues(W, H, 0);
+      for (let q = 0; q < 150; q++) {
+        const j = Math.floor(rnd() * W), k = Math.floor(rnd() * H), c = cellCPU(v, W, H, j, k, mode, state.eps, Lx, "all");
+        const d = Math.abs(g[k * W + j] - c.value) / Math.max(1, Math.abs(c.value));     // relative, but absolute below 1
+        n++; maxRel = Math.max(maxRel, d); if (d > 1e-4) badCells++;
+        if (c.value === 0 || c.value === 1) extremes++;
+      }
+    }
+    check(`GPU against CPU, ${mode} scaling, counting by ${method}: ${n} cells over ${t0s.length * spans.length} views`,
+          badCells === 0, { maxDiff: maxRel, badCells, cellsAtZeroOrOne: mode === "pct" ? extremes : undefined });
+  }
+
+  // 3. a single row, 1 s columns, worked out from the spikes
+  {
+    const p = Math.min(20, Lx.Y - 1), row = Lx.order[p], lo5 = R.rate_p05[row], hi95 = R.rate_p95[row];
+    const a = Math.max(Math.ceil(TS), 100), b = a + W;                 // W columns of exactly 1 s
+    const v = { T0: a * FS, dT: FS, n0: p, n1: p + 1 };
+    computeValues(v, W, H, "pct", state.eps, "points", Lx, "all");
+    const g = readValues(W, H, 0);
+    let bad3 = 0, maxd = 0, inRange = 0, nonzero = 0;
+    for (let j = 0; j < W; j++) {
+      const c0 = Math.ceil((a + j) * FS), c1 = Math.ceil((a + j + 1) * FS);
+      let mine = 0;                                                     // this row's spikes in the second
+      for (let s = lowerBound(ticks, c0); s < lowerBound(ticks, c1); s++) if (rows[s] === row) mine++;
+      const want = clamp01((mine - lo5) / (hi95 - lo5));
+      if (want > 0) nonzero++;
+      if (want > 0 && want < 1) inRange++;
+      for (const k of [0, H >> 1, H - 1]) { const d = Math.abs(g[k * W + j] - want); maxd = Math.max(maxd, d); if (d > 2e-5) bad3++; }
+    }
+    check(`one row (position ${p}, 5th to 95th percentile ${lo5} to ${hi95} spikes/s) in ${W} columns of 1 s: every cell is (count - 5th) / (95th - 5th), cut to 0..1`,
+          bad3 === 0 && nonzero > 0, { maxDiff: maxd, bad: bad3, columnsAboveZero: nonzero, columnsBetween0And1: inRange });
+  }
+  const passed = checks.filter((c) => c.pass).length;
+  return { passed, total: checks.length, checks };
+}
+
 // ---------------------------------------------------------------- main
 (async function main() {
   try {
     await load();
     buildLayouts();
     initGL();
+    if (VISOND) VisondMode.defaults(state);
     resetView();
     readHash();
     clampView();
     setupControls();
     Sonify.setup();
     Traces.setup();
+    VideoPanel.setup();
+    if (VISOND) VisondMode.apply();
     syncControls();
     computeLayout();
     setupInteraction();
@@ -1598,11 +1803,34 @@ async function runTests() {
       console.log("trace self-test", r);
       document.getElementById("status").textContent = testNote = `Trace self-test: ${r.passed} of ${r.total} checks passed` +
         ` (${r.traces.length} traces loaded)` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") + "; details in console / window.__traceTest";
+    } else if (new URLSearchParams(location.search).has("audiotest")) {
+      document.getElementById("status").textContent = "Running the audio lane self-test";
+      const r = window.__audioTest = await Traces.audioTest();
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      console.log("audio lane self-test", r);
+      document.getElementById("status").textContent = testNote = r.error ? "Audio lane self-test: " + r.error :
+        `Audio lane self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
+        "; details in console / window.__audioTest";
+    } else if (new URLSearchParams(location.search).has("videotest")) {
+      document.getElementById("status").textContent = "Running the video self-test";
+      const r = window.__videoTest = await VideoPanel.test();
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      console.log("video self-test", r);
+      document.getElementById("status").textContent = testNote = r.error ? "Video self-test: " + r.error :
+        `Video self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
+        "; details in console / window.__videoTest";
+    } else if (new URLSearchParams(location.search).has("pcttest")) {
+      const r = window.__pctTest = runPctTest();
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      console.log("percentile-mode self-test", r);
+      document.getElementById("status").textContent = testNote = r.error ? "Percentile self-test: " + r.error :
+        `Percentile self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
+        "; details in console / window.__pctTest";
     } else if (new URLSearchParams(location.search).has("sonifytest")) {
       document.getElementById("status").textContent = "Running the sonify self-test";
       const r = await Sonify.test();
       const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
-      document.getElementById("status").textContent = testNote = `Sonify self-test: ${r.passed} of ${r.total} checks passed` +
+      document.getElementById("status").textContent = testNote = `${VISOND ? "Sound" : "Sonify"} self-test: ${r.passed} of ${r.total} checks passed` +
         (bad.length ? `; FAILED: ${bad.join("; ")}` : "") + "; details in console / window.__sonifyTest";
       requestRender();
     } else if (new URLSearchParams(location.search).has("test")) {

@@ -5,3 +5,6 @@ data/rows.u16
 refs/
 __pycache__/
 .DS_Store
+# Dropbox collision artifacts (this clone lives in a synced folder)
+*conflicted copy*
+.git [0-9]*

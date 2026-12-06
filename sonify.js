@@ -27,7 +27,7 @@
 // (audio time minus the output latency the browser reports).
 "use strict";
 
-const Sonify = (() => {
+let Sonify = (() => {   // "let": a ViSoND session replaces it with visond_player.js
   const CENTER_MIDI = 69;    // A4 (440 Hz): the middle of the pitch range
   const DR_DB = 36;          // the bottom of the color scale is this far below the top, in dB
   const LOOK_S = 0.3;        // sound is scheduled this far ahead of the playhead
