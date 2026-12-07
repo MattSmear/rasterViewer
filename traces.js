@@ -55,6 +55,9 @@
 //     row of its sniff-rate bin (the fastest sniffing on top). It is the sniff track of the
 //     midimatrix as a piano roll. A mark means at least one inhalation of that bin in that
 //     screen column; zoomed in, each mark is one inhalation.
+//   - after those, a lane for each of VISOND.events (player.json "events": blinks, gaze shifts, any
+//     list of times): one row of marks, drawn like the sniff lane, from the list the player sounds
+//     (each mark plays one drum note; visond_player.js).
 "use strict";
 
 const Traces = (() => {
@@ -396,16 +399,26 @@ const Traces = (() => {
 
   // The sniff inhalations of a ViSoND session as a lane of marks (see the top of this file).
   // sn is VISOND.sniff: times_s and bins of the sniff notes, n_bins, bin_edges_hz, note_ms.
-  function makeEvents(sn, style) {
-    return { name: "sniff_inhalations", label: "Sniffs per s", unit: "Hz", events: true,
-             t: sn.times_s, bins: sn.bins, n: sn.times_s.length, nBins: sn.n_bins,
-             edges: sn.bin_edges_hz || null, dur: sn.note_ms / 1000, ylim: [0, 1],
-             hidden: false, rect: null, info: {}, style };
+  // lane (optional): one of VISOND.events, which makes it a lane of one row (n_bins 1) with its own
+  // name, noun ("blink") and drum note.
+  function makeEvents(sn, style, lane = null) {
+    const tr = { name: "sniff_inhalations", label: "Sniffs per s", unit: "Hz", events: true,
+                 t: sn.times_s, bins: sn.bins, n: sn.times_s.length, nBins: sn.n_bins,
+                 edges: sn.bin_edges_hz || null, dur: sn.note_ms / 1000, ylim: [0, 1],
+                 hidden: false, rect: null, info: {}, style };
+    if (lane) Object.assign(tr, { name: "events_" + lane.key, key: lane.key, label: lane.label, unit: "", noun: lane.noun });
+    return tr;
+  }
+  // The lane of one of VISOND.events: every mark in the one row, in the lane's color if it has one.
+  function makeEventLane(e, style) {
+    const sn = { times_s: e.times_s, bins: new Uint8Array(e.times_s.length), n_bins: 1, note_ms: e.note_ms };
+    return makeEvents(sn, e.color ? { ...style, line: e.color } : style, e);
   }
 
   async function load() {
     await loadFile();
     if (VISOND && VISOND.sniff) list.push(makeEvents(VISOND.sniff, VisondMode.TRACE_STYLE));
+    if (VISOND && VISOND.events) for (const e of VISOND.events) list.push(makeEventLane(e, VisondMode.TRACE_STYLE));
     if (VISOND) frac = fracDefault();
   }
 
@@ -654,6 +667,12 @@ const Traces = (() => {
   }
   // The lines of the readout for those inhalations.
   function eventsText(tr, idx) {
+    if (tr.noun) {                       // a lane of one row (VISOND.events): the noun, the note, the time
+      if (!idx.length) return [`no ${tr.noun} here`];
+      if (idx.length > 1) return [`${idx.length} ${tr.noun}s`];
+      const note = Sonify.eventNote ? Sonify.eventNote(tr.key) : null;
+      return [tr.noun, ...(note ? [`plays ${note}`] : []), `${tr.t[idx[0]].toFixed(3)} s`];
+    }
     if (!idx.length) return ["no inhalation here"];
     const fmt = (x) => String(+x.toPrecision(3));
     const range = (b0, b1) => tr.edges ? `${fmt(tr.edges[b0])} to ${fmt(tr.edges[b1 + 1])} Hz` : `bin ${b0} to ${b1}`;
@@ -1097,10 +1116,46 @@ const Traces = (() => {
             near.includes(i) && one[0] === want && one[one.length - 1] === `${t[i].toFixed(3)} s` &&
             (empty === null || eventsText(lane, eventsNear(lane, empty, R, vw))[0] === "no inhalation here"),
             { near, one, want, empty });
-      const real = list.find((q) => q.events);
-      if (real) check("sniff lane: the page's lane is made from the very list the player sounds",
+      const real = list.find((q) => q.events && q.name === "sniff_inhalations");
+      if (real && VISOND.sniff) check("sniff lane: the page's lane is made from the very list the player sounds",
                       real.t === VISOND.sniff.times_s && real.bins === VISOND.sniff.bins && real.nBins === VISOND.sniff.n_bins,
                       { n: real.n });
+    }
+    // 7b. a lane of events (VISOND.events): one row, a mark at each time, the readout names the noun; the
+    // page's own lanes are made from the very lists the player sounds
+    {
+      const t = [];
+      for (let i = 0; i < 36; i++) t.push(0.1 + i * 0.12 + (i % 7) * 0.001);    // 12 px apart, marks 10 px wide: single and double hits both occur
+      const lane = makeEventLane({ key: "gaze", label: "Gaze shifts", noun: "gaze shift", times_s: t, note_ms: 100 },
+                                 { bg: "#ffffff", line: "#111827", border: null });
+      const c = document.createElement("canvas"); c.width = 500; c.height = 20;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      const R = { x: 10, y: 2, w: 480, h: 16 }, vw = { t0: 0, span: 4.8, shift: 0, dpr: 1 };   // 100 px a second
+      const info = drawEvents(x, lane, R, vw);
+      const pix = (xx, yy) => Array.from(x.getImageData(xx, yy, 1, 1).data);
+      const dark = (p) => p[0] < 40 && p[1] < 50 && p[2] < 70, white = (p) => p[0] > 250 && p[1] > 250 && p[2] > 250;
+      let missing = 0;
+      for (const ti of t) if (!dark(pix(Math.floor(R.x + ti / vw.span * R.w) + 1, R.y + 8))) missing++;
+      const last = t[t.length - 1] + 0.1, firstEmpty = Math.ceil(R.x + last / vw.span * R.w) + 2;
+      let extra = 0, tried = 0;
+      for (let xx = firstEmpty; xx < R.x + R.w; xx++) { tried++; if (!white(pix(xx, R.y + 8))) extra++; }
+      check(`event lane: each of ${t.length} events is a mark in the one row, and ${tried} columns after the last are empty`,
+            missing === 0 && extra === 0 && info.drawn === t.length && lane.nBins === 1 && lane.noun === "gaze shift",
+            { missing, extra, drawn: info.drawn });
+      let bad = 0, kinds = new Set();
+      for (let xx = R.x; xx < R.x + R.w; xx += 3) {
+        const idx = eventsNear(lane, xx + 0.5, R, vw), lines = eventsText(lane, idx);
+        const tOf = (q) => (q - R.x) / R.w * vw.span, tol = 2 / R.w * vw.span;
+        const brute = t.filter((ti) => ti + 0.1 >= tOf(xx + 0.5) - tol && ti <= tOf(xx + 0.5) + tol).length;
+        const want0 = brute === 0 ? "no gaze shift here" : brute === 1 ? "gaze shift" : `${brute} gaze shifts`;
+        kinds.add(Math.min(brute, 2));
+        if (idx.length !== brute || lines[0] !== want0 || (brute === 1 && lines[lines.length - 1] !== `${t[idx[0]].toFixed(3)} s`)) bad++;
+      }
+      check("event lane: the readout says none, one (its time) or how many, against a count over the list", bad === 0 && kinds.size === 3, { bad, kinds: [...kinds] });
+      if (VISOND && VISOND.events) {
+        const sameList = VISOND.events.every((e) => { const q = list.find((l) => l.name === "events_" + e.key); return q && q.t === e.times_s && q.nBins === 1; });
+        check(`event lanes: the page's ${VISOND.events.length} lane(s) are made from the very lists the player sounds`, sameList, { keys: VISOND.events.map((e) => e.key) });
+      }
     }
     // 8. a trace of blocks, on samples made up here: the summaries, the columns drawn from the samples
     // and from the blocks, and the readout, each against a plain loop over the samples

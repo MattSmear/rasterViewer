@@ -80,7 +80,7 @@ const VisondMode = {
 
   // The help text. Its lane paragraph names the lanes this session has (player.json: sniff, breathing, audio).
   help() {
-    const sn = VISOND.sniff, breathing = VISOND.breathing !== false, audio = VISOND.audio, sp = VISOND.spectrogram;
+    const sn = VISOND.sniff, breathing = VISOND.breathing !== false, audio = VISOND.audio, sp = VISOND.spectrogram, evs = VISOND.events;
     const ms = (n) => +(1000 * n / sp.fs).toPrecision(2);
     const ord = (p) => p + (Number.isInteger(p) && !(p % 100 >= 11 && p % 100 <= 13) ? ({ 1: "st", 2: "nd", 3: "rd" }[p % 10] || "th") : "th");
     return `
@@ -94,9 +94,10 @@ const VisondMode = {
   <b>Keys:</b> R reset, A all units, W whole session, + / − zoom time, S or space play and stop.<br><br>
   <b>Play:</b> the picture scrolls under a line, and each spike crossing the line plays one note.
   <b>Speed</b>, next to Play, is how fast it goes compared with real time, and does not change
-  with zoom. Units that fire alike share a note; <b>Notes</b> (in <b>Sound settings</b>) sets how
-  many notes the units are shared among, and a unit higher on the picture is never lower in pitch.
-  Each track has its own instrument.${sn ? " Each inhalation plays one drum note, higher for faster sniffing." : ""}
+  with zoom. ${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
+  many notes the units are shared among${VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.
+  Each track has its own instrument.${sn ? " Each inhalation plays one drum note, higher for faster sniffing." : ""}${evs ? " " +
+    evs.map((e) => `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}
   All spikes sound, whichever the picture shows.${audio ? ` In <b>Sound settings</b>, <b>Song</b> (off when the page opens) plays
   the recording's own sound along with the picture, at the Speed you chose, as a tape does: slower is also lower in pitch.
   <b>Spike notes</b> switches the notes of the spikes off, so that the song plays alone. The song and the spikes each have a volume.` : ""}<br><br>
@@ -134,7 +135,7 @@ const VisondMode = {
   fastest sniffing on top; the lowest and highest rows also take rates below and above that
   range). A mark means at least one inhalation in that row in that screen column; zoomed in, each
   mark is one inhalation. Point at it to read the rate range, the note it plays and its time.
-  The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."} Drag the bar under the lanes to resize them;
+  The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."}${evs ? ` ${evs.map((e) => `<b>${e.label}</b> is a lane with one mark for each ${e.noun}, at its time (${e.times_s.length} in all); zoomed out, a mark is at least one ${e.noun} in that screen column. Point at it to read the time and the drum it plays.`).join(" ")}` : ""} Drag the bar under the lanes to resize them;
   right-click a lane to hide it.<br>
   In a narrow window (a phone held upright) the page is drawn with less text: the options that choose how the picture
   is drawn (Color by, Neurons, Spikes, Cell, Color range, Map) are behind the <b>View</b> button, each lane's name is

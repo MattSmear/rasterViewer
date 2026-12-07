@@ -8,6 +8,9 @@
 //    note number i plays the i-th pitch of the chosen scale from the lowest note up, from pitch
 //    tables that visond.py wrote.
 //  - Each track plays on its own MIDI channel with its own instrument; sniffs on one more.
+//  - Lanes of events (player.json "events": blinks, gaze shifts) play one General MIDI drum note
+//    each (a hand clap, a bass drum), all on channel 9, the drum channel; each lane can be switched
+//    off and given another drum sound.
 //  - A session with audio (the recording's own sound, traces.js) can play it along with the notes:
 //    the Song setting. The audio is handed over half a second at a time, each piece starting at the
 //    audio time the clock gives its first sample, at the Speed chosen (as on a tape: slower is lower
@@ -30,6 +33,8 @@ const VisondPlayer = (() => {
   const SPEEDS = [[0.1, "1/10 of real time"], [0.2, "1/5 of real time"], [1 / 3, "1/3 of real time"],
                   [0.5, "1/2 of real time"], [1, "real time"], [2, "2 × real time"]];
   const noteName = (m) => ROOTS[m % 12] + (Math.floor(m / 12) - 1);
+  // a track's name: the one player.json gives it (the label of a group of units), else its number
+  const trackName = (i) => VISOND.tracks[i].name || `Track ${i + 1}`;
 
   // The opening settings. Matt, 2026-12-03: speed 1/5; sniffs on the Melodic Tom (program 117); ring 127
   // (the most a MIDI controller can say; he asked for 128); "a new note cuts the same note" off.
@@ -42,6 +47,7 @@ const VisondPlayer = (() => {
   let loading = null, failed = "";
   let playing = false, A = null, raf = 0, suspendTimer = 0, flushTimer = 0, frames = 0;
   let next = 0, nextSniff = 0;      // the next spike and sniff not yet handed to the instrument
+  let nextEv = [];                  // the same for each lane of events
   let song = null, audioSrc = null; // the song being played (songNew), and the session's audio (Traces.audio())
   let map = null;            // pitchMap(cfg)
   let shiftCss = 0, head = null, drawn = { x: -1, shift: -1 }, rendered = "", lat = -1;
@@ -50,6 +56,18 @@ const VisondPlayer = (() => {
   // MIDI channel 9 is the drum channel, so it is skipped
   const channelOf = (i) => (i < 9 ? i : i + 1);
   const sniffChannel = () => channelOf(nTracks());
+  // Events (VISOND.events) play drums on the General MIDI drum channel, program 0 (the standard kit).
+  const DRUM_CHANNEL = 9;
+  const DRUMS = ["Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap", "Electric Snare",
+                 "Low Floor Tom", "Closed Hi-Hat", "High Floor Tom", "Pedal Hi-Hat", "Low Tom", "Open Hi-Hat",
+                 "Low-Mid Tom", "Hi-Mid Tom", "Crash Cymbal 1", "High Tom", "Ride Cymbal 1", "Chinese Cymbal",
+                 "Ride Bell", "Tambourine", "Splash Cymbal", "Cowbell", "Crash Cymbal 2", "Vibraslap",
+                 "Ride Cymbal 2", "Hi Bongo", "Low Bongo", "Mute Hi Conga", "Open Hi Conga", "Low Conga",
+                 "High Timbale", "Low Timbale", "High Agogo", "Low Agogo", "Cabasa", "Maracas", "Short Whistle",
+                 "Long Whistle", "Short Guiro", "Long Guiro", "Claves", "Hi Wood Block", "Low Wood Block",
+                 "Mute Cuica", "Open Cuica", "Mute Triangle", "Open Triangle"];      // notes 35 to 81
+  const drumName = (n) => DRUMS[n - 35] || `note ${n}`;
+  const evOn = (e) => `ev_${e.key}_on`, evNote = (e) => `ev_${e.key}_note`;
 
   // ------------------------------------------------------------ pitch
   // The pitch of every row under settings c: unit -> note group -> that step of the scale,
@@ -145,6 +163,11 @@ const VisondPlayer = (() => {
       synth.programChange(ch, sniff ? c.sniffProg : c.prog[i]);
       synth.controllerChange(ch, 72, c.ring);        // MIDI "release time": 64 = the instrument's own
     }
+    if (VISOND.events) {                             // the drum channel: the standard kit, the kit's own release
+      synth.midiChannels[DRUM_CHANNEL].setDrums(true);     // (channel 9 is drums from the start; this says so)
+      synth.programChange(DRUM_CHANNEL, 0);
+      synth.controllerChange(DRUM_CHANNEL, 72, 64);
+    }
   }
 
   function note(synth, ch, pitch, velocity, at, seconds) {
@@ -231,6 +254,7 @@ const VisondPlayer = (() => {
     A = makeAnchor(state.t0, state.t1, layout.W, tH, S.ctx.currentTime, cfg.speed, TE * FS);
     next = lowerBound(ticks, Math.ceil(tH * FS));
     nextSniff = VISOND.sniff ? lowerBound(VISOND.sniff.times_s, tH) : 0;
+    nextEv = (VISOND.events || []).map((e) => lowerBound(e.times_s, tH));
     songRestart(tH);
   }
   const mine = () => A && state.t0 === A.own.t0 && state.t1 === A.own.t1 && layout.W === A.W;
@@ -244,6 +268,15 @@ const VisondPlayer = (() => {
       if (spikePlays(cfg, tr) && at >= now - LATE_S) note(synth, channelOf(tr), map.pitch[row], VISOND.velocity, at, seconds);
     }
     next = end;
+    const evs = VISOND.events || [];
+    for (let l = 0; l < evs.length; l++) {          // blinks, gaze shifts: one drum note each, at its time
+      const e = evs[l], last = due(A, now, e.times_s, nextEv[l], 1);
+      for (let q = nextEv[l]; q < last; q++) {
+        const at = audioTime(A, e.times_s[q]);
+        if (cfg[evOn(e)] && at >= now - LATE_S) note(synth, DRUM_CHANNEL, cfg[evNote(e)], e.velocity, at, e.note_ms / 1000 / A.speed);
+      }
+      nextEv[l] = last;
+    }
     const sn = VISOND.sniff;
     if (!sn) return;
     const send = due(A, now, sn.times_s, nextSniff, 1);
@@ -396,9 +429,10 @@ const VisondPlayer = (() => {
 
   function setup() {
     cfg.on = Array(nTracks()).fill(true);
-    cfg.prog = Array(nTracks()).fill(0);
+    cfg.prog = Array.from({ length: nTracks() }, (_, i) => VISOND.tracks[i].program ?? 0);     // the session may open a track on another instrument
     cfg.notes = VISOND.default_notes;
     cfg.len = VISOND.note_ms;
+    for (const e of VISOND.events || []) { cfg[evOn(e)] = true; cfg[evNote(e)] = e.drum_note; }
     readSettings(pendingHash);
 
     const btn = document.getElementById("sonify");
@@ -476,7 +510,12 @@ const VisondPlayer = (() => {
     const now = document.createElement("div"); now.id = "vnow"; panel.appendChild(now);
     head2("Spikes");
     for (let i = 0; i < nTracks(); i++)
-      row(`Track ${i + 1} (${VISOND.tracks[i].units} units)`, box("on", i), select(instruments, "prog", i, (e) => +e.value));
+      row(`${trackName(i)} (${VISOND.tracks[i].units} units)`, box("on", i), select(instruments, "prog", i, (e) => +e.value));
+    if (VISOND.events) {
+      head2("Drums");
+      const drums = Array.from({ length: 47 }, (_, i) => [i + 35, DRUMS[i]]);
+      for (const e of VISOND.events) row(e.label, box(evOn(e)), select(drums, evNote(e), undefined, (x) => +x.value));
+    }
     if (VISOND.sniff) {
       head2("Sniffs");
       row("Instrument", box("sniffOn"), select(instruments, "sniffProg", undefined, (e) => +e.value));
@@ -500,6 +539,7 @@ const VisondPlayer = (() => {
   let pendingHash = null;
   function toHash(p) {
     for (const k of KEYS) p.set("v" + k, typeof cfg[k] === "boolean" ? +cfg[k] : cfg[k]);
+    for (const e of VISOND.events || []) { p.set("v" + evOn(e), +cfg[evOn(e)]); p.set("v" + evNote(e), cfg[evNote(e)]); }
     p.set("von", cfg.on.map((x) => +x).join(""));
     p.set("vprog", cfg.prog.join("."));
   }
@@ -513,6 +553,10 @@ const VisondPlayer = (() => {
     if (Object.hasOwn(VISOND.ladders, p.get("vscale") || "")) cfg.scale = p.get("vscale");
     if (ROOTS.includes(p.get("vroot"))) cfg.root = p.get("vroot");
     for (const k of ["retrig", "reverb", "sniffOn", "songOn", "spikesOn"]) if (p.has("v" + k)) cfg[k] = p.get("v" + k) === "1";
+    for (const e of VISOND.events || []) {
+      if (p.has("v" + evOn(e))) cfg[evOn(e)] = p.get("v" + evOn(e)) === "1";
+      const x = parseFloat(p.get("v" + evNote(e))); if (Number.isInteger(x) && x >= 35 && x <= 81) cfg[evNote(e)] = x;
+    }
     const on = p.get("von") || "";
     if (on.length === cfg.on.length) cfg.on = [...on].map((c) => c === "1");
     const pr = (p.get("vprog") || "").split(".").map(Number);
@@ -540,9 +584,11 @@ const VisondPlayer = (() => {
         const m = pitchMap({ ...cfg, scale, root: "A", notes, low });
         tried++;
         if (m.pitch.length !== n || [...m.pitch].some((p) => !(p >= 0 && p <= 127))) bad++;
-        for (let r = 1; r < n; r++) if (m.pitch[r] > m.pitch[r - 1]) { bad++; break; }
+        for (let r = 1; r < n; r++)       // (tracks that are not bands of the similarity axis: within a track)
+          if (VISOND.pitch_order !== "none" && m.pitch[r] > m.pitch[r - 1] && (VISOND.pitch_order !== "track" || VISOND.row_track[r] === VISOND.row_track[r - 1])) { bad++; break; }
       }
-      ok("every scale and note count: pitches 0 to 127, never rising down the picture", bad === 0, `${bad} of ${tried} bad`);
+      ok(`every scale and note count: pitches 0 to 127${VISOND.pitch_order === "none" ? " (the rows are in no pitch order: units sorted by number)" : ", never rising down the picture" + (VISOND.pitch_order === "track" ? " (within each track)" : "")}`,
+         bad === 0, `${bad} of ${tried} bad`);
     }
 
     const sim = (name, t0, span, W, speed, stalls) => {
@@ -684,7 +730,7 @@ const VisondPlayer = (() => {
       const struck = (ch, t0) => Array.from({ length: 30 }, (_, i) => [ch, 64, t0 + 0.04 * i, 0.01]);
       const x = await render_(7.6, dry,
         [[0, 60, at[0], 0.01], [0, 72, at[1], 0.01], [sniffChannel(), 48, at[2], 0.01], ...struck(0, 3.0), ...struck(1, 6.0)],
-        (synth) => synth.midiChannels[1].setSystemParameter("monophonicRetrigger", true));
+        (synth) => { synth.programChange(1, 0); synth.midiChannels[1].setSystemParameter("monophonicRetrigger", true); });   // (channel 1: the same piano, whatever the session has there)
       const peak = (a, b) => { let m = 0; for (let i = Math.round(a * sr); i < Math.round(b * sr); i++) m = Math.max(m, Math.abs(x[i])); return m; };
       ok("instrument: silent before the first note", peak(0, 0.499) < 1e-4, peak(0, 0.499).toExponential(1));
       const onset = (t, thr) => { for (let i = Math.round((t - 0.001) * sr); i < x.length; i++) if (Math.abs(x[i]) > thr) return i / sr; return Infinity; };
@@ -702,6 +748,23 @@ const VisondPlayer = (() => {
     } catch (err) {
       ok("instrument: renders", false, err.message);
     }
+    // the drum channel (a session with events): General MIDI note 36 (bass drum) and 39 (hand clap) of the
+    // standard kit, each heard from its time on; the clap is noise (many sign changes a second), the drum a low thump
+    if (VISOND.events) try {
+      const dry = { ...cfg, reverb: false, retrig: false, ring: 64, cap: 350, prog: cfg.prog.map(() => 0), sniffProg: 118 };
+      const x = await render_(2.4, dry, [[DRUM_CHANNEL, 36, 0.5, 0.1], [DRUM_CHANNEL, 39, 1.5, 0.1]]);
+      const win = (t, len) => x.subarray(Math.round(t * sr), Math.round((t + len) * sr));
+      const peakOf = (a) => a.reduce((m, v) => Math.max(m, Math.abs(v)), 0);
+      const cross = (a) => { let c = 0; for (let i = 1; i < a.length; i++) if ((a[i] >= 0) !== (a[i - 1] >= 0)) c++; return c / (a.length / sr); };
+      const kick = win(0.5, 0.1), clap = win(1.5, 0.1);
+      ok("drums: silent before, then a bass drum (note 36) and a hand clap (note 39) heard from their times on",
+         peakOf(win(0.2, 0.28)) < 1e-4 && peakOf(kick) > 1e-3 && peakOf(clap) > 1e-3 && peakOf(win(0.9, 0.5)) < peakOf(kick),
+         `peaks ${peakOf(kick).toExponential(1)} and ${peakOf(clap).toExponential(1)}`);
+      ok("drums: the hand clap has more sign changes a second than the bass drum (noise against a thump)", cross(clap) > 3 * cross(kick),
+         `${Math.round(cross(kick))} and ${Math.round(cross(clap))} a second`);
+    } catch (err) {
+      ok("drums: render", false, err.message);
+    }
     const out = { passed: checks.filter((c) => c.pass).length, total: checks.length, checks };
     window.__sonifyTest = out;
     console.log(JSON.stringify(out, null, 1));
@@ -711,12 +774,15 @@ const VisondPlayer = (() => {
   // The note a sniff in rate bin `bin` plays under the current settings, for the lane's readout;
   // null when sniffs are switched off.
   const sniffNote = (bin) => (cfg.sniffOn ? noteName(sniffPitch(cfg, bin)) : null);
+  // The drum sound a mark of the lane of events `key` plays under the current settings, for the lane's
+  // readout; null when that lane is switched off.
+  const eventNote = (key) => { const e = (VISOND.events || []).find((x) => x.key === key); return e && cfg[evOn(e)] ? drumName(cfg[evNote(e)]) : null; };
 
-  return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, sniffNote,
+  return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, sniffNote, eventNote,
            get playing() { return playing; }, get shiftCss() { return shiftCss; },
            get headX() { return playing && head ? head.x : null; },
            get headT() { return playing && head ? head.t : null; },      // the playhead's recording time, as last computed
            // the playhead's recording time right now, from the audio clock (not the last frame's); for tests
            get nowT() { return playing && A && S ? dataTime(A, S.ctx.currentTime - Math.max(0, lat)) : null; },
-           get debug() { return { cfg, A, next, nextSniff, S, map, song, songNew, songSchedule, songEnd, spikePlays, buildMix }; } };
+           get debug() { return { cfg, A, next, nextSniff, nextEv, S, map, song, songNew, songSchedule, songEnd, spikePlays, buildMix }; } };
 })();

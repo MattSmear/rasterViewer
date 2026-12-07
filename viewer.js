@@ -1115,7 +1115,7 @@ function drawOverlay() {
       ctx.fillText(q.toLocaleString("en-US"), px - 16, yOf(q));
     if (VISOND) for (const sg of meta.segments) {      // name each track beside its band
       const ya = Math.max(py, yOf(sg.start)), yb = Math.min(py + ph, yOf(sg.end));
-      if (yb - ya >= 14 && !compactView()) ctx.fillText(`track ${sg.probe + 1}`, px - 46, (ya + yb) / 2);
+      if (yb - ya >= 14 && !compactView()) ctx.fillText(VISOND && VISOND.tracks && VISOND.tracks[sg.probe] && VISOND.tracks[sg.probe].name || `track ${sg.probe + 1}`, px - 46, (ya + yb) / 2);
     }
   } else {
     // probe and shank bands with labels; clicking a label (or band) zooms to it
