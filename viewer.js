@@ -18,6 +18,9 @@ const L = 150, RM = 118, BOT = 50;            // stage margins (CSS px) around t
 // colour bar narrow with no title, and a menu of fewer controls (visond_mode.js, index.html).
 const COMPACT_PX = 640, L_COMPACT = 52, RM_COMPACT = 44;
 function compactView() { return typeof VISOND !== "undefined" && !!VISOND && window.innerWidth < COMPACT_PX; }
+// A ViSoND session of piano-roll lanes only (player.json "raster": false): the units are not drawn, and the
+// lanes take the height under the video (traces.js).
+function noUnits() { return typeof VISOND !== "undefined" && !!VISOND && VISOND.raster === false; }
 const OV_Y = 8, OV_H = 30;                      // overview strip (CSS px from stage top)
 const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 
@@ -956,7 +959,7 @@ function computeLayout() {
   const pw = Math.max(50, sw - mL - mR), phAll = Math.max(50, sh - TOP - BOT);
   const vp = VideoPanel.panel(phAll, sw);   // height for the video above the lanes (a ViSoND session; 0 without one)
   const tp = Traces.panel(phAll, phAll - vp.gap - vp.h);   // height for the behavioral traces under the raster
-  const ph = phAll - vp.gap - vp.h - tp.gap - tp.h;
+  const ph = noUnits() ? 0 : phAll - vp.gap - vp.h - tp.gap - tp.h;
   const b = state.block;
   const W = Math.max(4, Math.floor(pw * dpr / b)), H = Math.max(4, Math.floor(ph * dpr / b));
   const x0 = Math.round(mL * dpr) / dpr, y0 = Math.round(TOP * dpr) / dpr;  // whole device px
@@ -964,13 +967,14 @@ function computeLayout() {
   // sniffs per second), then the units. The original viewer puts its traces under the raster.
   const lanesTop = Math.round((TOP + vp.h + vp.gap) * dpr) / dpr;
   const ry = VISOND ? Math.round((TOP + vp.h + vp.gap + tp.h + tp.gap) * dpr) / dpr : y0;
-  layout = { dpr, sw, sh, W, H, x: x0, y: ry, w: W * b / dpr, h: H * b / dpr };
+  layout = { dpr, sw, sh, W, H, x: x0, y: ry, w: W * b / dpr, h: noUnits() ? 0 : H * b / dpr };
   // the trace panel (traceH is 0 without one) and the time axis below everything
   if (VISOND) {
     layout.videoY = y0; layout.videoH = vp.h; layout.videoGap = vp.gap;
     layout.traceY = lanesTop; layout.traceH = tp.h; layout.axisY = layout.y + layout.h;
   } else { layout.traceY = layout.y + layout.h + tp.gap; layout.traceH = tp.h; layout.axisY = layout.traceY + tp.h; }
   cvs.width = W; cvs.height = H;
+  cvs.style.display = noUnits() ? "none" : "";
   Object.assign(cvs.style, { left: layout.x + "px", top: layout.y + "px",
                              width: layout.w + "px", height: layout.h + "px" });
   ov = document.getElementById("overlay");
@@ -1070,7 +1074,7 @@ function drawOverlay() {
     ctx.fillStyle = "rgba(78,168,255,0.22)"; ctx.fillRect(wx0, OV_Y, wx1 - wx0, OV_H);
     ctx.strokeStyle = "#4ea8ff"; ctx.strokeRect(wx0 + 0.5, OV_Y + 0.5, wx1 - wx0 - 1, OV_H - 1);
   }
-  if (VISOND) {        // on white, the raster's pale cells need an edge
+  if (VISOND && !noUnits()) {        // on white, the raster's pale cells need an edge
     ctx.strokeStyle = THEME.ink3; ctx.lineWidth = 1;
     ctx.strokeRect(px - 0.5, py - 0.5, pw + 1, ph + 1);
   }
@@ -1095,6 +1099,7 @@ function drawOverlay() {
     ctx.fillText(fmtNum(t, step), xx, ay + 8);
   }
   ctx.fillStyle = ink; ctx.fillText("Time (s)", px + pw / 2, ay + 28);
+  if (noUnits()) { Sonify.drawHead(ctx); return; }     // no unit axis and no color bar
 
   // neuron axis
   const L = lay(), nspan = state.n1 - state.n0;
@@ -1221,6 +1226,12 @@ function updateStatus() {
   // in a ViSoND session the rows are units, and the sound's state comes first
   const words = (text) => VISOND ? text.replace(/\bpositions\b/g, "units").replace(/\bneurons\b/g, "units") : text;
   const sound = VISOND ? Sonify.status().replace(/^ · /, "") : "";
+  if (noUnits()) {
+    document.getElementById("status").textContent = (sound ? sound + " · " : "") +
+      `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)}) · ` +
+      `${nsp.toLocaleString("en-US")} pulses in window`;
+    return;
+  }
   document.getElementById("status").textContent = (sound ? sound + " · " : "") + words(
     `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)}) · ` +
     (state.ymode === "depth"
@@ -1337,7 +1348,7 @@ function setupInteraction() {
     if (IS_MAC && e.ctrlKey) d *= 6;
     const f = Math.exp(d * 0.0015);
     const inLeft = m.x < layout.x, inPlotX = m.x >= layout.x && m.x <= layout.x + layout.w;
-    if (!Traces.hit(m) && !VideoPanel.hit(m) && (inLeft || (e.shiftKey && inPlotX)))   // over the traces or the video: always time
+    if (!noUnits() && !Traces.hit(m) && !VideoPanel.hit(m) && (inLeft || (e.shiftKey && inPlotX)))   // over the traces or the video: always time
       zoomNeurons(f, Math.min(Math.max(nAt(m.y), state.n0), state.n1));
     else zoomTime(f, Math.min(Math.max(tAt(m.x), state.t0), state.t1));
   }, { passive: false });
@@ -1369,7 +1380,7 @@ function setupInteraction() {
       drag = { kind: "overview" }; jumpOverview(m.x); return;
     }
     // over the behavioral traces: right-click hides one; drags change time only
-    const inTr = Traces.hit(m) || VideoPanel.hit(m);
+    const inTr = noUnits() || Traces.hit(m) || VideoPanel.hit(m);      // without units every drag is in time
     if (inTr && e.button === 2) { Traces.hideAt(m); e.preventDefault(); return; }
     // Ctrl + drag, Cmd + drag (macOS) or right-drag
     const boxMode = e.ctrlKey || (IS_MAC && e.metaKey) || e.button === 2;
@@ -1763,6 +1774,7 @@ function runPctTest() {
     initGL();
     if (VISOND) VisondMode.defaults(state);
     resetView();
+    if (VISOND && VISOND.view_s) state.t1 = Math.min(TE, TS + VISOND.view_s);     // a session may open on a window
     readHash();
     clampView();
     setupControls();

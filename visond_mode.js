@@ -47,6 +47,16 @@ const VisondMode = {
   },
 
   // after the original controls are set up
+  // A session of piano-roll lanes only (no units): what chooses how units are drawn is taken out of the bar.
+  applyLanesOnly() {
+    for (const id of ["mode", "ymode", "spikes", "block", "vmin", "cmap", "epsWrap", "burstWrap", "allN", "vviewbtn"]) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const box = el.id.endsWith("Wrap") || el.tagName === "BUTTON" ? el : el.closest("label");
+      if (box) box.style.setProperty("display", "none", "important");
+    }
+  },
+
   apply() {
     document.title = VISOND.title;
     document.getElementById("title").textContent = VISOND.title;
@@ -70,6 +80,7 @@ const VisondMode = {
     more.id = "vviewbtn"; more.textContent = "View"; more.title = "Show or hide the options that choose how the picture is drawn";
     more.addEventListener("click", () => { more.blur(); document.body.classList.toggle("vopen"); });
     document.getElementById("reset").before(more);
+    if (VISOND.raster === false) VisondMode.applyLanesOnly();
     // The menu bar wraps (see index.html): whenever its height changes, the plot area starts under it.
     const bar = document.getElementById("bar");
     new ResizeObserver(() => {
@@ -79,7 +90,38 @@ const VisondMode = {
   },
 
   // The help text. Its lane paragraph names the lanes this session has (player.json: sniff, breathing, audio).
+  // The help of a session of piano-roll lanes only (the electric fish).
+  helpLanes() {
+    const r = VISOND.rolls, silent = r.filter((x) => x.silent).map((x) =>
+      `${x.label}: ${x.silent.toLocaleString("en-US")} of its ${x.times_s.length.toLocaleString("en-US")} marks play nothing, their rows have no note in its note map.`);
+    return `
+  <b>Zoom time:</b> mouse wheel. On a trackpad: two-finger vertical scroll, or pinch.<br>
+  <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
+  <b>Box zoom:</b> Ctrl + drag, ⌘ + drag on a Mac, or right-drag.<br>
+  <b>Keys:</b> R whole session, + / − zoom time, S or space play and stop.<br><br>
+  <b>Lanes</b>, one for each fish (${r.map((x) => x.label).join(", ")}): one mark for each pulse in the data table,
+  at its time, as long as its note, in one of ${r[0].n_rows} rows. The row is 1 over the time since the previous pulse
+  of <b>any</b> fish, in log steps from ${(+r[0].edges_hz[0].toPrecision(3))} Hz (bottom) to
+  ${(+r[0].edges_hz[r[0].n_rows].toPrecision(4))} Hz (top), over the whole session. A mark means at least one pulse in
+  that row in that screen column. Point at it to read the rates of its row, the note it plays, its loudness and its time.
+  Nothing is filtered: a pulse the table gives to the wrong fish is drawn in that fish's lane.
+  ${VISOND.left_out ? `${VISOND.left_out} pulses before time 0, before the video starts, are left out. ` : ""}Right-click a lane to hide it.<br><br>
+  <b>Play:</b> the picture scrolls under a line and each mark crossing it plays its note, with its own loudness (the
+  pulse's peak size, scaled within that fish) and length (from the width of its waveform). <b>Speed</b>, next to Play,
+  is how fast it goes compared with real time. In <b>Sound settings</b> each fish can be switched off or given another
+  instrument.<br><br>
+  <b>Scale</b> (in <b>Sound settings</b>) opens on each fish's own note map: the fish's rows are shifted up by its own
+  number of semitones, then each note is moved to a note of its map. ${silent.join(" ")} Choosing a scale and key
+  replaces every fish's map with that scale, the way Ableton Live's Scale effect does it: each note moves to a note of
+  the scale inside its own octave, so neighboring rows often play the same note and each fish keeps its range. Then no
+  row is silent. The picture does not change.<br><br>
+  <b>Video:</b> above the lanes. It shows the frame at the time under the pointer, otherwise at the middle of the view;
+  while playing it follows the playhead. Drag the bar under it to change its height (double-click: back).<br>
+  The view and the sound settings are saved in the address, so they can be bookmarked.`;
+  },
+
   help() {
+    if (VISOND.raster === false) return VisondMode.helpLanes();
     const sn = VISOND.sniff, breathing = VISOND.breathing !== false, audio = VISOND.audio, sp = VISOND.spectrogram, evs = VISOND.events;
     const ms = (n) => +(1000 * n / sp.fs).toPrecision(2);
     const ord = (p) => p + (Number.isInteger(p) && !(p % 100 >= 11 && p % 100 <= 13) ? ({ 1: "st", 2: "nd", 3: "rd" }[p % 10] || "th") : "th");

@@ -58,6 +58,9 @@
 //   - after those, a lane for each of VISOND.events (player.json "events": blinks, gaze shifts, any
 //     list of times): one row of marks, drawn like the sniff lane, from the list the player sounds
 //     (each mark plays one drum note; visond_player.js).
+//   - a session of piano-roll lanes (player.json "rolls": the electric fish) draws one lane for each, a mark
+//     for every event at its time, in its row (row 0 at the bottom), as long as its own note. With "raster":
+//     false the page has no units, and the lanes take all the height under the video.
 "use strict";
 
 const Traces = (() => {
@@ -415,8 +418,20 @@ const Traces = (() => {
     return makeEvents(sn, e.color ? { ...style, line: e.color } : style, e);
   }
 
+  // One piano-roll lane (VISOND.rolls): the sniff lane's drawing with this lane's own rows, rates and
+  // note lengths, black on white.
+  function makeRoll(r) {
+    const durs = Float64Array.from(r.dur_ms, (ms) => ms / 1000);
+    const tr = makeEvents({ times_s: r.times_s, bins: r.rows, n_bins: r.n_rows, bin_edges_hz: r.edges_hz, note_ms: 0 },
+                          { ...VisondMode.TRACE_STYLE, line: "#111827" });
+    return Object.assign(tr, { name: "roll_" + r.key, key: r.key, label: r.label, roll: true, noun: "pulse",
+                               durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity });
+  }
+  const noUnits = () => !!VISOND && VISOND.raster === false;
+
   async function load() {
     await loadFile();
+    if (VISOND && VISOND.rolls) for (const r of VISOND.rolls) list.push(makeRoll(r));
     if (VISOND && VISOND.sniff) list.push(makeEvents(VISOND.sniff, VisondMode.TRACE_STYLE));
     if (VISOND && VISOND.events) for (const e of VISOND.events) list.push(makeEventLane(e, VisondMode.TRACE_STYLE));
     if (VISOND) frac = fracDefault();
@@ -643,14 +658,15 @@ const Traces = (() => {
     ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
     ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
     ctx.fillStyle = st.line;
-    const w = Math.max(1 / dpr, tr.dur / vw.span * R.w), gap = rh >= 4 ? 1 : 0, mh = Math.max(1 / dpr, rh - gap);
+    // (a piano-roll lane's marks are at least 2 x 2 CSS px, so that single pulses are seen as dots)
+    const least = tr.roll ? 2 : 1 / dpr, w = Math.max(least, tr.dur / vw.span * R.w), gap = rh >= 4 ? 1 : 0, mh = Math.max(least, rh - gap);
     const last = new Float64Array(n).fill(-Infinity);
     let drawn = 0;
     for (let i = lowerBound(tr.t, tL - tr.dur); i < tr.n && tr.t[i] <= tR; i++) {
       const b = tr.bins[i], x = Math.floor(xOfT(tr.t[i]) * dpr) / dpr;
       if (x === last[b]) continue;
       last[b] = x;
-      ctx.fillRect(x, R.y + (n - 1 - b) * rh + gap / 2, w, mh);
+      ctx.fillRect(x, R.y + (n - 1 - b) * rh + gap / 2, tr.durs ? Math.max(least, tr.durs[i] / vw.span * R.w) : w, mh);
       drawn++;
     }
     if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
@@ -661,12 +677,22 @@ const Traces = (() => {
   // Indices of the inhalations whose mark lies within tol CSS px of x (a position in the stage).
   function eventsNear(tr, x, R, vw, tol = 2) {
     const tOfX = (xx) => vw.t0 + (xx - R.x + vw.shift) / R.w * vw.span, out = [];
-    const b = tOfX(x + tol);
-    for (let i = lowerBound(tr.t, tOfX(x - tol) - tr.dur); i < tr.n && tr.t[i] <= b; i++) out.push(i);
+    const a = tOfX(x - tol), b = tOfX(x + tol);          // (tr.dur is the longest mark; tr.durs, each one's own)
+    for (let i = lowerBound(tr.t, a - tr.dur); i < tr.n && tr.t[i] <= b; i++) if (!tr.durs || tr.t[i] + tr.durs[i] >= a) out.push(i);
     return out;
   }
   // The lines of the readout for those inhalations.
   function eventsText(tr, idx) {
+    if (tr.roll) {                       // a piano-roll lane: the row's rates, the note, its loudness, the time
+      if (!idx.length) return [`no ${tr.noun} here`];
+      const hz = (x) => String(+x.toPrecision(3));
+      let lo = Infinity, hi = -Infinity;
+      for (const i of idx) { lo = Math.min(lo, tr.bins[i]); hi = Math.max(hi, tr.bins[i]); }
+      const range = `${hz(tr.edges[lo])} to ${hz(tr.edges[hi + 1])} Hz`;
+      if (idx.length > 1) return [`${idx.length} ${tr.noun}s`, range];
+      const i = idx[0], note = Sonify.rollNote ? Sonify.rollNote(tr.key, tr.bins[i]) : null;
+      return [range, ...(note ? [note === "no sound" ? note : `plays ${note}`] : []), `loudness ${tr.vel[i]} of 127`, `${tr.t[i].toFixed(3)} s`];
+    }
     if (tr.noun) {                       // a lane of one row (VISOND.events): the noun, the note, the time
       if (!idx.length) return [`no ${tr.noun} here`];
       if (idx.length > 1) return [`${idx.length} ${tr.noun}s`];
@@ -694,6 +720,7 @@ const Traces = (() => {
   // plotH: the plot area's height, which the share is of; avail: what is left of it when a video
   // takes the top (the same as plotH when there is none).
   function panel(plotH, avail = plotH) {
+    if (noUnits()) return { gap: 0, h: Math.max(0, avail) };    // no units under them: the lanes take it all
     const n = visible().length;
     if (!n) return { gap: 0, h: 0 };
     const hMin = n * MIN_LANE + (n - 1) * LANE_GAP;          // every lane keeps some height
@@ -758,7 +785,8 @@ const Traces = (() => {
   function place() {
     if (!cv) return;
     const { dpr, sw, x: px, w: pw } = layout, H = layout.traceH || 0;
-    cv.style.display = handle.style.display = H ? "block" : "none";
+    cv.style.display = H ? "block" : "none";
+    handle.style.display = H && !noUnits() ? "block" : "none";      // (nothing to divide the height with)
     if (H) {
       cv.width = Math.round(sw * dpr); cv.height = Math.round(H * dpr);
       Object.assign(cv.style, { top: layout.traceY + "px", width: sw + "px", height: H + "px" });
@@ -1057,7 +1085,13 @@ const Traces = (() => {
       check("panel: lanes fill the panel and share the raster's left and right edges",
             L[0].R.y === 0 && Math.abs(last.y + last.h - layout.traceH) < 1e-6 && L.every(({ R }) => R.x === layout.x && R.w === layout.w),
             { traceH: layout.traceH, n: L.length });
-      if (VISOND) {            // a ViSoND session: lanes at the top of the plot, the raster under them, the axis last
+      if (noUnits()) {
+        check("panel: no units: the lanes run from under the video down to the time axis, and no raster is shown",
+              Math.abs(layout.traceY - Math.round((TOP + layout.videoH + layout.videoGap) * layout.dpr) / layout.dpr) < 1e-6 &&
+              Math.abs(layout.axisY - (layout.traceY + layout.traceH)) < 1e-6 && layout.h === 0 && layout.traceH > 100 &&
+              getComputedStyle(document.getElementById("gl")).display === "none",
+              { traceY: layout.traceY, traceH: layout.traceH, axisY: layout.axisY, rasterH: layout.h });
+      } else if (VISOND) {            // a ViSoND session: lanes at the top of the plot, the raster under them, the axis last
         check("panel: sits above the raster, under the overview strip, and the time axis is under the raster",
               Math.abs(layout.traceY - Math.round((layout.videoY + layout.videoH + layout.videoGap) * layout.dpr) / layout.dpr) < 1e-6 &&
               layout.y >= layout.traceY + layout.traceH + GAP - 1e-6 && Math.abs(layout.axisY - (layout.y + layout.h)) < 1e-6,
@@ -1070,7 +1104,7 @@ const Traces = (() => {
       const hAll = layout.h;
       for (const t of list) t.hidden = true;
       computeLayout();
-      check("panel: with no trace shown it takes no height (the raster reaches the time axis)",
+      if (!noUnits()) check("panel: with no trace shown it takes no height (the raster reaches the time axis)",
             layout.traceH === 0 && layout.axisY === layout.y + layout.h && layout.h > hAll && cv.style.display === "none",
             { traceH: layout.traceH, rasterH: [hAll, layout.h] });
       list.forEach((t, i) => { t.hidden = was[i]; }); frac = wasFrac;
@@ -1155,6 +1189,37 @@ const Traces = (() => {
       if (VISOND && VISOND.events) {
         const sameList = VISOND.events.every((e) => { const q = list.find((l) => l.name === "events_" + e.key); return q && q.t === e.times_s && q.nBins === 1; });
         check(`event lanes: the page's ${VISOND.events.length} lane(s) are made from the very lists the player sounds`, sameList, { keys: VISOND.events.map((e) => e.key) });
+      }
+    }
+    // 7c. a piano-roll lane: every event a mark at its time, in its row, as long as its own note; the readout;
+    // the page's own lanes are made from the very lists the player sounds
+    {
+      const n = 24, edges = Array.from({ length: n + 1 }, (_, i) => 7 * Math.pow(250, i / n));
+      const t = [], rowsT = [], dur = [], vel = [];
+      for (let i = 0; i < 150; i++) { t.push(0.1 + i * 0.031 + rnd() * 0.004); rowsT.push(Math.floor(rnd() * n)); dur.push(10 + rnd() * 15); vel.push(1 + Math.floor(rnd() * 127)); }
+      const lane = makeRoll({ key: "t", label: "Made up", n_rows: n, edges_hz: edges, times_s: t, rows: rowsT, velocity: vel, dur_ms: dur });
+      const c = document.createElement("canvas"); c.width = 1020; c.height = 100;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      const R = { x: 10, y: 2, w: 1000, h: 96 }, vw = { t0: 0, span: 5, shift: 0, dpr: 1 };      // 200 px a second, 4 px a row
+      drawEvents(x, lane, R, vw);
+      const dark = (xx, yy) => { const p = x.getImageData(xx, yy, 1, 1).data; return p[0] < 60 && p[1] < 70 && p[2] < 90; };
+      let missing = 0, wide = 0;
+      for (let i = 0; i < t.length; i++) {
+        const x0 = Math.floor(R.x + t[i] / vw.span * R.w), yy = R.y + (n - 1 - rowsT[i]) * 4 + 1, w = dur[i] / 1000 / vw.span * R.w;
+        if (!dark(x0 + 1, yy)) missing++;
+        if (!dark(x0 + Math.floor(w) - 1, yy)) wide++;                            // as long as its note: dark to near its end
+      }
+      check(`piano-roll lane: each of ${t.length} events is a mark at its time, in its row, as long as its own note`, missing === 0 && wide === 0, { missing, wide });
+      const i = 60, near = eventsNear(lane, R.x + (t[i] + dur[i] / 2000) / vw.span * R.w, R, vw, 0.5);
+      const text = eventsText(lane, [i]), hz = (v) => String(+v.toPrecision(3));
+      check("piano-roll lane: the readout names the event under the pointer: its row's rates, its loudness, its time",
+            near.includes(i) && text[0] === `${hz(edges[rowsT[i]])} to ${hz(edges[rowsT[i] + 1])} Hz` &&
+            text.includes(`loudness ${vel[i]} of 127`) && text[text.length - 1] === `${t[i].toFixed(3)} s` &&
+            eventsText(lane, [])[0] === "no pulse here" && eventsText(lane, [i, i + 1])[0] === "2 pulses", { near, text });
+      if (VISOND && VISOND.rolls) {
+        const same = VISOND.rolls.every((r) => { const q = list.find((l) => l.name === "roll_" + r.key);
+          return q && q.t === r.times_s && q.bins === r.rows && q.vel === r.velocity && q.nBins === r.n_rows && r.dur_ms.every((ms, k) => Math.abs(q.durs[k] - ms / 1000) < 1e-12); });
+        check(`piano-roll lanes: the page's ${VISOND.rolls.length} lanes are made from the very lists the player sounds`, same, { lanes: VISOND.rolls.map((r) => r.label) });
       }
     }
     // 8. a trace of blocks, on samples made up here: the summaries, the columns drawn from the samples

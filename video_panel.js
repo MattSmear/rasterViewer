@@ -40,6 +40,7 @@ const VideoPanel = (() => {
     if (!VISOND || !VISOND.video) return;
     cfg = VISOND.video;
     if (cfg.width > 0 && cfg.height > 0) aspect = cfg.width / cfg.height;
+    if (cfg.frac > 0) frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, cfg.frac));     // a session may set its share of the height
   }
 
   // ------------------------------------------------------------ the panel and its place
@@ -74,7 +75,7 @@ const VideoPanel = (() => {
     handle.addEventListener("mouseenter", () => { grip.style.background = "#4ea8ff"; });
     handle.addEventListener("mouseleave", () => { if (!dragging) grip.style.background = "#6c747d"; });
     handle.addEventListener("mousedown", (e) => { if (e.button === 0) { dragging = true; e.preventDefault(); e.stopPropagation(); } });
-    handle.addEventListener("dblclick", (e) => { e.preventDefault(); frac = null; relayout(); });
+    handle.addEventListener("dblclick", (e) => { e.preventDefault(); frac = cfg.frac > 0 ? cfg.frac : null; relayout(); });
     window.addEventListener("mousemove", (e) => {
       if (!dragging) return;
       const r = stage.getBoundingClientRect(), plotH = Math.max(50, layout.sh - TOP - BOT);
