@@ -12,9 +12,15 @@ const THEMES = {
           burst: "#e05ad0", tonic: "#5ad05a", chip: "#3a424b" },
   light: { ink: "#16191d", ink2: "#3f4650", ink3: "#7a828b", pop: "#c9d2da", strong: "#000000",
            hoverLine: "rgba(0,0,0,0.35)", head: "rgba(0,0,0,0.85)",
-           burst: "#b000a0", tonic: "#00802a", chip: "#c4cad1" },
+           burst: "#b000a0", tonic: "#00802a", chip: "#c4cad1", loop: "#1f6fd0" },
 };
 let THEME = THEMES.dark;
+
+// The lane the page makes itself (Matt, 2026-12-08): marks dropped with M while playing. It is one more lane of
+// events, drawn and sounded as the lab's are (visond_player.js mark), shown from the first mark on (traces.js grow).
+// It opens on Claves; Sound settings, Drums, changes the sound. Marks are not saved: a reload clears them.
+const MARKS_LANE = { key: "my_marks", label: "Marks", noun: "mark", drum_note: 75, note_ms: 100, velocity: 100,
+                     color: "#d9480f", grows: true };
 
 const VisondMode = {
   // the breathing signal: a line in ViSoND's sniff color, no shading, no zero line
@@ -24,6 +30,7 @@ const VisondMode = {
   enter(json) {
     if (json.format !== "browser_visond-1") throw new Error("unknown player.json format " + json.format);
     VISOND = json;
+    VISOND.events = [...(VISOND.events || []), { ...MARKS_LANE, times_s: [] }];
     THEME = THEMES.light;
     document.body.classList.add("visond");
     TOP = 12;      // no overview strip above the plot (viewer.js)
@@ -89,6 +96,32 @@ const VisondMode = {
     }).observe(bar);
   },
 
+  // The help of a session of lanes whose rows are named pitches (behavior marked by hand in Ableton Live,
+  // ViSoND/builders/ableton.py): each lane's rows with the marker's own words, and player.json "about".
+  helpMarked() {
+    const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const r = VISOND.rolls, a = VISOND.about || {};
+    const rows = r.map((x) => `<b>${esc(x.label)}</b>: ` + x.row_tags.map((t, i) => `<b>${esc(t)}</b> ${esc(x.row_words[i])}`).reverse().join(" ")).join("<br>");
+    return `
+  <b>Zoom time:</b> mouse wheel. On a trackpad: two-finger vertical scroll, or pinch.<br>
+  <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
+  <b>Box zoom:</b> Ctrl + drag, ⌘ + drag on a Mac, or right-drag.<br>
+  <b>Keys:</b> R whole session, + / − zoom time, S or space play and stop, M mark.<br><br>
+  ${VisondMode.helpLoop()}<br><br>
+  <b>Lanes</b>, one for each kind of behavior, marked by hand as notes in Ableton Live while watching this video: a
+  mark for each note, from its start to its end. A row is one pitch (higher pitches higher), named at the left as Live
+  names it (C3 = MIDI 60). Zoomed out, a mark is at least one note in that screen column. Point at a mark to read a few
+  of the marker's words and the note's start and end. Right-click a lane to hide it.<br>
+  ${rows}<br><br>
+  ${a.time ? esc(a.time) + " " : ""}${a.past_loop ? `${a.past_loop} notes drawn past the end of a loop set on their clip are shown where they were drawn; Live would not have played them. ` : ""}${a.replays ? `The ${a.replays} repeats Live would have played there are not shown. ` : ""}${(a.left_out || []).length ? `Left out: ${a.left_out.map(esc).join("; ")}.` : ""}<br><br>
+  <b>Play:</b> the picture scrolls under a line and each mark crossing it plays its pitch, as long as the mark.
+  <b>Speed</b>, next to Play, is how fast it goes compared with real time. In <b>Sound settings</b> each lane can be
+  switched off or given another instrument.<br><br>
+  <b>Video:</b> above the lanes. It shows the frame at the time under the pointer, otherwise at the middle of the view;
+  while playing it follows the playhead. Drag the bar under it to change its height (double-click: back).<br>
+  The view and the sound settings are saved in the address, so they can be bookmarked.`;
+  },
+
   // The help text. Its lane paragraph names the lanes this session has (player.json: sniff, breathing, audio).
   // The help of a session of piano-roll lanes only (the electric fish).
   helpLanes() {
@@ -98,7 +131,8 @@ const VisondMode = {
   <b>Zoom time:</b> mouse wheel. On a trackpad: two-finger vertical scroll, or pinch.<br>
   <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
   <b>Box zoom:</b> Ctrl + drag, ⌘ + drag on a Mac, or right-drag.<br>
-  <b>Keys:</b> R whole session, + / − zoom time, S or space play and stop.<br><br>
+  <b>Keys:</b> R whole session, + / − zoom time, S or space play and stop, M mark.<br><br>
+  ${VisondMode.helpLoop()}<br><br>
   <b>Lanes</b>, one for each fish (${r.map((x) => x.label).join(", ")}): one mark for each pulse in the data table,
   at its time, as long as its note, in one of ${r[0].n_rows} rows. The row is 1 over the time since the previous pulse
   of <b>any</b> fish, in log steps from ${(+r[0].edges_hz[0].toPrecision(3))} Hz (bottom) to
@@ -120,9 +154,23 @@ const VisondMode = {
   The view and the sound settings are saved in the address, so they can be bookmarked.`;
   },
 
+  // the loop and the marks, the same words on every page
+  helpLoop() {
+    return `<b>Loop:</b> Shift + drag across the lanes or units chooses a stretch, and Play repeats it. A stretch that
+  fits in the window holds still while the line sweeps across it; a longer one scrolls. Shift + click removes it.<br>
+  <b>Mark:</b> while playing, <b>M</b> drops a mark where the line is, on the <b>Marks</b> lane. From the next time the
+  line reaches it, it plays a drum sound (<b>Marks</b> under <b>Drums</b> in <b>Sound settings</b>). Marks are not saved
+  yet: reloading the page clears them.<br>
+  <b>Save clip</b> (next to Play) saves the loop as a video file at the Speed chosen, to the browser's downloads: the
+  plot as Play shows it, with the notes Play plays (as set in <b>Sound settings</b>)${VISOND.audio ? ` and, only when
+  <b>Song</b> is checked, the recording's own sound` : ""}, at most 60 s long. The sound in the file is AAC, or Opus
+  where the browser cannot make AAC (Firefox).`;
+  },
+
   help() {
-    if (VISOND.raster === false) return VisondMode.helpLanes();
-    const sn = VISOND.sniff, breathing = VISOND.breathing !== false, audio = VISOND.audio, sp = VISOND.spectrogram, evs = VISOND.events;
+    if (VISOND.raster === false) return VISOND.rolls && VISOND.rolls[0].row_names ? VisondMode.helpMarked() : VisondMode.helpLanes();
+    const sn = VISOND.sniff, breathing = VISOND.breathing !== false, audio = VISOND.audio, sp = VISOND.spectrogram;
+    const evs = (VISOND.events || []).filter((e) => !e.grows);       // the lab's lanes (the Marks lane has its own words)
     const ms = (n) => +(1000 * n / sp.fs).toPrecision(2);
     const ord = (p) => p + (Number.isInteger(p) && !(p % 100 >= 11 && p % 100 <= 13) ? ({ 1: "st", 2: "nd", 3: "rd" }[p % 10] || "th") : "th");
     return `
@@ -133,12 +181,13 @@ const VisondMode = {
   <b>Box zoom:</b> Ctrl + drag, ⌘ + drag on a Mac, or right-drag.<br>
   <b>Click a spot</b> to see the time, the unit's number, its track, its average firing rate and
   its 5th and 95th percentile rates (Esc clears), or hold Option to have it follow the pointer.<br>
-  <b>Keys:</b> R reset, A all units, W whole session, + / − zoom time, S or space play and stop.<br><br>
+  <b>Keys:</b> R reset, A all units, W whole session, + / − zoom time, S or space play and stop, M mark.<br><br>
+  ${VisondMode.helpLoop()}<br><br>
   <b>Play:</b> the picture scrolls under a line, and each spike crossing the line plays one note.
   <b>Speed</b>, next to Play, is how fast it goes compared with real time, and does not change
   with zoom. ${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
   many notes the units are shared among${VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.
-  Each track has its own instrument.${sn ? " Each inhalation plays one drum note, higher for faster sniffing." : ""}${evs ? " " +
+  Each track has its own instrument.${sn ? " Each inhalation plays one drum note, higher for faster sniffing." : ""}${evs.length ? " " +
     evs.map((e) => `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}
   All spikes sound, whichever the picture shows.${audio ? ` In <b>Sound settings</b>, <b>Song</b> (off when the page opens) plays
   the recording's own sound along with the picture, at the Speed you chose, as a tape does: slower is also lower in pitch.
@@ -177,7 +226,7 @@ const VisondMode = {
   fastest sniffing on top; the lowest and highest rows also take rates below and above that
   range). A mark means at least one inhalation in that row in that screen column; zoomed in, each
   mark is one inhalation. Point at it to read the rate range, the note it plays and its time.
-  The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."}${evs ? ` ${evs.map((e) => `<b>${e.label}</b> is a lane with one mark for each ${e.noun}, at its time (${e.times_s.length} in all); zoomed out, a mark is at least one ${e.noun} in that screen column. Point at it to read the time and the drum it plays.`).join(" ")}` : ""} Drag the bar under the lanes to resize them;
+  The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."}${evs.length ? ` ${evs.map((e) => `<b>${e.label}</b> is a lane with one mark for each ${e.noun}, at its time (${e.times_s.length} in all); zoomed out, a mark is at least one ${e.noun} in that screen column. Point at it to read the time and the drum it plays.`).join(" ")}` : ""} Drag the bar under the lanes to resize them;
   right-click a lane to hide it.<br>
   In a narrow window (a phone held upright) the page is drawn with less text: the options that choose how the picture
   is drawn (Color by, Neurons, Spikes, Cell, Color range, Map) are behind the <b>View</b> button, each lane's name is

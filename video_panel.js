@@ -27,6 +27,7 @@ const VideoPanel = (() => {
   let frac = null;                           // share of the plot height; null: fit the video's width, up to CAP
   let aspect = 16 / 9;                       // width / height of the video
   let following = false, seeking = false, seekSince = 0, wantT = null, hoverT = null, viewT = 0;
+  let onHold = false;                        // a clip is being saved: the panel stays on its frame (visond_clip.js)
 
   const fps = () => (cfg && cfg.fps > 0 ? cfg.fps : 100);
   const offset = () => (cfg && cfg.offset_s) || 0;
@@ -125,8 +126,12 @@ const VideoPanel = (() => {
     if (!vid.paused) vid.pause();
     pump();
   }
-  const sync = (viewMid) => { viewT = viewMid; if (!following) show(hoverT === null ? viewT : hoverT); };
-  const hover = (t) => { hoverT = t; if (!following) show(hoverT === null ? viewT : hoverT); };
+  const sync = (viewMid) => { viewT = viewMid; if (!following && !onHold) show(hoverT === null ? viewT : hoverT); };
+  const hover = (t) => { hoverT = t; if (!following && !onHold) show(hoverT === null ? viewT : hoverT); };
+  // While a clip is saved the panel does not seek (the clip reads the video file itself). The pointer's time is
+  // forgotten, so the next sync after shows the view's own middle.
+  const hold = (on) => { onHold = !!on; hoverT = null; if (on) wantT = null; };
+  const videoTime = (t) => frameTime(t - offset());     // the video time of the frame shown for recording time t
 
   // While playing: t is the playhead (recording time), speed the Speed menu's value.
   function follow(t, speed) {
@@ -145,6 +150,11 @@ const VideoPanel = (() => {
     } else {
       vid.playbackRate = Math.min(1.5 * speed, Math.max(0.5 * speed, speed - drift / NUDGE_S));
     }
+  }
+  // a loop's repeat (visond_player.js): go back at once; the drift rule would not jump for a loop under 0.1 s
+  function jump(t, speed) {
+    if (!vid || !following || vid.readyState === 0) return;
+    vid.playbackRate = speed; vid.currentTime = frameTime(t - offset());
   }
   function unfollow() {
     if (!vid) return;
@@ -248,7 +258,7 @@ const VideoPanel = (() => {
     return { passed, total: checks.length, checks };
   }
 
-  return { load, setup, panel, place, hit, sync, hover, follow, unfollow, toHash, fromHash, test,
+  return { load, setup, panel, place, hit, sync, hover, follow, jump, unfollow, toHash, fromHash, test, hold, videoTime,
            get active() { return !!cfg; }, get element() { return vid; },
            get debug() { return { cfg, aspect, frac, following, seeking, wantT, hoverT, viewT }; } };
 })();

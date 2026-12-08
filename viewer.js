@@ -1052,6 +1052,22 @@ function fmtDur(s) {
 }
 function fmtCbar(x) { return x >= 1 ? x.toLocaleString("en-US") : String(+x.toPrecision(2)); }
 
+// browser_visond: the stretch Play repeats (visond_player.js): a line at each end through the lanes and the units
+// (traces.js draws them on the lanes), and a bar on the time axis. The data are not tinted.
+function drawLoop(ctx) {
+  const lp = VISOND && Sonify.loopShown;
+  if (!lp) return;
+  const { x: px, w: pw } = layout, span = state.t1 - state.t0;
+  const xOf = (t) => px + (t - state.t0) / span * pw - Sonify.shiftCss;
+  const top = layout.traceH ? layout.traceY : layout.y, x0 = xOf(lp.a), x1 = xOf(lp.b);
+  ctx.save();
+  ctx.fillStyle = THEME.loop;
+  for (const x of [x0, x1]) if (x >= px - 0.5 && x <= px + pw + 0.5) ctx.fillRect(x - 0.75, top, 1.5, layout.axisY - top);
+  const a = Math.max(px, x0), b = Math.min(px + pw, x1);
+  if (b > a) ctx.fillRect(a, layout.axisY, b - a, 4);
+  ctx.restore();
+}
+
 function drawOverlay() {
   const { dpr, x: px, y: py, w: pw, h: ph } = layout;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1099,6 +1115,7 @@ function drawOverlay() {
     ctx.fillText(fmtNum(t, step), xx, ay + 8);
   }
   ctx.fillStyle = ink; ctx.fillText("Time (s)", px + pw / 2, ay + 28);
+  drawLoop(ctx);
   if (noUnits()) { Sonify.drawHead(ctx); return; }     // no unit axis and no color bar
 
   // neuron axis
@@ -1229,7 +1246,7 @@ function updateStatus() {
   if (noUnits()) {
     document.getElementById("status").textContent = (sound ? sound + " · " : "") +
       `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)}) · ` +
-      `${nsp.toLocaleString("en-US")} pulses in window`;
+      `${nsp.toLocaleString("en-US")} ${(VISOND.rolls && VISOND.rolls[0].noun) || "pulse"}s in window`;
     return;
   }
   document.getElementById("status").textContent = (sound ? sound + " · " : "") + words(
@@ -1374,6 +1391,13 @@ function setupInteraction() {
     const m = toLocal(e);
     // preventDefault below keeps focus where it was; release it so the keys work
     if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+    // browser_visond: Shift + drag across the lanes or units chooses the stretch Play repeats; Shift + click removes it
+    if (VISOND && e.button === 0 && e.shiftKey && !e.ctrlKey && !e.metaKey && m.x >= layout.x && m.x <= layout.x + layout.w &&
+        m.y >= loopTop() && m.y <= layout.axisY + 24) {
+      drag = { kind: "loop", x: m.x, y: m.y };
+      Sonify.holdView(true);        // a scrolling picture holds under the pointer, so the box is the stretch chosen
+      e.preventDefault(); return;
+    }
     const hb = e.button === 0 && hitAt(m);
     if (hb) { state.n0 = hb.n0; state.n1 = hb.n1; clampView(); requestRender(); e.preventDefault(); return; }
     if (!VISOND && m.y >= OV_Y && m.y <= OV_Y + OV_H && m.x >= layout.x && m.x <= layout.x + layout.w) {
@@ -1389,6 +1413,10 @@ function setupInteraction() {
     e.preventDefault();
   });
   const hitAt = (m) => hitboxes.find((h) => m.x >= h.x0 && m.x <= h.x1 && m.y >= h.y0 && m.y <= h.y1);
+  // the loop's gesture: where it can start, the time under x as drawn (a scrolling view is shifted), and x kept on the plot
+  const loopTop = () => (layout.traceH ? layout.traceY : layout.y);
+  const tShown = (x) => state.t0 + (x - layout.x + (VISOND ? Sonify.shiftCss : 0)) / layout.w * (state.t1 - state.t0);
+  const onPlotX = (x) => Math.min(layout.x + layout.w, Math.max(layout.x, x));
   window.addEventListener("mousemove", (e) => {
     const m = toLocal(e);
     lastMouse = m; altHeld = e.altKey;
@@ -1411,10 +1439,19 @@ function setupInteraction() {
         height: Math.abs(m.y - drag.y) + "px" });
     } else if (drag && drag.kind === "overview") {
       jumpOverview(m.x);
+    } else if (drag && drag.kind === "loop") {
+      const x = onPlotX(m.x);
+      Object.assign(box.style, { display: "block", left: Math.min(x, drag.x) + "px", top: loopTop() + "px",
+        width: Math.abs(x - drag.x) + "px", height: (layout.axisY - loopTop()) + "px" });
     } else showHover(altHeld ? m : pinned);
   });
   window.addEventListener("mouseup", (e) => {
-    if (drag && drag.kind === "box") {
+    if (drag && drag.kind === "loop") {
+      box.style.display = "none";
+      const x = onPlotX(toLocal(e).x), ends = [tShown(drag.x), tShown(x)];      // both ends from the picture as it is
+      Sonify.holdView(false);
+      if (Math.abs(x - drag.x) <= 4) Sonify.clearLoop(); else Sonify.setLoop(...ends);
+    } else if (drag && drag.kind === "box") {
       box.style.display = "none";
       const m = toLocal(e);
       if (Math.abs(m.x - drag.x) > 4) {
@@ -1455,6 +1492,15 @@ function setupInteraction() {
   }
 
   window.addEventListener("keydown", (e) => {
+    // browser_visond: M drops a mark where the line is, while playing. It works wherever the keyboard is, a slider, a
+    // menu or a number box included (an m means nothing there), except where letters are typed.
+    const el = e.target, typing = el.tagName === "TEXTAREA" || el.isContentEditable ||
+      (el.tagName === "INPUT" && ["text", "search", "email", "password", "url", "tel"].includes(el.type));
+    if (VISOND && (e.key === "m" || e.key === "M") && !e.ctrlKey && !e.metaKey && !e.altKey && !typing) {
+      e.preventDefault();
+      if (!e.repeat) Sonify.mark(e.timeStamp);
+      return;
+    }
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
     if (e.ctrlKey || e.metaKey) return;        // Ctrl / Cmd combinations belong to the browser
     const ts = state.t1 - state.t0, ns = state.n1 - state.n0;
@@ -1779,6 +1825,7 @@ function runPctTest() {
     clampView();
     setupControls();
     Sonify.setup();
+    if (VISOND) Clip.setup();          // the Save clip button (visond_clip.js)
     Traces.setup();
     VideoPanel.setup();
     if (VISOND) VisondMode.apply();
@@ -1831,6 +1878,14 @@ function runPctTest() {
       document.getElementById("status").textContent = testNote = r.error ? "Video self-test: " + r.error :
         `Video self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
         "; details in console / window.__videoTest";
+    } else if (new URLSearchParams(location.search).has("cliptest")) {
+      document.getElementById("status").textContent = "Running the clip self-test";
+      const r = window.__clipTest = await Clip.test(new URLSearchParams(location.search).get("cliptest"));
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      console.log("clip self-test", r);
+      document.getElementById("status").textContent = testNote = r.error ? "Clip self-test: " + r.error :
+        `Clip self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
+        "; details in console / window.__clipTest";
     } else if (new URLSearchParams(location.search).has("pcttest")) {
       const r = window.__pctTest = runPctTest();
       const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);

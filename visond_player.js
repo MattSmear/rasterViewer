@@ -26,6 +26,12 @@
 //    columns on a fixed grid with the line at its middle, and the line moves where the view
 //    cannot. Notes are handed to the instrument a little ahead of the line, each with the
 //    audio time at which it is to start.
+//  - A loop (Shift + drag, viewer.js): Play repeats the stretch [a, b). Each pass is the same clock moved on
+//    by the loop's length, and the next pass's notes are handed over ahead like any others, so there is no
+//    gap; nothing at or after b sounds. A loop that fits in the view holds the picture still and the line
+//    sweeps across it; a longer one scrolls as Play does. The song is cut at b and goes on from a.
+//  - Marks (M while playing, Matt 2026-12-08): a mark at the line's time, on one more lane of events made by
+//    the page (visond_mode.js MARKS_LANE). It first sounds the next time the line reaches it.
 "use strict";
 
 const VisondPlayer = (() => {
@@ -52,9 +58,14 @@ const VisondPlayer = (() => {
   let S = null;              // { ctx, synth, master }
   let loading = null, failed = "";
   let playing = false, A = null, raf = 0, suspendTimer = 0, flushTimer = 0, frames = 0;
-  let next = 0, nextSniff = 0;      // the next spike and sniff not yet handed to the instrument
-  let nextEv = [];                  // the same for each lane of events
-  let nextRoll = [];                // the same for each piano-roll lane
+  let loop = null;                  // { a, b }: the stretch Play repeats, in recording seconds, or null
+  let cur = null;                   // what has been handed to the instrument: indices(), and the loop's pass
+  let heardPass = 0, wasStill = null;
+  let held = false;                 // a Shift drag is choosing a loop: the picture holds under the pointer
+  let flash = "", flashUntil = 0, flashTimer = 0;   // a short note for the status line
+  let saving = false;               // a clip is being saved (visond_clip.js): nothing starts, the loop stays
+  let startToken = 0, saveToken = -1;   // each Play takes a number, and so does Save clip: a Play still waiting ends
+  let posing = null;                // while a clip's frames are drawn: { view }, the view to put back
   let rollPitch = [];               // each lane's pitch for every row, under the settings
   let song = null, audioSrc = null; // the song being played (songNew), and the session's audio (Traces.audio())
   let map = null;            // pitchMap(cfg)
@@ -78,6 +89,8 @@ const VisondPlayer = (() => {
   const evOn = (e) => `ev_${e.key}_on`, evNote = (e) => `ev_${e.key}_note`;
   // piano-roll lanes; with units too, their channels come after the tracks' and the sniffs'
   const rolls = () => VISOND.rolls || [];
+  // lanes of rates have a Scale control (player.json "scale_maps"); lanes of named pitches play them as they are
+  const scaled = () => !!VISOND.scale_maps && Object.keys(VISOND.scale_maps).length > 0;
   const hasUnits = () => VISOND.raster !== false;
   const rollChannel = (l) => channelOf((hasUnits() ? nTracks() + 1 : 0) + l);
 
@@ -125,6 +138,79 @@ const VisondPlayer = (() => {
     while (j < times.length && times[j] * unit < horizon) j++;
     return j;
   }
+  // position() for a loop longer than the view: the line is where recording time t is, and the view can go back
+  // (to column kmin, the session's start) after the repeat.
+  function positionAt(a, t, kmin) {
+    const P = a.PA + (t - a.tH) * FS / a.dT;
+    let k = Math.floor(P - a.W / 2), frac = P - a.W / 2 - k;
+    if (k < kmin) { k = kmin; frac = 0; }
+    if (k >= a.kmax) { k = a.kmax; frac = 0; }
+    return { P, k, frac, col: P - k };
+  }
+
+  // ------------------------------------------------------------ the loop, and what has been handed over
+  // The clock runs on through the repeats (u, unwrapped); the recording time stays in [a, b).
+  function wrapT(lp, u) {
+    if (!lp) return u;
+    const len = lp.b - lp.a;
+    return lp.a + (((u - lp.a) % len) + len) % len;
+  }
+  const passOf = (lp, u) => Math.floor((u - lp.a) / (lp.b - lp.a));
+  // The next index of every list at recording time t: nothing from t on has been handed over. lists:
+  // { spikes (ticks, or null), sniff (or null), events, rolls, rollOn, rollPitch }.
+  function indices(lists, t) {
+    return { next: lists.spikes ? lowerBound(lists.spikes, Math.ceil(t * FS)) : 0,
+             nextSniff: lists.sniff ? lowerBound(lists.sniff.times_s, t) : 0,
+             nextEv: lists.events.map((e) => lowerBound(e.times_s, t)),
+             nextRoll: lists.rolls.map((r) => lowerBound(r.times_s, t)), pos: t };
+  }
+  // Hands over what is due on anchor a, up to recording time `end` (Infinity: no end). A note goes to out.*
+  // unless it is more than LATE_S late; cur moves on, and cur.pos says up to when everything has gone.
+  function handOver(a, cur, now, end, lists, out) {
+    const upto = (times, j, limit) => (end === Infinity ? j : Math.min(j, lowerBound(times, limit)));
+    const onTime = (at) => at >= now - LATE_S;
+    if (lists.spikes) {
+      const j = upto(lists.spikes, due(a, now, lists.spikes, cur.next, 1 / FS), Math.ceil(end * FS));
+      for (let q = cur.next; q < j; q++) { const at = audioTime(a, lists.spikes[q] / FS); if (onTime(at)) out.spike(q, at); }
+      cur.next = Math.max(cur.next, j);
+    }
+    dueRolls(a, now, lists.rolls, cur.nextRoll, lists.rollOn, out.roll, lists.rollPitch, end);
+    lists.events.forEach((e, l) => {
+      const j = upto(e.times_s, due(a, now, e.times_s, cur.nextEv[l], 1), end);
+      for (let q = cur.nextEv[l]; q < j; q++) { const at = audioTime(a, e.times_s[q]); if (onTime(at)) out.event(l, at); }
+      cur.nextEv[l] = Math.max(cur.nextEv[l], j);
+    });
+    if (lists.sniff) {
+      const t = lists.sniff.times_s, j = upto(t, due(a, now, t, cur.nextSniff, 1), end);
+      for (let q = cur.nextSniff; q < j; q++) { const at = audioTime(a, t[q]); if (onTime(at)) out.sniff(q, at); }
+      cur.nextSniff = Math.max(cur.nextSniff, j);
+    }
+    cur.pos = Math.min(a.tH + (now + LOOK_S - a.aA) * a.speed, end);
+  }
+  // Everything due by `now`. On a loop each pass is the same anchor moved on by the loop's length, so a note at
+  // t in pass n sounds when the unwrapped time reaches t + n lengths. Pure in what it is given.
+  function scheduleTo(a, lp, cur, now, lists, out) {
+    if (!lp) { handOver(a, cur, now, Infinity, lists, out); return; }
+    const len = lp.b - lp.a;
+    const gone = Math.floor((a.tH + (now - LATE_S - a.aA) * a.speed - lp.a) / len);   // passes wholly past (a stall)
+    if (gone > cur.pass) Object.assign(cur, indices(lists, lp.a), { pass: gone });
+    for (;;) {
+      handOver({ ...a, tH: a.tH - cur.pass * len }, cur, now, lp.b, lists, out);
+      if (cur.pos < lp.b) return;
+      Object.assign(cur, indices(lists, lp.a), { pass: cur.pass + 1 });
+    }
+  }
+  // A new mark takes its place in lane l's list. One at a time already handed over sounds from the next pass.
+  function insertMark(times, cur, l, t) {
+    const p = lowerBound(times, t);
+    times.splice(p, 0, t);
+    if (cur && t < cur.pos) cur.nextEv[l]++;
+    return p;
+  }
+  // The recording time at which a key went down: what was heard then, the clock read back to the key's own
+  // time stamp (milliseconds on the clock of performance.now()).
+  const keyTime = (a, lp, audioNow, latency, nowMs, stampMs) =>
+    wrapT(lp, dataTime(a, audioNow - latency - (nowMs - stampMs) / 1000));
 
   // ------------------------------------------------------------ the instrument
   // The instrument file (a SoundFont). player.json names it as one file (soundfont.url), or, for a
@@ -222,7 +308,7 @@ const VisondPlayer = (() => {
   function songNew(ctx, dest, tData, fs) {
     const bus = ctx.createGain();
     bus.connect(dest);
-    return { bus, pos: Math.max(0, Math.floor(tData * fs)), sources: [] };
+    return { bus, pos: Math.max(0, Math.floor(tData * fs)), pass: 0, sources: [] };    // pass: the loop's, see songSchedule
   }
   function songEnd(ctx, sg) {            // a quick fade, then everything of it stops
     if (!sg) return;
@@ -234,11 +320,22 @@ const VisondPlayer = (() => {
   // start at the audio time the anchor a gives its first sample, at playback rate a.speed. src is
   // { fs, n, window(lo, hi), prefetch(lo, hi) }; a half second whose samples have not arrived is tried
   // again at the next call, one that is wholly in the past (after a stall) is left out, one that is
-  // partly past starts from where the line is.
-  function songSchedule(ctx, sg, a, src, now) {
+  // partly past starts from where the line is. On a loop (lp) a piece ends at the loop's end, and the next
+  // is the loop's start, one pass later. A loop of a few ms needs many pieces a frame, so more are allowed there,
+  // and passes wholly past are skipped at once.
+  function songSchedule(ctx, sg, a, src, now, lp = null) {
     const CH = Math.round(src.fs / 2);
-    for (let n = 0; n < 4 && sg.pos < src.n; n++) {
-      const lo = sg.pos, hi = Math.min(src.n, lo + CH), at = audioTime(a, lo / src.fs);
+    const end = lp ? Math.min(src.n, Math.floor(lp.b * src.fs)) : src.n;
+    const first = lp ? Math.max(0, Math.floor(lp.a * src.fs)) : 0;
+    if (lp) {
+      const nowPass = passOf(lp, dataTime(a, now));
+      if (nowPass > sg.pass) { sg.pass = nowPass; sg.pos = first; }
+    }
+    for (let n = 0; n < (lp ? 64 : 4); n++) {
+      if (lp && sg.pos >= end && end > first) { sg.pos = first; sg.pass++; }
+      if (sg.pos >= end) break;
+      const lo = sg.pos, hi = Math.min(end, lo + CH);
+      const at = audioTime(a, lo / src.fs + (lp ? sg.pass * (lp.b - lp.a) : 0));
       if (at > now + SONG_LOOK_S) break;
       if (at + (hi - lo) / src.fs / a.speed < now) { sg.pos = hi; continue; }
       const w = src.window(lo, hi);
@@ -257,15 +354,17 @@ const VisondPlayer = (() => {
       sg.pos = hi;
     }
     src.prefetch(sg.pos, sg.pos + 3 * CH);
+    if (lp && sg.pos + 3 * CH > end) src.prefetch(first, first + 3 * CH);     // the repeat's first pieces
   }
 
   const audioOf = () => audioSrc || (audioSrc = typeof Traces !== "undefined" && Traces.audio ? Traces.audio() : null);
   const songWanted = () => !!(cfg.songOn && VISOND.audio && audioOf());
-  // (re)start the song from data time tData on the current anchor, or end it when it is not wanted
-  function songRestart(tData) {
+  // (re)start the song from data time tData (in the loop's pass `pass`) on the current anchor, or end it when
+  // it is not wanted
+  function songRestart(tData, pass = 0) {
     if (S && song) songEnd(S.ctx, song);
     song = S && A && songWanted() ? songNew(S.ctx, S.master, tData, audioOf().fs) : null;
-    if (song) song.bus.gain.value = cfg.songVol;
+    if (song) { song.pass = pass; song.bus.gain.value = cfg.songVol; }
   }
 
   // The pitch of every row of lane r under settings c: its own note map's, or the chosen scale and key applied
@@ -283,9 +382,11 @@ const VisondPlayer = (() => {
   // The notes of the piano-roll lanes that are due: pure in what it is given, so the self-test runs it
   // on a made-up clock. idx[l] is lane l's next note not handed over, and is moved on; emit(lane, pitch,
   // velocity, audio time, seconds) takes each note. A switched-off lane and a silent row hand over nothing.
-  function dueRolls(a, now, list, idx, on, emit, pitches = list.map((r) => r.pitch)) {
+  // `until` (a loop's end): nothing at or after it is handed over.
+  function dueRolls(a, now, list, idx, on, emit, pitches = list.map((r) => r.pitch), until = Infinity) {
     for (let l = 0; l < list.length; l++) {
-      const r = list[l], last = due(a, now, r.times_s, idx[l], 1);
+      const r = list[l], d = due(a, now, r.times_s, idx[l], 1);
+      const last = until === Infinity ? d : Math.max(idx[l], Math.min(d, lowerBound(r.times_s, until)));
       for (let q = idx[l]; q < last; q++) {
         const at = audioTime(a, r.times_s[q]), pitch = pitches[l][r.rows[q]];
         if (on[l] && pitch >= 0 && at >= now - LATE_S) emit(l, pitch, r.velocity[q], at, r.dur_ms[q] / 1000 / a.speed);
@@ -295,44 +396,194 @@ const VisondPlayer = (() => {
   }
 
   // ------------------------------------------------------------ playing
+  // what the session sounds, as scheduleTo wants it
+  const sessionLists = () => ({ spikes: hasUnits() ? ticks : null, sniff: VISOND.sniff || null, events: VISOND.events || [],
+                                rolls: rolls(), rollOn: cfg.rollOn, rollPitch });
   function anchor(tH) {
     A = makeAnchor(state.t0, state.t1, layout.W, tH, S.ctx.currentTime, cfg.speed, TE * FS);
-    next = lowerBound(ticks, Math.ceil(tH * FS));
-    nextSniff = VISOND.sniff ? lowerBound(VISOND.sniff.times_s, tH) : 0;
-    nextEv = (VISOND.events || []).map((e) => lowerBound(e.times_s, tH));
-    nextRoll = rolls().map((r) => lowerBound(r.times_s, tH));
+    cur = { ...indices(sessionLists(), tH), pass: 0 };
+    heardPass = 0;
     songRestart(tH);
   }
   const mine = () => A && state.t0 === A.own.t0 && state.t1 === A.own.t1 && layout.W === A.W;
-  const grid = () => (playing && mine() && !A.fresh ? { T0: A.T0a, dT: A.dT, j0: A.k } : null);
+  // a loop that fits in the view: the picture holds still and the line sweeps across it
+  const stillNow = () => !!loop && loop.b - loop.a <= (state.t1 - state.t0) * (1 + 1e-9);
+  const lineShown = () => playing || !!posing;      // the line is drawn: playing, or drawing a clip's frame
+  const grid = () => (lineShown() && mine() && !A.fresh && !stillNow() ? { T0: A.T0a, dT: A.dT, j0: A.k } : null);
+  // The columns of a new view on the same clock: what has been handed over, the loop's pass and the song stay.
+  const regrid = () => { A = makeAnchor(state.t0, state.t1, layout.W, A.tH, A.aA - LEAD_S, A.speed, TE * FS); };
+  // While a Shift drag chooses a loop the picture holds under the pointer (viewer.js); the sound goes on.
+  function holdView(on) {
+    held = !!on;
+    if (!held) wasStill = null;
+  }
+  // the recording time the notes are being handed over from (the audio clock now, not what is heard)
+  const nowRec = () => wrapT(loop, dataTime(A, S.ctx.currentTime));
 
+  // What each kind of note sounds like on `synth` at `speed` (the units' pitches from pitches.pitch): handOver's
+  // `out`, for Play and for a saved clip's sound alike.
+  function voices(synth, speed, pitches) {
+    const seconds = cfg.len / 1000 / speed;
+    return {
+      spike: (q, at) => {
+        const row = rows[q], tr = VISOND.row_track[row];
+        if (spikePlays(cfg, tr)) note(synth, channelOf(tr), pitches.pitch[row], VISOND.velocity, at, seconds);
+      },
+      roll: (l, pitch, velocity, at, secs) => note(synth, rollChannel(l), pitch, velocity, at, secs),
+      event: (l, at) => {                 // blinks, gaze shifts, marks: one drum note each, at its time
+        const e = VISOND.events[l];
+        if (cfg[evOn(e)]) note(synth, DRUM_CHANNEL, cfg[evNote(e)], e.velocity, at, e.note_ms / 1000 / speed);
+      },
+      sniff: (q, at) => {
+        const sn = VISOND.sniff;
+        if (cfg.sniffOn) note(synth, sniffChannel(), sniffPitch(cfg, sn.bins[q]), sn.velocity, at, sn.note_ms / 1000 / speed);
+      },
+    };
+  }
   function schedule() {
-    const { ctx, synth } = S, now = ctx.currentTime;
-    const end = due(A, now, ticks, next, 1 / FS), seconds = cfg.len / 1000 / A.speed;
-    for (let q = hasUnits() ? next : end; q < end; q++) {
-      const row = rows[q], tr = VISOND.row_track[row], at = audioTime(A, ticks[q] / FS);
-      if (spikePlays(cfg, tr) && at >= now - LATE_S) note(synth, channelOf(tr), map.pitch[row], VISOND.velocity, at, seconds);
+    scheduleTo(A, loop, cur, S.ctx.currentTime, sessionLists(), voices(S.synth, A.speed, map));
+  }
+
+  // ------------------------------------------------------------ the sound of a saved clip (visond_clip.js)
+  // One pass of the loop [a, b) at `speed` as Play sounds it, made in memory, `seconds` long from recording time a: the
+  // same instrument file, settings and volume, the same limiter, the same notes (handOver, voices) and, only when Song
+  // is checked, the recording's own sound (Matt, 2026-12-08: "it should only be present if the checkbox is checked").
+  // Two ways, which give the same samples (the self-test compares them):
+  //  - "paused": the page's synth in an offline render that pauses every 0.1 s to take the notes of the next 0.15 s;
+  //    all at once would stall it (the synth sorts its queue at every note, and a 60 s clip can hold hundreds of
+  //    thousands of notes).
+  //  - "engine": where a browser cannot pause an offline render (Firefox): the synth's engine (spessasynth_core) run
+  //    here, block by block of 128 samples, each note given at the block where the worklet would act on it.
+  // The limiter puts everything a little late (6 ms in Chrome and Firefox, measured as the page runs); that is taken
+  // off, so a note sounds at its own time. The last 10 ms fade out, so that notes still ringing end without a click.
+  const CLIP_RATE = 48000, CLIP_STEP = 0.1, BLOCK = 128;
+  let limiterLate = {};
+  // the samples the limiter's output comes after its input at `rate`: an impulse through the same chain
+  async function limiterDelay(rate) {
+    if (limiterLate[rate] === undefined) {
+      const oc = new OfflineAudioContext(1, 8192, rate), b = oc.createBuffer(1, 8192, rate);
+      b.getChannelData(0)[1000] = 0.3;
+      const src = oc.createBufferSource(), mix = buildMix(oc);
+      mix.spikes.gain.value = 1; mix.master.gain.value = 1;
+      src.buffer = b; src.connect(mix.spikes); src.start();
+      const x = (await oc.startRendering()).getChannelData(0);
+      let at = 0;
+      for (let i = 1; i < x.length; i++) if (Math.abs(x[i]) > Math.abs(x[at])) at = i;
+      if (!(at >= 1000 && at < 1000 + 0.05 * rate)) throw new Error("the limiter's delay could not be measured");
+      limiterLate[rate] = at - 1000;
     }
-    next = end;
-    dueRolls(A, now, rolls(), nextRoll, cfg.rollOn, (l, pitch, velocity, at, secs) => note(synth, rollChannel(l), pitch, velocity, at, secs), rollPitch);
-    const evs = VISOND.events || [];
-    for (let l = 0; l < evs.length; l++) {          // blinks, gaze shifts: one drum note each, at its time
-      const e = evs[l], last = due(A, now, e.times_s, nextEv[l], 1);
-      for (let q = nextEv[l]; q < last; q++) {
-        const at = audioTime(A, e.times_s[q]);
-        if (cfg[evOn(e)] && at >= now - LATE_S) note(synth, DRUM_CHANNEL, cfg[evNote(e)], e.velocity, at, e.note_ms / 1000 / A.speed);
+    return limiterLate[rate];
+  }
+  // The notes of one pass, given to `synth` with audio time 0 at recording time a: give(t) hands over what Play would
+  // have handed over by audio time t, so calling it every CLIP_STEP hands over each note once, ahead of its time.
+  function passNotes(a, b, speed, synth) {
+    const lists = sessionLists(), anchor = { tH: a, aA: 0, speed }, next = indices(lists, a), out = voices(synth, speed, pitchMap(cfg));
+    return (t) => handOver(anchor, next, t, b, lists, out);
+  }
+  const canPause = () => typeof OfflineAudioContext !== "undefined" && typeof OfflineAudioContext.prototype.suspend === "function";
+  // The recording's own sound for a clip of [a, b), read before the render: its samples from the audio lane's file, or
+  // null when Song is not checked (or the page has none). A file that cannot be loaded stops the clip with the reason.
+  async function clipSong(a, b) {
+    if (!songWanted()) return null;
+    const au = audioOf(), lo = Math.max(0, Math.floor(a * au.fs)), hi = Math.max(lo, Math.min(au.n, Math.floor(b * au.fs)));
+    const x = new Int16Array(hi - lo), CH = 1 << 16;
+    for (let p = lo; p < hi; p += CH) {
+      const q = Math.min(hi, p + CH);
+      let w = au.window(p, q);
+      for (let i = 0; !w; i++) {
+        if (au.failed) throw new Error(`the recording's sound could not be loaded: ${au.failed}`);
+        if (i >= 3000) throw new Error("the recording's sound did not arrive");
+        await new Promise((r) => setTimeout(r, 10));
+        w = au.window(p, q);
       }
-      nextEv[l] = last;
+      x.set(w, p - lo);
     }
-    const sn = VISOND.sniff;
-    if (!sn) return;
-    const send = due(A, now, sn.times_s, nextSniff, 1);
-    for (let q = nextSniff; q < send; q++) {
-      const at = audioTime(A, sn.times_s[q]);
-      if (cfg.sniffOn && at >= now - LATE_S)
-        note(synth, sniffChannel(), sniffPitch(cfg, sn.bins[q]), sn.velocity, at, sn.note_ms / 1000 / A.speed);
+    return { fs: au.fs, lo, hi, x };
+  }
+  // The song into an offline render as Play sounds it (songSchedule: half seconds of the recording at the Speed chosen)
+  // at Song volume into `dest`, the limiter's input, from audio time 0 to the loop's end; 5 ms fades keep its two ends
+  // from clicking.
+  function addSong(ctx, dest, s, speed, volume) {
+    if (!s || s.hi <= s.lo) return;
+    const sg = songNew(ctx, dest, 0, s.fs), anchor = { tH: s.lo / s.fs, aA: 0, speed };
+    const src = { fs: s.fs, n: s.hi, window: (p, q) => s.x.subarray(p - s.lo, q - s.lo), prefetch: () => {} };
+    const end = (s.hi - s.lo) / s.fs / speed, ramp = Math.min(0.005, end / 2);
+    sg.pos = s.lo;
+    // as Play does every frame: all that is due by each `now` (songSchedule gives at most a few pieces a call, so it is
+    // called until it gives no more; the first `now` is before 0, so that nothing is late)
+    for (let now = -0.1; now < end; now += 0.5) for (let was = -1; was !== sg.pos;) { was = sg.pos; songSchedule(ctx, sg, anchor, src, now); }
+    sg.bus.gain.setValueAtTime(0, 0);
+    sg.bus.gain.linearRampToValueAtTime(volume, ramp);
+    sg.bus.gain.setValueAtTime(volume, end - ramp);
+    sg.bus.gain.linearRampToValueAtTime(0, end);
+  }
+  // n samples of the clip plus the `late` the limiter takes, the synth and the limiter in one offline render, paused
+  // every CLIP_STEP to take the next notes
+  async function renderPaused(a, b, speed, n, late, rate, song) {
+    const ctx = new OfflineAudioContext(2, n + late, rate);
+    const synth = await buildSynth(ctx);
+    const { spikes, master } = buildMix(ctx);
+    master.gain.value = 1;
+    synth.connect(spikes);
+    applySettings(synth, cfg);
+    addSong(ctx, master, song, speed, cfg.songVol);
+    let notes = 0, failed = null;
+    const give = passNotes(a, b, speed, { noteOn: (...x) => { notes++; synth.noteOn(...x); }, noteOff: (...x) => synth.noteOff(...x) });
+    give(0);
+    for (let k = 1; k * CLIP_STEP * rate < n; k++) {
+      ctx.suspend(k * CLIP_STEP).then(async () => {
+        try {
+          give(k * CLIP_STEP);
+          await synth.getSnapshot();              // what was sent has reached the instrument
+        } catch (err) { failed = failed || err; }
+        await ctx.resume();
+      }, (err) => { failed = failed || err; });
     }
-    nextSniff = send;
+    await synth.getSnapshot();
+    const buf = await ctx.startRendering();
+    if (failed) throw failed;
+    return { buf, notes };
+  }
+  // the same, with the synth's engine run here: the notes in the order of their times, each given before the first
+  // block of 128 samples that starts at or after its time (the worklet's rule), then the limiter on the result
+  async function renderEngine(a, b, speed, n, late, rate, song) {
+    const { SpessaSynthProcessor, SoundBankLoader } = await import("spessasynth_core");
+    const engine = new SpessaSynthProcessor(rate, { eventsEnabled: false });
+    engine.soundBankManager.addSoundBank(SoundBankLoader.fromArrayBuffer(await loadSoundFont()), "main");
+    await engine.ready;
+    applySettings(engine, cfg);
+    const events = [];                              // [time, 1 on or 0 off, channel, pitch, loudness]
+    const give = passNotes(a, b, speed, { noteOn: (ch, p, v, o) => events.push([o.time, 1, ch, p, v]),
+                                          noteOff: (ch, p, o) => events.push([o.time, 0, ch, p]) });
+    for (let k = 0; ; k++) { give(k * CLIP_STEP); if (k * CLIP_STEP * rate >= n) break; }
+    events.sort((x, y) => x[0] - y[0]);             // (a stable sort: notes at one time keep their order, as queued)
+    const length = Math.ceil((n + late) / BLOCK) * BLOCK, left = new Float32Array(length), right = new Float32Array(length);
+    for (let i = 0, j = 0; i < length; i += BLOCK) {
+      for (const now = i / rate; j < events.length && events[j][0] <= now; j++) {
+        const [, on, ch, p, v] = events[j];
+        if (on) engine.noteOn(ch, p, v); else engine.noteOff(ch, p);
+      }
+      engine.process(left, right, i, BLOCK);
+      if (i % rate < BLOCK) await new Promise((r) => setTimeout(r, 0));     // once a second of sound: the page breathes
+    }
+    const ctx = new OfflineAudioContext(2, n + late, rate), input = ctx.createBuffer(2, length, rate);
+    input.copyToChannel(left, 0); input.copyToChannel(right, 1);
+    const src = ctx.createBufferSource(), mix = buildMix(ctx);
+    mix.master.gain.value = 1;
+    src.buffer = input; src.connect(mix.spikes); src.start();
+    addSong(ctx, mix.master, song, speed, cfg.songVol);
+    return { buf: await ctx.startRendering(), notes: events.length / 2 };
+  }
+  async function renderSound(a, b, speed, seconds, rate = CLIP_RATE, how = canPause() ? "paused" : "engine") {
+    const n = Math.round(seconds * rate), late = await limiterDelay(rate), song = await clipSong(a, b);
+    const { buf, notes } = await (how === "paused" ? renderPaused : renderEngine)(a, b, speed, n, late, rate, song);
+    const fade = Math.min(n, Math.round(0.01 * rate));
+    const channels = [0, 1].map((c) => {
+      const x = buf.getChannelData(c).slice(late, late + n);
+      for (let i = 0; i < fade; i++) x[n - 1 - i] *= i / fade;
+      return x;
+    });
+    return { rate, channels, notes, song: !!song && song.hi > song.lo };
   }
 
   function shiftCanvases() {
@@ -340,40 +591,165 @@ const VisondPlayer = (() => {
     c.style.transform = shiftCss ? `translateX(${-shiftCss}px)` : "";
     c.style.clipPath = shiftCss ? `inset(0 0 0 ${shiftCss}px)` : "";
   }
+  // The line, and the raster's shift, with the line at recording time t. p: where a scrolling view is (position or
+  // positionAt), or null while the picture holds still, or is held by a Shift drag (its shift then stays).
+  function placeLine(t, p) {
+    if (!p) {
+      if (!held) shiftCss = 0;
+      head = { x: layout.x + (t - state.t0) / (state.t1 - state.t0) * layout.w - shiftCss, t };
+      return;
+    }
+    shiftCss = Math.floor(p.frac * state.block) / layout.dpr;
+    head = { x: layout.x + (p.col - p.frac) * (state.block / layout.dpr), t };
+  }
+  const firstColumn = (a) => Math.ceil((TS * FS - a.T0a) / a.dT - 1e-6);      // a scrolling view's first: the session's start
+  // Moves a scrolling view to the column of p and draws it; false when there is nothing to move.
+  function scrollTo(p) {
+    if (!p || (p.k === A.k && !A.fresh)) return false;
+    A.k = p.k; A.fresh = false;
+    state.t0 = (A.T0a + p.k * A.dT) / FS; state.t1 = state.t0 + A.s;
+    clampView();
+    A.own = { t0: state.t0, t1: state.t1 };
+    render();
+    return true;
+  }
 
   function tick() {
     if (!playing) return;
     raf = requestAnimationFrame(tick);
-    const ctx = S.ctx;
-    // the view was moved or zoomed: go on from its middle. Only the speed changed: from here.
-    if (!mine()) anchor(0.5 * (state.t0 + state.t1));
+    frame();
+  }
+  // one animation frame of playing (the self-test calls it on a stand-in for the audio engine)
+  function frame() {
+    const ctx = S.ctx, still = stillNow();
+    if (!held && still !== wasStill) {
+      if (still && wasStill === false) showLoop();      // zoomed out until the loop fits: all of it into view
+      wasStill = still; shiftCss = 0; shiftCanvases(); render();
+    }
+    // The view was moved or zoomed. Without a loop: go on from its middle. A loop goes on where it is, on the same
+    // clock; a scrolling one only needs its columns laid out again (one that fits in the view does not care). Only
+    // the speed changed: from here.
+    if (loop) {
+      if (cfg.speed !== A.speed) anchor(nowRec());
+      else if (!still && !held && !mine()) regrid();
+    } else if (!held && !mine()) anchor(0.5 * (state.t0 + state.t1));
     else if (cfg.speed !== A.speed) anchor(dataTime(A, ctx.currentTime));
     const l = ctx.outputLatency || ctx.baseLatency || 0;
     lat = lat < 0 ? l : lat + 0.05 * (l - lat);
-    const heard = ctx.currentTime - lat, tNow = dataTime(A, heard), p = position(A, heard);
-    if (tNow >= TE) { stop(); return; }
-    const cellCss = state.block / layout.dpr;
-    shiftCss = Math.floor(p.frac * state.block) / layout.dpr;
-    head = { x: layout.x + (p.col - p.frac) * cellCss, t: tNow };
+    const heard = ctx.currentTime - lat, u = dataTime(A, heard), tNow = wrapT(loop, u);
+    if (!loop && tNow >= TE) { stop(); return; }
+    // the scrolling view's place; none while the picture holds still
+    const p = held || still ? null : loop ? positionAt(A, tNow, firstColumn(A)) : position(A, heard);
+    placeLine(tNow, p);
+    const pass = loop ? passOf(loop, u) : 0;
+    if (pass !== heardPass) { heardPass = pass; VideoPanel.jump(tNow, cfg.speed); }     // a loop's repeat
     VideoPanel.follow(tNow, cfg.speed);        // the video (if the session has one) plays on the playhead
     shiftCanvases();
-    if (p.k !== A.k || A.fresh) {
-      A.k = p.k; A.fresh = false;
-      state.t0 = (A.T0a + p.k * A.dT) / FS; state.t1 = state.t0 + A.s;
-      clampView();
-      A.own = { t0: state.t0, t1: state.t1 };
-      render();
-    } else if (rendered !== viewKey()) render();
-    else if (shiftCss !== drawn.shift || Math.abs(head.x - drawn.x) > 0.3) { drawOverlay(); Traces.draw(); }
+    if (!scrollTo(p)) {
+      if (rendered !== viewKey()) render();
+      else if (shiftCss !== drawn.shift || Math.abs(head.x - drawn.x) > 0.3) { drawOverlay(); Traces.draw(); }
+    }
     schedule();
-    if (song) songSchedule(ctx, song, A, audioOf(), ctx.currentTime);
+    if (song) songSchedule(ctx, song, A, audioOf(), ctx.currentTime, loop);
     if (frames++ % 15 === 0) { updateStatus(); showNow(); }
+  }
+
+  // ------------------------------------------------------------ a saved clip's pictures (visond_clip.js)
+  // No sound and no clock. setSaving(true) stops Play and keeps it stopped. poseStart() brings the loop into view
+  // and lays the columns out as Play does; pose(t) draws the page with the line at recording time t, holding still or
+  // scrolling by Play's own rule; poseEnd() puts the view back.
+  function setSaving(on) {
+    saving = !!on;
+    if (saving) { saveToken = ++startToken; stop(); held = false; }
+  }
+  function poseStart() {
+    if (!loop || playing || posing) return false;
+    posing = { view: [state.t0, state.t1] };
+    pinned = null; held = false; wasStill = null; shiftCss = 0; head = null;
+    showLoop();                    // as start() does
+    A = makeAnchor(state.t0, state.t1, layout.W, loop.a, 0, cfg.speed, TE * FS);
+    shiftCanvases(); render();
+    return true;
+  }
+  function pose(t) {
+    if (!posing) return;
+    const p = stillNow() ? null : positionAt(A, t, firstColumn(A));
+    placeLine(t, p);
+    shiftCanvases();
+    // (a redraw that is waiting, as after the canvases were reset, is done now: a frame must not catch them empty)
+    if (!scrollTo(p)) { if (dirty) render(); else { drawOverlay(); Traces.draw(); } }
+  }
+  function poseEnd() {
+    if (!posing) return;
+    const [t0, t1] = posing.view;
+    posing = null; A = null; head = null; shiftCss = 0; shiftCanvases();
+    state.t0 = t0; state.t1 = t1; clampView(); render();
+  }
+
+  // ------------------------------------------------------------ the loop and the marks, from the page
+  // Bring the loop into view: if it fits, the view is moved (not zoomed) to hold it; if it is longer than the view,
+  // its start goes to the middle, where a scrolling line starts.
+  function showLoop() {
+    const s = state.t1 - state.t0;
+    if (loop.b - loop.a <= s * (1 + 1e-9)) {
+      if (loop.a >= state.t0 && loop.b <= state.t1) return;
+      state.t0 = 0.5 * (loop.a + loop.b) - s / 2;
+    } else state.t0 = loop.a - s / 2;
+    state.t1 = state.t0 + s;
+    clampView();
+    render();
+  }
+  // The stretch Play repeats (Shift + drag); a loop made while playing starts at once. Under 1 ms, the viewer's own
+  // shortest window, is refused: a stretch of nearly no length would need endless passes scheduled.
+  function setLoop(t0, t1) {
+    if (saving) return;
+    const a = Math.max(TS, Math.min(t0, t1)), b = Math.min(TE, Math.max(t0, t1));
+    if (!(b - a >= 0.001)) { say("a loop is at least 1 ms long"); return; }
+    loop = { a, b };
+    if (playing) { showLoop(); anchor(a); wasStill = null; }
+    requestRender(); updateStatus();
+  }
+  // No loop (Shift + click): playing goes on from where it is.
+  function clearLoop() {
+    if (!loop || saving) return;
+    const t = playing ? nowRec() : null;
+    loop = null;
+    if (playing) {
+      if (t < state.t0 || t > state.t1) { const s = state.t1 - state.t0; state.t0 = t - s / 2; state.t1 = t + s / 2; clampView(); render(); }
+      anchor(t); wasStill = null;
+    }
+    requestRender(); updateStatus();
+  }
+  function say(text, ms = 2500) {
+    flash = text; flashUntil = performance.now() + ms; updateStatus();
+    clearTimeout(flashTimer); flashTimer = setTimeout(updateStatus, ms + 100);     // (stopped, nothing else redraws it)
+  }
+  // M: a mark at the line's time on the Marks lane, only while playing. stamp: the key event's time stamp.
+  // Returns the mark's time, or null.
+  function mark(stamp) {
+    const l = (VISOND.events || []).findIndex((e) => e.grows);
+    if (l < 0) return null;
+    if (!playing || !A || !S) { say("M drops a mark while playing"); return null; }
+    const e = VISOND.events[l];
+    const t = keyTime(A, loop, S.ctx.currentTime, Math.max(0, lat), performance.now(), stamp);
+    insertMark(e.times_s, cur, l, t);
+    Traces.grow(e);
+    say(`mark at ${t.toFixed(3)} s (${e.times_s.length} ${e.times_s.length === 1 ? "mark" : "marks"})`);
+    return t;
   }
 
   function afterRender() { rendered = viewKey(); }
 
   async function start() {
-    if (playing || loading) return;
+    if (playing || loading || saving) return;
+    const token = ++startToken;
+    // true when this Play was overtaken while it waited (by Save clip, or by Play again): it ends here, stopped
+    const overtaken = () => {
+      if (startToken === token) return false;
+      if (startToken === saveToken) S.ctx.suspend();        // (by Save clip alone: the audio can rest)
+      syncUI();
+      return true;
+    };
     failed = "";
     try {
       if (!S) {
@@ -386,14 +762,19 @@ const VisondPlayer = (() => {
       loading = null; failed = err.message; console.error("sound:", err); syncUI(); updateStatus();
       return;
     }
+    if (overtaken()) return;
     applySettings(S.synth, cfg);
     map = pitchMap(cfg);
-    const tStart = state.t0 <= TS ? state.t0 : 0.5 * (state.t0 + state.t1);
+    if (loop) showLoop();          // a loop: from its start
+    let tStart = loop ? loop.a : state.t0 <= TS ? state.t0 : 0.5 * (state.t0 + state.t1);
     if (songWanted()) {            // the first half second of the song has to be here when the line starts
       const au = audioOf(), lo = Math.floor(tStart * au.fs), CH = Math.round(au.fs / 2);
       for (let i = 0; i < 80 && !au.window(lo, lo + CH) && !au.failed; i++) await new Promise((r) => setTimeout(r, 25));
     }
-    playing = true; lat = -1; frames = 0;
+    if (overtaken()) return;
+    if (loop) { showLoop(); tStart = loop.a; }     // (a loop may have been chosen while the song was on its way)
+    pinned = null;                 // a pinned readout would sit on a picture that holds still
+    playing = true; lat = -1; frames = 0; wasStill = null; held = false;
     anchor(tStart);
     S.master.gain.cancelScheduledValues(S.ctx.currentTime);
     S.master.gain.setTargetAtTime(1, S.ctx.currentTime, 0.02);
@@ -419,9 +800,11 @@ const VisondPlayer = (() => {
   const toggle = () => (playing ? stop() : start());
 
   // ------------------------------------------------------------ drawing, status
+  const onPlot = (x) => x >= layout.x - 1 && x <= layout.x + layout.w + 1;     // (a still view can be panned away from the loop)
   function drawHead(ctx) {
-    if (!playing || !head) return;
+    if (!lineShown() || !head) return;
     drawn = { x: head.x, shift: shiftCss };
+    if (!onPlot(head.x)) return;
     const { y: py, h: ph, x: px, w: pw } = layout;
     ctx.save();
     ctx.strokeStyle = THEME.head; ctx.fillStyle = THEME.strong; ctx.lineWidth = 1.5;
@@ -434,12 +817,14 @@ const VisondPlayer = (() => {
 
   const speedText = () => (SPEEDS.find(([v]) => Math.abs(v - cfg.speed) < 1e-3) || [0, `${cfg.speed} × real time`])[1];
   function status() {
-    if (loading) return ` · loading instruments (${VISOND.soundfont.name})`;
-    if (failed) return ` · sound could not start: ${failed}`;
-    if (!playing) return "";
+    const noteText = flash && performance.now() < flashUntil ? ` · ${flash}` : "";      // (a message: always shown)
+    if (loading) return ` · loading instruments (${VISOND.soundfont.name})` + noteText;
+    if (failed) return ` · sound could not start: ${failed}` + noteText;
+    const loopText = loop ? ` · loop ${loop.a.toFixed(3)} to ${loop.b.toFixed(3)} s` : "";
+    if (!playing) return loopText + noteText;
     const au = cfg.songOn && VISOND.audio ? audioOf() : null;
     return ` · playing at ${speedText()} · ${S.synth.voiceCount} sounds now` +
-      (song ? " · song" : "") + (au && au.failed ? ` · song audio could not load: ${au.failed}` : "");
+      (song ? " · song" : "") + (au && au.failed ? ` · song audio could not load: ${au.failed}` : "") + loopText + noteText;
   }
   function showNow() {
     const el = document.getElementById("vnow");
@@ -453,7 +838,10 @@ const VisondPlayer = (() => {
 
   // ------------------------------------------------------------ controls
   function changed() {
-    if (S && playing && cfg.songOn !== !!song) songRestart(dataTime(A, S.ctx.currentTime));
+    if (S && playing && cfg.songOn !== !!song) {
+      const u = dataTime(A, S.ctx.currentTime);
+      songRestart(wrapT(loop, u), loop ? passOf(loop, u) : 0);
+    }
     if (S) applySettings(S.synth, cfg);
     if (S) S.spikes.gain.setTargetAtTime(cfg.vol, S.ctx.currentTime, 0.02);
     if (S && song) song.bus.gain.setTargetAtTime(cfg.songVol, S.ctx.currentTime, 0.02);
@@ -490,7 +878,8 @@ const VisondPlayer = (() => {
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
 
     const btn = document.getElementById("sonify");
-    btn.title = `Play the midimatrix: the picture scrolls under a line and each ${hasUnits() ? "spike" : "pulse"} plays a note (S or space)`;
+    const plays = hasUnits() ? "each spike plays a note" : rolls()[0] && rolls()[0].row_names ? "each mark plays its pitch" : "each pulse plays a note";
+    btn.title = `Play the midimatrix: the picture scrolls under a line and ${plays} (S or space)`;
     btn.addEventListener("click", () => { btn.blur(); toggle(); });
     const gear = document.createElement("button");
     gear.textContent = "Sound settings";
@@ -557,9 +946,11 @@ const VisondPlayer = (() => {
       row("Volume", range("vol", 0, 1.5, 0.05));
     }
     if (rolls().length) {
-      head2("Pitch");
-      row("Scale", select([["", "Each lane's own note map"], ...Object.keys(VISOND.scale_maps).map((s) => [s, s])], "laneScale", undefined, (e) => e.value));
-      row("Key", select(ROOTS.map((r) => [r, r]), "laneRoot", undefined, (e) => e.value));
+      if (scaled()) {
+        head2("Pitch");
+        row("Scale", select([["", "Each lane's own note map"], ...Object.keys(VISOND.scale_maps).map((s) => [s, s])], "laneScale", undefined, (e) => e.value));
+        row("Key", select(ROOTS.map((r) => [r, r]), "laneRoot", undefined, (e) => e.value));
+      }
       head2("Lanes");
       rolls().forEach((r, l) => row(r.label, box("rollOn", l), select(instruments, "rollProg", l, (e) => +e.value)));
     }
@@ -765,6 +1156,322 @@ const VisondPlayer = (() => {
          JSON.stringify({ spikesOnly, songOnly, both, half, halfSong, none }));
     }
 
+    // the loop, and plain Play, pass after pass on a made-up clock: which note is handed over, at what time and no later
+    // than it, against a plain list worked out from the session's own times; a made-up lane has times just inside and just
+    // outside the loop. Frames even, then with stalls, one of them across each repeat
+    {
+      const len = Math.min(3, 0.5 * (TE - TS)), a0 = Math.min(TE - 4 * len, TS + 0.3 * (TE - TS)), lp = { a: a0, b: a0 + len };
+      const made = { times_s: [lp.a - 0.001, lp.a, lp.a + len / 2, lp.b - 0.001, lp.b, lp.b + 0.001] };
+      const base = sessionLists();
+      const lists = { ...base, events: [...base.events, made], rollOn: rolls().map(() => true), rollPitch: rolls().map((r) => lanePitches(r, cfg)) };
+      const run = (speed, stalls, loop_) => {
+        const a = makeAnchor(lp.a, lp.b, 700, lp.a, 0, speed, TE * FS), c2 = { ...indices(lists, lp.a), pass: 0 };
+        let t = 0;
+        const got = [], put = (key, at) => got.push([key, at, t]);
+        const out = { spike: (q, at) => put("spike " + q, at), roll: (l, pitch, v, at, secs) => put(`roll ${l} ${pitch} ${v} ${secs.toFixed(9)}`, at),
+                      event: (l, at) => put("event " + l, at), sniff: (q, at) => put("sniff " + q, at) };
+        const repeats = [audioTime(a, lp.a + len), audioTime(a, lp.a + 2 * len)], stopAt = audioTime(a, lp.a + 3 * len);
+        for (let s = 0; t < stopAt + 0.3; s++) {
+          const stall = stalls && (s % 97 === 50 || repeats.some((r) => t < r - 0.04 && t + 1 / 60 >= r - 0.04));
+          t += stall ? 0.09 : 1 / 60;
+          scheduleTo(a, loop_, c2, t, lists, out);
+        }
+        const want = [], passes = loop_ ? 3 : 1, to = loop_ ? lp.b : lp.a + 3 * len;
+        const add = (key, times, unit, keep = () => true) => {
+          for (let n = 0; n < passes; n++)
+            for (let q = lowerBound(times, unit === 1 ? lp.a : Math.ceil(lp.a / unit)); q < times.length && times[q] * unit < to; q++)
+              if (keep(q)) want.push([key(q), audioTime(a, times[q] * unit + n * len)]);
+        };
+        if (lists.spikes) add((q) => "spike " + q, lists.spikes, 1 / FS);
+        lists.events.forEach((e, l) => add(() => "event " + l, e.times_s, 1));
+        if (lists.sniff) add((q) => "sniff " + q, lists.sniff.times_s, 1);
+        lists.rolls.forEach((r, l) => add((q) => `roll ${l} ${lists.rollPitch[l][r.rows[q]]} ${r.velocity[q]} ${(r.dur_ms[q] / 1000 / speed).toFixed(9)}`,
+                                          r.times_s, 1, (q) => lists.rollPitch[l][r.rows[q]] >= 0));
+        const order = (x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : x[1] - y[1]);
+        const g = got.filter((x) => x[1] < stopAt - 1e-9).sort(order);
+        want.sort(order);
+        let wrong = g.length === want.length ? 0 : 1, late = 0;
+        for (let i = 0; i < Math.min(g.length, want.length); i++) if (g[i][0] !== want[i][0] || Math.abs(g[i][1] - want[i][1]) > 1e-9) wrong++;
+        for (const x of got) if (x[1] < x[2] - (stalls ? LATE_S : 0) - 1e-9) late++;
+        ok(`${loop_ ? "loop: over 3 passes of " + len.toFixed(2) + " s" : "no loop: over " + (3 * len).toFixed(2) + " s"} at ${speed} x real time, ${stalls ? "with stalled frames" : "frames even"}, each note ${loop_ ? "inside the loop once a pass" : "once"} (which, and when), handed over ahead of its time, and nothing else`,
+           wrong === 0 && late === 0 && want.length > 0, `${g.length} handed over, ${want.length} wanted, ${wrong} wrong, ${late} late`);
+      };
+      for (const speed of [0.2, 2]) for (const stalls of [false, true]) run(speed, stalls, lp);
+      run(0.2, true, null);
+      {
+        // a loop much shorter than the lookahead, through long stalls: it goes on handing over, on time, on its own grid
+        const short = { a: lp.a, b: lp.a + 0.004 }, a = makeAnchor(short.a, short.b, 700, short.a, 0, 1, TE * FS);
+        const l2 = { spikes: null, sniff: null, events: [{ times_s: [lp.a + 0.001] }], rolls: [], rollOn: [], rollPitch: [] };
+        const c2 = { ...indices(l2, short.a), pass: 0 }, heard = [], counts = [];
+        let now = 0;
+        const out = { spike() {}, roll() {}, sniff() {}, event: (l, at) => heard.push([now, at]) };
+        for (now of [0.01, 0.03, 40, 40.02, 3600]) { const n = heard.length; scheduleTo(a, short, c2, now, l2, out); counts.push(heard.length - n); }
+        const late = heard.filter(([t, at]) => at < t - LATE_S - 1e-9).length;
+        // (the grid is the loop's own length, b - a: after an hour of 4 ms passes the 13th digit of 0.004 would show)
+        const own = short.b - short.a;
+        const off = heard.filter(([, at]) => { const k = (at - a.aA - 0.001) / own; return Math.abs(k - Math.round(k)) > 1e-6; }).length;
+        ok("loop: a 4 ms loop goes on after stalls of 40 s and an hour, on its own grid, handing over nothing late",
+           counts.every((n) => n > 0) && late === 0 && off === 0, `${counts.join(", ")} notes after each step, ${late} late, ${off} off the grid`);
+      }
+    }
+    // marks made during a pass sound from the next pass, once a pass, on their own lane among others, also one pressed just
+    // before the loop's end, when the next pass is already going out; frames with stalls
+    {
+      const lp = { a: TS, b: TS + 2 }, speed = 0.2, latency = 0.02, marks = [], got = [[], [], []];
+      const a = makeAnchor(lp.a, lp.b, 700, lp.a, 0, speed, TE * FS);
+      const lists = { spikes: null, sniff: null, events: [{ times_s: [TS + 0.5] }, { times_s: [TS + 1.0] }, { times_s: marks }], rolls: [], rollOn: [], rollPitch: [] };
+      const c2 = { ...indices(lists, lp.a), pass: 0 }, out = { spike() {}, roll() {}, sniff() {}, event: (l, at) => got[l].push(at) };
+      const press = [0.7, 1.975], made = [], passAt = [];
+      for (let s = 0, t = 0; t < audioTime(a, lp.a + 6) + 0.3; s++) {
+        t += s % 97 === 50 && Math.abs(dataTime(a, t) - (lp.a + 1.975)) > 0.1 ? 0.09 : 1 / 60;
+        scheduleTo(a, lp, c2, t, lists, out);
+        if (made.length < 2 && dataTime(a, t - latency) >= lp.a + press[made.length]) {      // the key goes down as the line passes
+          const m = keyTime(a, lp, t, latency, 5000, 5000);
+          passAt.push(c2.pass);
+          insertMark(marks, c2, 2, m);
+          made.push(m);
+        }
+      }
+      const cut = audioTime(a, lp.a + 6) - 1e-9, near = (x, y) => x.length === y.length && x.every((v, i) => Math.abs(v - y[i]) < 1e-9);
+      const wantA = [0, 1, 2].map((n) => audioTime(a, TS + 0.5 + 2 * n)), wantB = [0, 1, 2].map((n) => audioTime(a, TS + 1 + 2 * n));
+      const wantM = [1, 2].flatMap((n) => made.map((m) => audioTime(a, m + 2 * n))).sort((x, y) => x - y);
+      const heard = got.map((g) => g.filter((at) => at < cut).sort((x, y) => x - y));
+      ok("mark: two made during a pass (one just before the loop's end) sound from the next pass on, once a pass, and the other lanes are as before",
+         made.length === 2 && passAt[0] === 0 && passAt[1] === 1 && near(heard[0], wantA) && near(heard[1], wantB) && near(heard[2], wantM),
+         `marks at ${made.map((m) => (m - lp.a).toFixed(4)).join(", ")} s (the notes were in pass ${passAt.join(" and ")}); heard ${heard.map((h) => h.length).join(", ")} times`);
+    }
+    // the mark's time: what was heard when the key went down, brought back into the loop
+    {
+      const a = makeAnchor(10, 20, 700, 10, 0, 0.2, TE * FS), lp = { a: 10, b: 12 };
+      // audio clock 20 s, sound card delay 0.05 s, the key's stamp 100 ms old: heard 19.85 s, which is data
+      // time 10 + (19.85 - 0.08) / 5 = 13.954 s, the loop's second pass: 11.954 s
+      const t = keyTime(a, lp, 20, 0.05, 5000, 4900);
+      ok("mark: its time is what was heard when the key went down, inside the loop", Math.abs(t - 11.954) < 1e-9, `${t}`);
+      const e = new KeyboardEvent("keydown", { key: "m" }), now = performance.now();
+      ok("mark: a key event's time stamp is on the page's clock (performance.now)", Math.abs(now - e.timeStamp) < 50,
+         `${(now - e.timeStamp).toFixed(1)} ms apart`);
+    }
+    // the song on a loop, rendered into memory: no gap or overlap at the repeat, and a click in the loop once a pass
+    {
+      const fs = 30000, sr = 44100, lp = { a: 0.3, b: 0.9 };
+      const fake = (fn) => ({ fs, n: 20 * fs, window: (lo, hi) => Int16Array.from({ length: hi - lo }, (_, i) => fn(lo + i)), prefetch: () => {} });
+      const play = async (speed, fn, seconds) => {
+        const oc = new OfflineAudioContext(1, Math.round(seconds * sr), sr);
+        const a = makeAnchor(0, 2, 100, lp.a, 0.01337, speed, 1e9), sg = songNew(oc, oc.destination, lp.a, fs), src = fake(fn);
+        for (let i = 0, now = 0; now < seconds; i++, now += i % 97 === 50 ? 0.09 : 1 / 60) songSchedule(oc, sg, a, src, now, lp);   // (frames with stalls)
+        return { x: (await oc.startRendering()).getChannelData(0), a };
+      };
+      const gaps = [];
+      for (const speed of [0.2, 1, 2]) {
+        const { x, a } = await play(speed, () => 16384, 4);
+        let lo = Infinity, hi = -Infinity;
+        for (let i = Math.round((a.aA + 0.2) * sr); i < Math.round(3.8 * sr); i++) { lo = Math.min(lo, x[i]); hi = Math.max(hi, x[i]); }
+        gaps.push({ speed, lo: +lo.toFixed(3), hi: +hi.toFixed(3) });
+      }
+      ok("song on a loop: the repeats join without a gap or an overlap, at 1/5, 1 and 2 times real time (a steady 0.5 stays 0.5 to 0.02)",
+         gaps.every((g) => g.lo > 0.48 && g.hi < 0.52), JSON.stringify(gaps));
+      const click = Math.floor(0.55 * fs), { x, a } = await play(1, (i) => (i === click ? 30000 : 0), 4);
+      const want = [];
+      for (let n = 0; audioTime(a, click / fs + n * 0.6) < 3.9; n++) want.push(audioTime(a, click / fs + n * 0.6));
+      const near = (i) => want.some((w) => Math.abs(i / sr - w) <= 0.002);
+      let outside = 0;
+      for (let i = 0; i < Math.round(3.9 * sr); i++) if (Math.abs(x[i]) > 0.1 && !near(i)) outside++;   // (want stops at 3.9 s)
+      const heard = want.filter((w) => { let m = 0; for (let i = Math.round((w - 0.002) * sr); i < Math.round((w + 0.002) * sr); i++) m = Math.max(m, Math.abs(x[i])); return m > 0.3; });
+      ok("song on a loop: a click inside the loop is heard once a pass, within 2 ms of its time, and nothing else is",
+         want.length >= 5 && heard.length === want.length && outside === 0, `${heard.length} of ${want.length} passes, ${outside} samples elsewhere`);
+    }
+    // a loop longer than the view: the view goes with the line, and back to the loop's start after the repeat
+    {
+      const lp = { a: TS + 1, b: TS + 7 }, a = makeAnchor(TS + 3, TS + 5, 700, TS + 4, 0, 1, TE * FS);   // anchored in its middle
+      const kmin = Math.ceil((TS * FS - a.T0a) / a.dT - 1e-6);
+      let bad = 0, n = 0;
+      for (let t = lp.a; t < lp.b; t += 0.0137, n++) {
+        const p = positionAt(a, t, kmin), left = (a.T0a + p.k * a.dT) / FS;
+        const at = left + p.col * a.dT / FS;     // the time at the line
+        if (Math.abs(at - t) > 1e-6 || left < TS - 1e-9 || (p.k > kmin && p.k < a.kmax && Math.abs(p.col - a.W / 2) > 1)) bad++;
+      }
+      // (times off the column edges: exactly on an edge, two equal sums may floor to neighboring columns)
+      const same = [0.1013, 0.5007, 1.3031].every((h) => { const p = position(a, h), q = positionAt(a, dataTime(a, h), 0); return p.k === q.k && Math.abs(p.col - q.col) < 1e-6; });
+      ok("loop longer than the view: the line is at its time, mid-view, before and after the repeat; and plain scrolling is unchanged",
+         bad === 0 && same, `${bad} of ${n} bad`);
+    }
+
+    // the page's own loop and mark functions (start, frame, schedule, mark, the M key, Shift + drag), on a stand-in
+    // for the audio engine: nothing is played; its clock is moved by hand, frame by frame
+    {
+      const wasS = S, wasLoop = loop, view = [state.t0, state.t1], wasAudioSrc = audioSrc, wasAudio = VISOND.audio;
+      const was = { ...cfg, on: cfg.on.slice(), rollOn: cfg.rollOn.slice(), prog: cfg.prog.slice() };
+      const ml = VISOND.events.findIndex((e) => e.grows), marks = VISOND.events[ml].times_s, wasMarks = marks.slice();
+      const notes = [], gain = () => ({ value: 1, cancelScheduledValues() {}, setTargetAtTime() {} });
+      const node = () => ({ gain: gain(), playbackRate: { value: 1 }, connect() {}, disconnect() {}, start() {}, stop() {} });
+      S = { ctx: { currentTime: 0, outputLatency: 0, baseLatency: 0, resume: async () => {}, suspend: async () => {},
+                   createGain: node, createBufferSource: node, createBuffer: (c, n) => ({ duration: n / 30000, getChannelData: () => new Float32Array(n) }) },
+            synth: { voiceCount: 0, setSystemParameter() {}, programChange() {}, controllerChange() {}, stopAll() {}, noteOff() {},
+                     midiChannels: Array.from({ length: 16 }, () => ({ setDrums() {}, setSystemParameter() {} })),
+                     noteOn: (ch, pitch, velocity, o) => notes.push({ ch, pitch, at: o.time }) },
+            master: { gain: gain() }, spikes: { gain: gain() } };
+      const halt = () => { stop(); clearTimeout(flushTimer); clearTimeout(suspendTimer); };
+      const step = (dt = 1 / 30) => { S.ctx.currentTime += dt; frame(); };
+      const run = (seconds) => { for (let i = 0; i < Math.round(seconds * 30); i++) step(); };
+      const begin = async () => { await start(); cancelAnimationFrame(raf); };
+      const look = async (t0, t1) => { state.t0 = t0; state.t1 = t1; clampView(); render(); };
+      // how many notes the session has from recording time a to b
+      const between = (times, unit, a, b, keep = () => true) => {
+        let n = 0;
+        for (let q = lowerBound(times, unit === 1 ? a : Math.ceil(a / unit)); q < times.length && times[q] * unit < b; q++) if (keep(q)) n++;
+        return n;
+      };
+      const count = (a, b) => (hasUnits() ? between(ticks, 1 / FS, a, b) : 0) + (VISOND.sniff ? between(VISOND.sniff.times_s, 1, a, b) : 0) +
+        VISOND.events.reduce((s, e) => s + between(e.times_s, 1, a, b), 0) +
+        rolls().reduce((s, r, l) => s + between(r.times_s, 1, a, b, (q) => rollPitch[l][r.rows[q]] >= 0), 0);
+      try {
+        cfg.songOn = false; cfg.spikesOn = true; cfg.sniffOn = true; cfg.speed = 0.2; cfg.on.fill(true); cfg.rollOn.fill(true);
+        for (const e of VISOND.events) cfg[evOn(e)] = true;
+        rollPitch = rolls().map((r) => lanePitches(r, cfg));
+        // 30% into the session; a session with few notes may have none there, so on from there to a stretch with
+        // notes both in the loop of check 1 and where check 4 starts to play
+        let t0 = Math.min(TE - 20, TS + 0.3 * (TE - TS));
+        for (let s = t0; s < TE - 20; s += 0.5) if (count(s + 1, s + 2) > 0 && count(s + 2, s + 2.4) > 0) { t0 = s; break; }
+        // 1. a loop that fits in the view: two passes, and M in the first
+        loop = null; await look(t0, t0 + 4); setLoop(t0 + 1, t0 + 2); await begin();
+        const aA = A.aA, held = [state.t0, state.t1], pass = 1 / 0.2;      // a pass of 1 s lasts 5 s of listening
+        let moved = false, outside = 0, pressed = null;
+        for (let i = 0; S.ctx.currentTime < aA + 2 * pass + 0.5; i++) {
+          step();
+          if (state.t0 !== held[0] || state.t1 !== held[1]) moved = true;
+          if (head && (head.t < loop.a - 1e-9 || head.t >= loop.b)) outside++;
+          if (pressed === null && head && head.t >= loop.a + 0.5) {
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "m", bubbles: true }));
+            pressed = head.t;
+          }
+        }
+        const added = marks.filter((t) => !wasMarks.includes(t)), m = added[0];
+        const inPass = (n) => notes.filter((x) => x.at >= aA + n * pass - 1e-9 && x.at < aA + (n + 1) * pass - 1e-9).length;
+        const markNotes = notes.filter((x) => x.ch === DRUM_CHANNEL && x.pitch === cfg[evNote(VISOND.events[ml])]);
+        const wantFirst = count(loop.a, loop.b) - 1, wantSecond = count(loop.a, loop.b);
+        ok("page, loop: each pass hands over exactly the notes inside the loop, the picture holds still and the line stays inside",
+           !moved && outside === 0 && inPass(0) === wantFirst && inPass(1) === wantSecond && wantSecond > 1,
+           `pass 1 ${inPass(0)} of ${wantFirst}, pass 2 ${inPass(1)} of ${wantSecond}, view moved ${moved}, ${outside} frames outside`);
+        ok("page, M key: a mark at the line, drawn on the Marks lane, sounding once from the next pass",
+           added.length === 1 && Math.abs(m - pressed) < 0.2 * (1 / 30) + 1e-6 && Traces.debug.lanes.some((l) => l.tr.key === "my_marks" && l.tr.n === marks.length) &&
+           markNotes.length >= 1 && Math.abs(markNotes[0].at - (aA + pass + (m - loop.a) / 0.2)) < 1e-9,
+           `mark ${added.length ? (m - loop.a).toFixed(4) : "none"} s into the loop, line was at ${pressed === null ? "?" : (pressed - loop.a).toFixed(4)}, ${markNotes.length} mark notes`);
+        halt();
+        // 2. a loop longer than the view, panned while it plays: the line goes on, and notes are not sent again
+        loop = null; await look(t0, t0 + 2); setLoop(t0 + 1, t0 + 9); await look(t0, t0 + 2); await begin(); run(1);
+        const h0 = head.t, n0 = notes.length;
+        for (let i = 0; i < 45; i++) { state.t0 += 0.005; state.t1 += 0.005; render(); step(); }       // a drag: the view moves every frame
+        // (notes go out LOOK_S of listening ahead of the line: 0.03 s of recording at this speed)
+        const went = head.t - h0, sent = notes.length - n0, due_ = count(h0 + LOOK_S * 0.2, h0 + 0.3 + LOOK_S * 0.2);
+        ok("page, long loop: panning while it plays leaves the line moving at the Speed chosen and sends no note again",
+           Math.abs(went - 0.3) < 0.01 && sent <= 1.15 * due_ + 20, `line moved ${went.toFixed(3)} s (0.300 wanted), ${sent} notes sent, about ${due_} due`);
+        // 3. zooming out until the loop fits brings all of it into view
+        { const c = head.t; state.t0 = c - 4.25; state.t1 = c + 4.25; clampView(); render(); step(); }
+        ok("page, long loop: zoomed out until it fits, the whole loop is in view", loop.a >= state.t0 - 1e-9 && loop.b <= state.t1 + 1e-9,
+           `loop ${loop.a.toFixed(2)} to ${loop.b.toFixed(2)}, view ${state.t0.toFixed(2)} to ${state.t1.toFixed(2)}`);
+        halt();
+        // 4. plain Play, no loop: what is handed over is what the session has up to the line's lookahead
+        loop = null; notes.length = 0; await look(t0, t0 + 4); await begin();
+        const from = A.tH; run(2);
+        const upTo = from + (60 / 30 + LOOK_S - LEAD_S) * 0.2;
+        ok("page, plain Play: the notes handed over are the session's own up to just ahead of the line",
+           notes.length === count(from, upTo) && notes.length > 0, `${notes.length} handed over, ${count(from, upTo)} in the session`);
+        // 5. Shift + drag while the picture scrolls: the loop is the stretch inside the box
+        {
+          const stage = document.getElementById("stage"), r = stage.getBoundingClientRect(), y = r.top + layout.axisY - 5;
+          // (whole pixels: a made mouse event keeps no fraction of one)
+          const x0 = Math.round(r.left + layout.x + 0.3 * layout.w), x1 = Math.round(r.left + layout.x + 0.5 * layout.w);
+          const mouse = (type, x) => new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, shiftKey: true });
+          stage.dispatchEvent(mouse("mousedown", x0)); run(1); window.dispatchEvent(mouse("mousemove", x1));
+          const tOf = (x) => state.t0 + (x - r.left - layout.x + shiftCss) / layout.w * (state.t1 - state.t0);
+          const want = [tOf(x0), tOf(x1)];
+          window.dispatchEvent(mouse("mouseup", x1));
+          ok("page, Shift + drag while scrolling: the loop made is the stretch inside the box",
+             loop && Math.abs(loop.a - want[0]) < 1e-9 && Math.abs(loop.b - want[1]) < 1e-9,
+             loop ? `loop ${loop.a.toFixed(4)} to ${loop.b.toFixed(4)}, box ${want[0].toFixed(4)} to ${want[1].toFixed(4)}` : "no loop");
+        }
+        halt();
+        // 6. a stretch of no length is no loop (it would never finish being scheduled)
+        loop = null; setLoop(t0 + 1, t0 + 1 + 1e-12);
+        ok("page, loop: a stretch under 1 ms is refused", loop === null, JSON.stringify(loop));
+        // 7. a loop chosen while Play waits for the song's first samples: it starts at the loop's start
+        {
+          let calls = 0;
+          audioSrc = { fs: 30000, n: Math.ceil(TE * 30000), failed: false, prefetch() {}, window: (lo, hi) => (calls++ < 4 ? null : new Int16Array(hi - lo)) };
+          VISOND.audio = VISOND.audio || { label: "made up" };
+          cfg.songOn = true; loop = null; await look(t0, t0 + 4);
+          const starting = begin();
+          await new Promise((r) => setTimeout(r, 30));
+          setLoop(t0 + 2.5, t0 + 3);
+          await starting;
+          ok("page, loop chosen while Play waits for the song: it starts at the loop's start", A && Math.abs(A.tH - (t0 + 2.5)) < 1e-9,
+             A ? `started at ${(A.tH - t0).toFixed(3)} s, loop starts at 2.500` : "not playing");
+          halt();
+          cfg.songOn = false;
+        }
+        // 8. Save clip pressed while Play still waits, for the audio to start or for the song: no Play afterwards
+        {
+          const button = () => document.getElementById("sonify").textContent;
+          let release = null;
+          S.ctx.resume = () => new Promise((r) => { release = r; });
+          loop = null; await look(t0, t0 + 4);
+          const first = start();
+          setSaving(true); setSaving(false);
+          release(); await first;
+          const a = { playing, button: button() };
+          halt();
+          S.ctx.resume = async () => {};
+          let calls = 0;
+          audioSrc = { fs: 30000, n: Math.ceil(TE * 30000), failed: false, prefetch() {}, window: (lo, hi) => (calls++ < 4 ? null : new Int16Array(hi - lo)) };
+          cfg.songOn = true;
+          const second = start();
+          await new Promise((r) => setTimeout(r, 30));
+          setSaving(true); setSaving(false);
+          await second;
+          const b = { playing, button: button() };
+          halt(); cfg.songOn = false;
+          ok("page, Save clip pressed while Play waits, for the audio or for the song: Play stays stopped and its button says Play",
+             !a.playing && a.button === "Play" && !b.playing && b.button === "Play", JSON.stringify({ audio: a, song: b }));
+        }
+        // 9. Play pressed while a clip is saved does not start; Save clip pressed while playing makes the clip and
+        // leaves Play stopped
+        {
+          setSaving(true);
+          await start();
+          const during = playing;
+          setSaving(false);
+          halt();
+          loop = null; await look(t0, t0 + 4); setLoop(t0 + 1, t0 + 1.2); await begin();
+          const before = playing;
+          let made = null, why = "";
+          try { made = await Clip.make(); } catch (err) { why = err.message; }
+          ok("page, Play pressed while a clip is saved does not start", during === false, String(during));
+          ok("page, Save clip pressed while playing: the clip is made and Play has stopped", before && !!made && made.frames === 30 && !playing,
+             `playing before ${before}, ${made ? made.frames + " frames" : "no clip: " + why}, playing after ${playing}`);
+          halt();
+        }
+        // 10. a message (as about a clip) is in the status line also while the instruments load, and after they failed to
+        {
+          const wasFailed = failed, wasLoading = loading;
+          failed = "made up"; loading = null; say("a message about a clip"); const s1 = status();
+          failed = ""; loading = new Promise(() => {}); const s2 = status();
+          failed = wasFailed; loading = wasLoading; say("", 0);
+          ok("page, status line: a message is shown also while the instruments load and after they failed to",
+             s1.includes("a message about a clip") && s2.includes("a message about a clip"), JSON.stringify([s1, s2]));
+        }
+      } catch (err) {
+        ok("page, loop and marks: the checks ran", false, err.stack || err.message);
+      } finally {
+        halt();
+        S = wasS; loop = wasLoop; audioSrc = wasAudioSrc; VISOND.audio = wasAudio; Object.assign(cfg, was);
+        marks.length = 0; marks.push(...wasMarks);
+        const li = Traces.debug.list.findIndex((t) => t.name === "events_" + VISOND.events[ml].key);
+        if (li >= 0 && !wasMarks.length) Traces.debug.list.splice(li, 1);
+        rollPitch = rolls().map((r) => lanePitches(r, cfg)); map = pitchMap(cfg);
+        state.t0 = view[0]; state.t1 = view[1]; clampView(); computeLayout(); requestRender(); syncUI(); updateStatus();
+      }
+    }
+
     // an instrument file given in parts: joined in order it is the file, and a wrong part is refused
     {
       const bytes = Uint8Array.from({ length: 100003 }, (_, i) => (i * 7919 + (i >> 5)) & 255);
@@ -848,7 +1555,15 @@ const VisondPlayer = (() => {
         ok(`lanes: every note due is handed over once, at its audio time, with its own pitch, loudness and length, and silent rows hand over nothing (${speed} x real time${stalls ? ", with stalled frames" : ""})`,
            bad === 0 && n > 0, `${n} notes, ${quiet} silent, ${bad} wrong`);
       }
-      {
+      if (!scaled()) {
+        // lanes of named pitches: a tag that is a note name, as Live names them (C3 = 60), is the pitch its row plays
+        const num = (s) => { const m = /^([A-G]#?)(-?\d+)$/.exec(s); return m ? (Number(m[2]) + 2) * 12 + ROOTS.indexOf(m[1]) : null; };
+        let named = 0, bad = 0;
+        for (const r of list) r.row_tags.forEach((t, i) => { const p = num(t); if (p !== null) { named++; if (p !== r.pitch[i]) bad++; } });
+        ok("lanes: each row plays the pitch its name says (Live's names, C3 = 60), and there is no Scale control",
+           named > 0 && bad === 0 && !document.querySelector('#vsound [data-key="laneScale"]') && list.every((r) => lanePitches(r, cfg) === r.pitch),
+           `${named} rows named, ${bad} wrong`);
+      } else {
         // the Scale control: the page's pitches against webview.py's, and what is handed over under a chosen scale
         let bad = 0;
         for (const c of VISOND.lane_checks)
@@ -883,7 +1598,7 @@ const VisondPlayer = (() => {
           applySettings(synth, c);
           const ch = rollChannel(l);
           synth.programChange(ch, program); synth.controllerChange(ch, 7, volume); synth.controllerChange(ch, 10, pan);
-          const r = list[l], pitch = r.pitch.find((p, i) => p >= 0 && i >= r.n_rows / 2);
+          const r = list[l], pitch = r.pitch.find((p, i) => p >= 0 && i >= Math.floor(r.n_rows / 2));
           note(synth, ch, pitch, 100, 0.2, 0.015 / 0.2);      // a 15 ms note as it sounds at 1/5 speed
           await synth.getSnapshot();
           const buf = await oc.startRendering();
@@ -926,6 +1641,185 @@ const VisondPlayer = (() => {
     } catch (err) {
       ok("drums: render", false, err.message);
     }
+    // a saved clip's sound (visond_clip.js): its notes against a list made here from the data, then rendered
+    {
+      const wasCfg = { ...cfg, on: cfg.on.slice(), rollOn: cfg.rollOn.slice() };
+      const ml = VISOND.events.findIndex((e) => e.grows), marks = VISOND.events[ml].times_s, wasMarks = marks.slice();
+      const evKeys = VISOND.events.map((e) => cfg[evOn(e)]);
+      // a stretch 30% into the session with notes (a session with few may have none there)
+      const count = (a, b) => (hasUnits() ? lowerBound(ticks, Math.ceil(b * FS)) - lowerBound(ticks, Math.ceil(a * FS)) : 0) +
+        rolls().reduce((s, r) => s + lowerBound(r.times_s, b) - lowerBound(r.times_s, a), 0);
+      let c0 = Math.min(TE - 20, TS + 0.3 * (TE - TS));
+      for (let s = c0; s < TE - 20; s += 0.5) if (count(s, s + 1) > 0) { c0 = s; break; }
+      // the notes of [a, b) at speed, from the data alone: [channel, pitch, loudness, seconds into the clip, length]
+      const fromData = (a, b, speed) => {
+        const want = [], add = (ch, pitch, vel, t, secs) => want.push([ch, pitch, vel, (t - a) / speed, secs]);
+        if (hasUnits()) for (let q = lowerBound(ticks, Math.ceil(a * FS)); q < ticks.length && ticks[q] < Math.ceil(b * FS); q++) {
+          const row = rows[q], tr = VISOND.row_track[row];
+          if (cfg.spikesOn && cfg.on[tr]) add(channelOf(tr), pitchMap(cfg).pitch[row], VISOND.velocity, ticks[q] / FS, cfg.len / 1000 / speed);
+        }
+        const within = (times, fn) => times.forEach((t, q) => { if (t >= a && t < b) fn(t, q); });
+        rolls().forEach((r, l) => within(r.times_s, (t, q) => {
+          const pitch = lanePitches(r, cfg)[r.rows[q]];
+          if (cfg.rollOn[l] && pitch >= 0) add(rollChannel(l), pitch, r.velocity[q], t, r.dur_ms[q] / 1000 / speed);
+        }));
+        VISOND.events.forEach((e) => within(e.times_s, (t) => { if (cfg[evOn(e)]) add(DRUM_CHANNEL, cfg[evNote(e)], e.velocity, t, e.note_ms / 1000 / speed); }));
+        const sn = VISOND.sniff;
+        if (sn) within(sn.times_s, (t, q) => { if (cfg.sniffOn) add(sniffChannel(), sniffPitch(cfg, sn.bins[q]), sn.velocity, t, sn.note_ms / 1000 / speed); });
+        return want;
+      };
+      const handed = (a, b, speed) => {
+        const got = [], give = passNotes(a, b, speed, { noteOn: (ch, p, v, o) => got.push([ch, p, v, o.time, NaN]),
+                                                        noteOff: (ch, p, o) => { got[got.length - 1][4] = o.time - got[got.length - 1][3]; } });
+        for (let k = 0; k * CLIP_STEP < (b - a) / speed + CLIP_STEP; k++) give(k * CLIP_STEP);
+        return got;
+      };
+      const key = (n) => [n[3].toFixed(7), n[0], n[1], n[2], n[4].toFixed(7)].join(" ");
+      const same = (x, y) => x.length === y.length && x.map(key).sort().join() === y.map(key).sort().join();
+      try {
+        cfg.songOn = false; cfg.spikesOn = true; cfg.sniffOn = true; cfg.on.fill(true); cfg.rollOn.fill(true);
+        for (const e of VISOND.events) cfg[evOn(e)] = true;
+        rollPitch = rolls().map((r) => lanePitches(r, cfg)); map = pitchMap(cfg);
+        marks.splice(lowerBound(marks, c0 + 0.4), 0, c0 + 0.4);
+        const runs = [[c0, c0 + 1, 0.2], [c0 + 0.1, c0 + 7, 1], [c0, c0 + 12, 2]];
+        const all = runs.map(([a, b, speed]) => [handed(a, b, speed), fromData(a, b, speed)]);
+        ok("clip sound: for 3 loops and speeds, the notes handed over are the loop's own, once each, at their times, with their pitches, loudness and lengths",
+           all.every(([g, w]) => same(g, w)) && all.every(([g]) => g.length > 0), all.map(([g, w]) => `${g.length} of ${w.length}`).join(", "));
+        cfg.on[0] = false; if (cfg.rollOn.length) cfg.rollOn[0] = false; cfg[evOn(VISOND.events[ml])] = false;
+        const [g2, w2] = [handed(c0, c0 + 3, 1), fromData(c0, c0 + 3, 1)];
+        ok("clip sound: what is switched off in Sound settings is left out", same(g2, w2), `${g2.length} of ${w2.length}`);
+        cfg.on[0] = true; if (cfg.rollOn.length) cfg.rollOn[0] = true; cfg[evOn(VISOND.events[ml])] = true;
+        {
+          // each way of rendering this browser has (paused, and the engine run here: asked of the browser, not of
+          // canPause) gives the samples of the page's synth given every note first, as the pictures of Play are made
+          const a = c0, b = c0 + 0.5, speed = 0.25, secs = (b - a) / speed;
+          const late = await limiterDelay(CLIP_RATE), n = Math.round(secs * CLIP_RATE);
+          const oc = new OfflineAudioContext(2, n + late, CLIP_RATE), synth = await buildSynth(oc), mix = buildMix(oc);
+          mix.master.gain.value = 1; synth.connect(mix.spikes); applySettings(synth, cfg);
+          const give = passNotes(a, b, speed, synth);
+          for (let k = 0; k * CLIP_STEP < secs + CLIP_STEP; k++) give(k * CLIP_STEP);
+          await synth.getSnapshot();
+          const rendered = await oc.startRendering();
+          const whole = [0, 1].map((c) => rendered.getChannelData(c).slice(late, late + n));
+          const ways = "suspend" in OfflineAudioContext.prototype ? ["paused", "engine"] : ["engine"];
+          for (const how of ways) {
+            const got = await renderSound(a, b, speed, secs, CLIP_RATE, how);
+            let worst = 0, loudest = 0;
+            for (let c = 0; c < 2; c++) for (let i = 0; i < n - 481; i++) { worst = Math.max(worst, Math.abs(whole[c][i] - got.channels[c][i])); loudest = Math.max(loudest, Math.abs(whole[c][i])); }
+            ok(`clip sound, ${how === "paused" ? "the offline render paused to take notes" : "the engine run in the page"}: the samples are those of the synth given every note first`,
+               got.channels.every((x) => x.length === n) && loudest > 1e-3 && worst < 1e-6,
+               `${got.notes} notes, loudest ${loudest.toFixed(3)}, largest difference ${worst.toExponential(1)}`);
+          }
+          // the marks alone (Claves), at known times: each is heard where it belongs, nothing before it. The third
+          // is 30 ms before the end, still ringing there: the fade brings it to 0 at the last sample.
+          cfg.spikesOn = false; cfg.sniffOn = false; cfg.rollOn.fill(false);
+          for (const e of VISOND.events) cfg[evOn(e)] = !!e.grows;
+          rollPitch = rolls().map((r) => lanePitches(r, cfg));
+          marks.splice(0, marks.length, c0 + 0.1, c0 + 0.45, c0 + 0.585);
+          cfg.vol = 0.2;
+          const m = await renderSound(c0, c0 + 0.6, 0.5, 1.2), x = m.channels[0], R = m.rate;
+          const peak = (s, t) => { let q = 0; for (let i = Math.max(0, Math.round(s * R)); i < Math.min(x.length, Math.round(t * R)); i++) q = Math.max(q, Math.abs(x[i])); return q; };
+          const onset = (from) => { for (let i = Math.round(from * R); i < x.length; i++) if (Math.abs(x[i]) > 0.1 * peak(from, from + 0.1)) return i / R; return Infinity; };
+          const heard = [onset(0.19), onset(0.85)];
+          ok("clip sound: marks 0.2 and 0.9 s into a clip are heard from there, within 5 ms, with silence before; the clip's length is the picture's",
+             x.length === Math.round(1.2 * R) && m.notes === 3 && peak(0, 0.198) < 1e-5 && heard[0] >= 0.199 && heard[0] <= 0.205 && heard[1] >= 0.899 && heard[1] <= 0.905,
+             `onsets ${heard.map((t) => t.toFixed(4)).join(" and ")} s, peak before ${peak(0, 0.198).toExponential(1)}`);
+          ok("clip sound: a note still ringing at the end fades out: loud just before the last 10 ms, 0 at the last sample",
+             peak(1.18, 1.19) > 0.1 * peak(0.19, 0.3) && x[x.length - 1] === 0 && m.channels[1][x.length - 1] === 0 && peak(1.1999, 1.2) < 0.02 * peak(0.19, 0.3),
+             `before ${(peak(1.18, 1.19) / peak(0.19, 0.3)).toFixed(2)} of a mark's peak, last 0.1 ms ${(peak(1.1999, 1.2) / peak(0.19, 0.3)).toExponential(1)}`);
+          cfg.vol = 0.1;
+          const half = await renderSound(c0, c0 + 0.6, 0.5, 1.2);
+          cfg.vol = 0;
+          const none = await renderSound(c0, c0 + 0.6, 0.5, 1.2);
+          const rms = (y) => Math.sqrt(y.reduce((s, v) => s + v * v, 0) / y.length);
+          ok("clip sound: Volume sets it as it sets Play: half the volume is half as loud, 0 is silence",
+             Math.abs(rms(half.channels[0]) / rms(x) - 0.5) < 0.02 && none.channels[0].every((v) => v === 0) && none.channels[1].every((v) => v === 0),
+             `${(rms(half.channels[0]) / rms(x)).toFixed(3)} at half`);
+        }
+        // the recording's own sound (Song), on a page that has it: at the loudest moment of the recording
+        const au = VISOND.audio && audioOf(), lane = au && Traces.debug.list.find((t) => t.blocks);
+        if (au && lane) {
+          let j = 0;
+          for (let i = 1; i < lane.blocks.n; i++) if (lane.blocks.mx[i] > lane.blocks.mx[j]) j = i;
+          const fs = au.fs, a = Math.max(TS, Math.min(TE - 2, j * lane.B / fs - 0.2)), R = CLIP_RATE;
+          const rms = (y, from = 0, to = y.length) => { let s = 0; for (let i = from; i < to; i++) s += y[i] * y[i]; return Math.sqrt(s / Math.max(1, to - from)); };
+          cfg.spikesOn = false; cfg.sniffOn = false; cfg.rollOn.fill(false); for (const e of VISOND.events) cfg[evOn(e)] = false;
+          rollPitch = rolls().map((r) => lanePitches(r, cfg));
+          cfg.songVol = 0.1; cfg.songOn = false;
+          const off = await renderSound(a, a + 0.4, 1, 0.4);
+          cfg.songOn = true;
+          const on = await renderSound(a, a + 0.4, 1, 0.4);
+          ok("clip sound: the recording's own sound is in it only when Song is checked",
+             !off.song && off.channels.every((x) => x.every((v) => v === 0)) && on.song && rms(on.channels[0]) > 1e-4 &&
+             on.channels[0].every((v, i) => v === on.channels[1][i]), `unchecked rms ${rms(off.channels[0])}, checked ${rms(on.channels[0]).toExponential(2)}`);
+          // against the recording itself, read here and brought to 48 kHz by straight lines between samples, at real
+          // time and slowed (as a tape: slower is lower), fades at the ends left out
+          const lo = Math.floor(a * fs), hi = Math.floor((a + 0.4) * fs);
+          let raw = null;
+          for (let i = 0; i < 800 && !(raw = au.window(lo, hi)); i++) await new Promise((r) => setTimeout(r, 25));
+          const matches = [];
+          for (const speed of [1, 0.2]) {
+            const got = (speed === 1 ? on : await renderSound(a, a + 0.4, speed, 0.4 / speed)).channels[0];
+            const ref = new Float64Array(got.length);
+            for (let k = 0; k < got.length; k++) {
+              const p = k * speed * fs / R, i = Math.floor(p);
+              if (i + 1 < raw.length) ref[k] = (raw[i] * (1 - (p - i)) + raw[i + 1] * (p - i)) / 32768;
+            }
+            const from = 480, to = got.length - 960;
+            let best = { r: -1, lag: 0 };
+            for (let lag = -48; lag <= 48; lag++) {
+              let xy = 0, xx = 0, yy = 0;
+              for (let k = from; k < to; k++) { const g = got[k + lag] || 0; xy += g * ref[k]; xx += g * g; yy += ref[k] * ref[k]; }
+              const r = xy / Math.sqrt(xx * yy || 1);
+              if (r > best.r) best = { r, lag };
+            }
+            matches.push({ speed, r: +best.r.toFixed(4), lagSamples: best.lag });
+          }
+          ok("clip sound: it is the recording's, in place at real time and slowed to 1/5 (a match of 0.95 or more, within 0.5 ms)",
+             matches.every((m) => m.r >= 0.95 && Math.abs(m.lagSamples) <= 24), JSON.stringify(matches));
+          const longer = await renderSound(a, a + 0.4, 1, 0.6), after = longer.channels[0];
+          const mid = rms(after, Math.round(0.05 * R), Math.round(0.35 * R)), tail = rms(after, Math.round(0.3999 * R), Math.round(0.4 * R));
+          ok("clip sound: the recording stops at the loop's end, faded so that the cut does not click",
+             rms(after, 0, Math.round(0.39 * R)) > 1e-4 && after.subarray(Math.round(0.401 * R)).every((v) => v === 0) && tail < 0.1 * mid,
+             `after the end: rms ${rms(after, Math.round(0.401 * R))}; last 0.1 ms ${(tail / mid).toFixed(3)} of the middle`);
+          cfg.songVol = 0.05;
+          const quieter = await renderSound(a, a + 0.4, 1, 0.4);
+          ok("clip sound: Song volume sets it: half is half as loud", Math.abs(rms(quieter.channels[0]) / rms(on.channels[0]) - 0.5) < 0.02,
+             `${(rms(quieter.channels[0]) / rms(on.channels[0])).toFixed(3)} at half`);
+          cfg.songVol = 0.1;
+          const fast = (await renderSound(Math.min(a, TE - 10), Math.min(a, TE - 10) + 8, 10, 0.8)).channels[0];
+          let quiet = 0;
+          for (let i = 0; i + 2400 <= fast.length - 960; i += 2400) if (rms(fast, i, i + 2400) === 0) quiet++;
+          ok("clip sound: at 10 x real time (a speed only the page's address can set) the recording has no gaps",
+             quiet === 0 && rms(fast) > 1e-5, `${quiet} silent 50 ms pieces`);
+          const notesVol = cfg.vol;
+          cfg.songVol = 0.1; cfg.vol = 0;
+          const muted = await renderSound(a, a + 0.4, 1, 0.4);
+          cfg.vol = notesVol;
+          ok("clip sound: the notes' Volume does not change the recording's loudness (it has its own)",
+             muted.channels[0].every((v, i) => v === on.channels[0][i]), `at volume 0: ${(rms(muted.channels[0]) / rms(on.channels[0])).toFixed(3)} of before`);
+          cfg.songVol = 0.7; cfg.spikesOn = true; cfg.sniffOn = true; cfg.rollOn.fill(true); for (const e of VISOND.events) cfg[evOn(e)] = true;
+          rollPitch = rolls().map((r) => lanePitches(r, cfg));
+          const mixed = await renderSound(a, a + 0.4, 0.5, 0.8), engine = await renderSound(a, a + 0.4, 0.5, 0.8, CLIP_RATE, "engine");
+          cfg.songOn = false;
+          const notesOnly = await renderSound(a, a + 0.4, 0.5, 0.8);
+          let ways = 0, add = 0;
+          for (let c = 0; c < 2; c++) for (let i = 0; i < mixed.channels[c].length; i++) {
+            ways = Math.max(ways, Math.abs(mixed.channels[c][i] - engine.channels[c][i])); add = Math.max(add, Math.abs(mixed.channels[c][i] - notesOnly.channels[c][i]));
+          }
+          ok("clip sound: with notes and the recording together, both are heard and the two ways of rendering agree",
+             mixed.song && !notesOnly.song && mixed.notes === notesOnly.notes && add > 1e-3 && ways < 1e-6,
+             `${mixed.notes} notes; ways differ ${ways.toExponential(1)}, song changes ${add.toExponential(1)}`);
+        }
+      } catch (err) {
+        ok("clip sound: renders", false, err.stack || err.message);
+      } finally {
+        Object.assign(cfg, wasCfg);
+        VISOND.events.forEach((e, i) => { cfg[evOn(e)] = evKeys[i]; });
+        marks.splice(0, marks.length, ...wasMarks);
+        rollPitch = rolls().map((r) => lanePitches(r, cfg)); map = pitchMap(cfg);
+      }
+    }
     const out = { passed: checks.filter((c) => c.pass).length, total: checks.length, checks };
     window.__sonifyTest = out;
     console.log(JSON.stringify(out, null, 1));
@@ -948,10 +1842,15 @@ const VisondPlayer = (() => {
   };
 
   return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, sniffNote, eventNote, rollNote,
+           setLoop, clearLoop, mark, holdView, say, setSaving, poseStart, pose, poseEnd, renderSound,
+           get loop() { return loop; },
+           get loopShown() { return posing ? null : loop; },      // the loop's lines: not in a saved clip
+           get posing() { return !!posing; }, get speed() { return cfg.speed; },
            get playing() { return playing; }, get shiftCss() { return shiftCss; },
-           get headX() { return playing && head ? head.x : null; },
+           get headX() { return lineShown() && head && onPlot(head.x) ? head.x : null; },
            get headT() { return playing && head ? head.t : null; },      // the playhead's recording time, as last computed
            // the playhead's recording time right now, from the audio clock (not the last frame's); for tests
-           get nowT() { return playing && A && S ? dataTime(A, S.ctx.currentTime - Math.max(0, lat)) : null; },
-           get debug() { return { cfg, A, next, nextSniff, nextEv, nextRoll, S, map, song, songNew, songSchedule, songEnd, spikePlays, buildMix, dueRolls, lanePitches, rollPitch }; } };
+           get nowT() { return playing && A && S ? wrapT(loop, dataTime(A, S.ctx.currentTime - Math.max(0, lat))) : null; },
+           get debug() { return { cfg, A, cur, S, map, song, songNew, songSchedule, songEnd, spikePlays, buildMix, dueRolls, lanePitches, rollPitch,
+                                  scheduleTo, indices, keyTime, insertMark, wrapT, positionAt, passNotes, renderSound }; } };
 })();

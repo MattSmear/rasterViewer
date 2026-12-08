@@ -61,6 +61,8 @@
 //   - a session of piano-roll lanes (player.json "rolls": the electric fish) draws one lane for each, a mark
 //     for every event at its time, in its row (row 0 at the bottom), as long as its own note. With "raster":
 //     false the page has no units, and the lanes take all the height under the video.
+//   - a lane of events with "grows" (the Marks lane, visond_mode.js) is made at its first mark, below the others,
+//     and kept in step with its list (grow, called by the player); a loop's ends are drawn across the lanes.
 "use strict";
 
 const Traces = (() => {
@@ -414,18 +416,38 @@ const Traces = (() => {
   }
   // The lane of one of VISOND.events: every mark in the one row, in the lane's color if it has one.
   function makeEventLane(e, style) {
-    const sn = { times_s: e.times_s, bins: new Uint8Array(e.times_s.length), n_bins: 1, note_ms: e.note_ms };
+    const n = e.times_s.length;
+    const sn = { times_s: e.times_s, bins: e.grows ? new Array(n).fill(0) : new Uint8Array(n), n_bins: 1, note_ms: e.note_ms };
     return makeEvents(sn, e.color ? { ...style, line: e.color } : style, e);
   }
+  // A lane the page makes itself (a lane of events with "grows": the marks), made at its first mark and kept in step
+  // with its list, which the player fills; its drawing is that list.
+  function grow(e) {
+    let tr = list.find((t) => t.name === "events_" + e.key);
+    const made = !tr;
+    if (made) { tr = makeEventLane(e, VisondMode.TRACE_STYLE); list.push(tr); }
+    while (tr.bins.length < e.times_s.length) tr.bins.push(0);
+    tr.n = e.times_s.length;
+    if (made) relayout(); else draw();
+    return tr;
+  }
 
-  // One piano-roll lane (VISOND.rolls): the sniff lane's drawing with this lane's own rows, rates and
-  // note lengths, black on white.
+  // One piano-roll lane (VISOND.rolls): the sniff lane's drawing with this lane's own rows and note lengths,
+  // black on white. Its rows are rates (edges_hz: the fish) or named pitches (row_names, row_tags: behavior
+  // marked by hand).
   function makeRoll(r) {
     const durs = Float64Array.from(r.dur_ms, (ms) => ms / 1000);
     const tr = makeEvents({ times_s: r.times_s, bins: r.rows, n_bins: r.n_rows, bin_edges_hz: r.edges_hz, note_ms: 0 },
                           { ...VisondMode.TRACE_STYLE, line: "#111827" });
-    return Object.assign(tr, { name: "roll_" + r.key, key: r.key, label: r.label, roll: true, noun: "pulse",
+    return Object.assign(tr, { name: "roll_" + r.key, key: r.key, label: r.label, roll: true, noun: r.noun || "pulse",
+                               names: r.row_names || null, tags: r.row_tags || null,
                                durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity });
+  }
+  // Where the names of a lane's rows go, beside the lane R: one at the middle of each row, row 0 at the bottom;
+  // none when a row is too low for its letters.
+  function rowTags(tr, R) {
+    const rh = R.h / tr.nBins;
+    return !tr.tags || rh < 9 ? [] : tr.tags.map((text, b) => ({ text, y: R.y + (tr.nBins - 1 - b) * rh + rh / 2 }));
   }
   const noUnits = () => !!VISOND && VISOND.raster === false;
 
@@ -433,7 +455,7 @@ const Traces = (() => {
     await loadFile();
     if (VISOND && VISOND.rolls) for (const r of VISOND.rolls) list.push(makeRoll(r));
     if (VISOND && VISOND.sniff) list.push(makeEvents(VISOND.sniff, VisondMode.TRACE_STYLE));
-    if (VISOND && VISOND.events) for (const e of VISOND.events) list.push(makeEventLane(e, VisondMode.TRACE_STYLE));
+    if (VISOND && VISOND.events) for (const e of VISOND.events) if (!e.grows) list.push(makeEventLane(e, VisondMode.TRACE_STYLE));
     if (VISOND) frac = fracDefault();
   }
 
@@ -683,6 +705,12 @@ const Traces = (() => {
   }
   // The lines of the readout for those inhalations.
   function eventsText(tr, idx) {
+    if (tr.roll && tr.names) {           // a lane of named rows: the row's words (or how many), from when to when
+      if (!idx.length) return [`no ${tr.noun} here`];
+      let from = Infinity, to = -Infinity;
+      for (const i of idx) { from = Math.min(from, tr.t[i]); to = Math.max(to, tr.t[i] + tr.durs[i]); }
+      return [idx.length > 1 ? `${idx.length} ${tr.noun}s` : tr.names[tr.bins[idx[0]]], `${from.toFixed(2)} to ${to.toFixed(2)} s`];
+    }
     if (tr.roll) {                       // a piano-roll lane: the row's rates, the note, its loudness, the time
       if (!idx.length) return [`no ${tr.noun} here`];
       const hz = (x) => String(+x.toPrecision(3));
@@ -729,7 +757,7 @@ const Traces = (() => {
   }
 
   function setup() {
-    if (cv || (!list.length && !loadError)) return;
+    if (cv || (!list.length && !loadError && !VISOND)) return;     // (a ViSoND session may get a Marks lane later)
     const stage = document.getElementById("stage");
     cv = document.createElement("canvas");
     Object.assign(cv.style, { position: "absolute", left: "0", cursor: "crosshair", display: "none" });
@@ -853,13 +881,19 @@ const Traces = (() => {
     const vw = { t0: state.t0, span: state.t1 - state.t0, shift: Sonify.shiftCss, dpr };
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, sw, H);
-    const hx = hoverX !== null && hoverX >= px && hoverX < px + pw ? hoverX : null;
+    const posing = !!VISOND && Sonify.posing;      // a saved clip's frame: no readout, no pointer line, no loop lines
+    const hx = hoverX !== null && hoverX >= px && hoverX < px + pw && !posing ? hoverX : null;
     let lineX = hx;
     for (const { tr, R } of lanes()) {
       tr.rect = R;
       if (tr.events) {                       // the sniff inhalations: marks, the rate range, a readout
         drawEvents(g, tr, R, vw);
         laneName(g, tr, R, px, ink, ink2, false);
+        for (const { text, y } of rowTags(tr, R)) {          // a lane of named rows: each row's name beside it
+          g.font = "10px Arial"; g.fillStyle = ink3; g.strokeStyle = ink3; g.lineWidth = 1;
+          g.beginPath(); g.moveTo(px - 4, y); g.lineTo(px, y); g.stroke();
+          g.textAlign = "right"; g.textBaseline = "middle"; g.fillText(text, px - 7, y);
+        }
         if (tr.edges && R.h >= 24) {         // the rates at the bottom and top of the lane
           g.font = "10px Arial"; g.fillStyle = ink3; g.strokeStyle = ink3; g.lineWidth = 1;
           for (const [v, y, base] of [[tr.edges[tr.nBins], R.y, "top"], [tr.edges[0], R.y + R.h, "bottom"]]) {
@@ -919,6 +953,13 @@ const Traces = (() => {
       g.strokeStyle = style; g.lineWidth = 1;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
     };
+    if (VISOND && Sonify.loopShown) {         // the loop's ends (viewer.js drawLoop draws them over the units)
+      g.fillStyle = THEME.loop;
+      for (const t of [Sonify.loopShown.a, Sonify.loopShown.b]) {
+        const x = px + (t - vw.t0) / vw.span * pw - vw.shift;
+        if (x >= px - 0.5 && x <= px + pw + 0.5) g.fillRect(x - 0.75, 0, 1.5, H);
+      }
+    }
     if (hx !== null) vline(lineX, THEME.hoverLine);
     if (Sonify.headX !== null) vline(Sonify.headX, THEME.head);
   }
@@ -1186,10 +1227,36 @@ const Traces = (() => {
         if (idx.length !== brute || lines[0] !== want0 || (brute === 1 && lines[lines.length - 1] !== `${t[idx[0]].toFixed(3)} s`)) bad++;
       }
       check("event lane: the readout says none, one (its time) or how many, against a count over the list", bad === 0 && kinds.size === 3, { bad, kinds: [...kinds] });
-      if (VISOND && VISOND.events) {
-        const sameList = VISOND.events.every((e) => { const q = list.find((l) => l.name === "events_" + e.key); return q && q.t === e.times_s && q.nBins === 1; });
-        check(`event lanes: the page's ${VISOND.events.length} lane(s) are made from the very lists the player sounds`, sameList, { keys: VISOND.events.map((e) => e.key) });
+      if (VISOND && VISOND.events && VISOND.events.some((e) => !e.grows || e.times_s.length)) {
+        const made = VISOND.events.filter((e) => !e.grows || e.times_s.length);     // (the Marks lane is made at its first mark)
+        const sameList = made.every((e) => { const q = list.find((l) => l.name === "events_" + e.key); return q && q.t === e.times_s && q.nBins === 1; });
+        check(`event lanes: the page's ${made.length} lane(s) are made from the very lists the player sounds`, sameList, { keys: made.map((e) => e.key) });
       }
+    }
+    // 7d. the lane the page makes itself (the marks): made at the first mark, in step with its list as it grows
+    if (VISOND) {
+      const e = { key: "t_marks", label: "Made-up marks", noun: "mark", times_s: [], note_ms: 100, color: "#d9480f", grows: true };
+      const wasHidden = list.map((t) => t.hidden), before = list.length;
+      const noneYet = VISOND.events.filter((x) => x.grows && !x.times_s.length).every((x) => !list.some((t) => t.name === "events_" + x.key));
+      const add = (t) => { e.times_s.splice(lowerBound(e.times_s, t), 0, t); return grow(e); };
+      const lane = add(2.0);
+      const shown = lanes().find((l) => l.tr === lane), onScreen = !!shown && !lane.hidden && shown.R.h > 0 && layout.traceH > 0;
+      add(0.5); add(3.1);
+      const c = document.createElement("canvas"); c.width = 500; c.height = 20;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      const R = { x: 10, y: 2, w: 480, h: 16 }, vw = { t0: 0, span: 4.8, shift: 0, dpr: 1 };
+      const info = drawEvents(x, lane, R, vw);
+      const pix = (xx) => Array.from(x.getImageData(xx, R.y + 8, 1, 1).data);
+      const orange = (p) => p[0] > 190 && p[1] > 40 && p[1] < 120 && p[2] < 50, white = (p) => p[0] > 250 && p[1] > 250 && p[2] > 250;
+      const at = (t) => Math.floor(R.x + t / vw.span * R.w) + 1;
+      check("marks lane: none before the first mark; then shown below the others with room of its own, each mark drawn at its time",
+            noneYet && onScreen && list.length === before + 1 && list[list.length - 1] === lane && lane.t === e.times_s && lane.n === 3 && info.drawn === 3 &&
+            e.times_s.join() === "0.5,2,3.1" && [0.5, 2.0, 3.1].every((t) => orange(pix(at(t)))) && white(pix(at(1.2))) && white(pix(at(4.0))) &&
+            eventsText(lane, [1])[0] === "mark",
+            { n: lane.n, drawn: info.drawn, times: e.times_s.join(), noneYet, onScreen });
+      list.splice(list.indexOf(lane), 1);
+      list.forEach((t, i) => { t.hidden = wasHidden[i]; });
+      relayout();
     }
     // 7c. a piano-roll lane: every event a mark at its time, in its row, as long as its own note; the readout;
     // the page's own lanes are made from the very lists the player sounds
@@ -1220,6 +1287,31 @@ const Traces = (() => {
         const same = VISOND.rolls.every((r) => { const q = list.find((l) => l.name === "roll_" + r.key);
           return q && q.t === r.times_s && q.bins === r.rows && q.vel === r.velocity && q.nBins === r.n_rows && r.dur_ms.every((ms, k) => Math.abs(q.durs[k] - ms / 1000) < 1e-12); });
         check(`piano-roll lanes: the page's ${VISOND.rolls.length} lanes are made from the very lists the player sounds`, same, { lanes: VISOND.rolls.map((r) => r.label) });
+      }
+      // a lane of named rows (behavior marked by hand): the readout gives the row's words and the note's start and
+      // end; the names beside the lane are at the middle of their rows, the first at the bottom
+      const named = makeRoll({ key: "n", label: "Made up", n_rows: 3, row_names: ["low row", "middle row", "top row"],
+                               row_tags: ["A2", "E3", "F3"], noun: "note", times_s: [1.0, 2.5, 4.0], rows: [2, 0, 1],
+                               velocity: [100, 100, 100], dur_ms: [500, 250, 125] });
+      const R3 = { x: 10, y: 2, w: 1000, h: 90 };
+      x.fillStyle = "#ffffff"; x.fillRect(0, 0, 1020, 100);
+      drawEvents(x, named, R3, vw);
+      const mid = (b) => R3.y + (3 - 1 - b) * 30 + 15, at = (t) => Math.floor(R3.x + t / vw.span * R3.w) + 2;
+      const tags = rowTags(named, R3);
+      check("named rows: each mark is drawn in its row, its readout gives that row's words and its start and end, and each row's name sits at its middle",
+            dark(at(1.0), mid(2)) && dark(at(2.5), mid(0)) && dark(at(4.0), mid(1)) && !dark(at(1.0), mid(0)) &&
+            eventsText(named, [0]).join("|") === "top row|1.00 to 1.50 s" && eventsText(named, [1, 2]).join("|") === "2 notes|2.50 to 4.13 s" &&
+            eventsText(named, [])[0] === "no note here" && tags.map((q) => q.text).join() === "A2,E3,F3" &&
+            tags.every((q, b) => Math.abs(q.y - mid(b)) < 1e-9) && rowTags(named, { ...R3, h: 20 }).length === 0 && rowTags(lane, R3).length === 0,
+            { text: eventsText(named, [1, 2]), tags });
+      if (VISOND && VISOND.rolls && VISOND.rolls.every((r) => r.row_names)) {
+        // the page's own words fit the room right of the lanes, and every row has its words and name
+        const m = document.createElement("canvas").getContext("2d"); m.font = "11px Arial";
+        const room = RM - 8, widest = VISOND.rolls.flatMap((r) => r.row_names).concat(["2650.12 to 2662.60 s"])
+          .reduce((a, s) => (m.measureText(s).width > m.measureText(a).width ? s : a), "");
+        check("named rows: the longest words of the readout fit beside the lanes, and every row has words and a name",
+              m.measureText(widest).width <= room && VISOND.rolls.every((r) => r.row_names.length === r.n_rows && r.row_tags.length === r.n_rows),
+              { widest, width: m.measureText(widest).width, room });
       }
     }
     // 8. a trace of blocks, on samples made up here: the summaries, the columns drawn from the samples
@@ -1584,7 +1676,15 @@ const Traces = (() => {
              prefetch: (a, b) => { a = Math.max(0, a); b = Math.min(t.n, b); if (b > a) for (const c of pieces(a, b)) if (!t.raw.cache.has(c)) requestPiece(t, c); } };
   }
 
-  return { load, setup, panel, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, audio,
+  // For a saved clip (visond_clip.js): the lanes' canvas; whether a piece of a lane's file (the audio's samples,
+  // the spectrogram) is on its way, the lane drawing again when it comes; why one could not be loaded, if so; and
+  // retry, so that one failed request does not stop every later clip.
+  const canvas = () => cv;
+  const retry = () => { for (const t of list) { if (t.raw) t.raw.failed = null; if (t.spec) { t.failed = null; t.key = null; } } };
+  const pending = () => list.some((t) => (t.raw && t.raw.pending.size > 0) || (t.spec && t.pending.size > 0));
+  const failed = () => list.map((t) => (t.raw && t.raw.failed) || (t.spec && t.failed)).find(Boolean) || null;
+
+  return { load, setup, panel, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, audio, grow, canvas, pending, failed, retry,
            get count() { return list.length; },
            get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt,
                                   drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout }; } };
