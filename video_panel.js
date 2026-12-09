@@ -15,6 +15,11 @@
 //     middle of the view.
 // A frame is chosen by the middle of its 1/fps interval, so a time never lands between frames.
 // The video is muted: the page's sound is the sonification.
+//
+// iPhone Safari loads no picture for a video that has never played (WebKit bug 197608), so the muted
+// video is played once, when the page opens, and paused again. If the browser refuses that (it may
+// in Low Power Mode), the first tap, click or key does it. ?videodiag=1 in the address puts a readout
+// of the video's state at the bottom of the page.
 "use strict";
 
 const VideoPanel = (() => {
@@ -28,6 +33,9 @@ const VideoPanel = (() => {
   let aspect = 16 / 9;                       // width / height of the video
   let following = false, seeking = false, seekSince = 0, wantT = null, hoverT = null, viewT = 0;
   let onHold = false;                        // a clip is being saved: the panel stays on its frame (visond_clip.js)
+  let woken = false, waking = false;         // the first play: done, or on its way
+  const GESTURES = ["touchend", "click", "keydown"];     // what a browser counts as the user asking for playback
+  let diag = null;                           // ?videodiag=1: what the readout has collected
 
   const fps = () => (cfg && cfg.fps > 0 ? cfg.fps : 100);
   const offset = () => (cfg && cfg.offset_s) || 0;
@@ -59,8 +67,10 @@ const VideoPanel = (() => {
     vid = document.createElement("video");
     vid.id = "vid"; vid.muted = true; vid.playsInline = true; vid.preload = "auto";
     vid.disablePictureInPicture = true;
+    vid.setAttribute("playsinline", "");     // iPhone: play in the page, never full screen
     vid.src = cfg.url;
     stage.insertBefore(vid, stage.firstChild);
+    if (new URLSearchParams(location.search).has("videodiag")) readout();
     note = document.createElement("div");
     note.id = "vidnote";
     stage.appendChild(note);
@@ -96,6 +106,32 @@ const VideoPanel = (() => {
       note.textContent = "The video could not be loaded" + (e && e.message ? ": " + e.message : "") + ".";
       note.style.display = "block";
     });
+
+    vid.addEventListener("playing", woke);
+    for (const type of GESTURES) window.addEventListener(type, wake, { capture: true, passive: true });
+    wake();
+  }
+
+  // ------------------------------------------------------------ the first play
+  // wake() asks the muted video to play; woke() pauses it as soon as it is playing and goes to the frame
+  // wanted, unless the player has taken it over in the meantime.
+  function wake() {
+    if (!vid || woken) return;
+    waking = true;
+    if (diag) diag.first = "asked";
+    vid.play().then(() => { if (diag) diag.first = "allowed"; }, (e) => {
+      waking = false;
+      if (diag) diag.first = "refused (" + e.name + ": " + e.message + ")";
+    });
+  }
+  function woke() {
+    if (woken) return;
+    woken = true; waking = false;
+    for (const type of GESTURES) window.removeEventListener(type, wake, { capture: true });
+    if (following) return;
+    vid.pause();
+    seeking = false;
+    if (!onHold) show(hoverT === null ? viewT : hoverT);
   }
 
   // Called at the end of the viewer's computeLayout: put the panel where the layout says.
@@ -123,7 +159,7 @@ const VideoPanel = (() => {
   function show(t) {                         // the frame at recording time t, when not playing
     if (!vid) return;
     wantT = frameTime(t - offset());
-    if (!vid.paused) vid.pause();
+    if (!vid.paused && !waking) vid.pause();  // not while the first play is on its way
     pump();
   }
   const sync = (viewMid) => { viewT = viewMid; if (!following && !onHold) show(hoverT === null ? viewT : hoverT); };
@@ -167,6 +203,47 @@ const VideoPanel = (() => {
   function fromHash(p) {
     const f = parseFloat(p.get("vidh"));
     if (cfg && Number.isFinite(f)) frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, f));
+  }
+
+  // ------------------------------------------------------------ the readout (?videodiag=1)
+  // For a phone that shows no picture: what the browser has loaded and what it did, on the screen, so that
+  // a screenshot carries it.
+  function readout() {
+    const box = document.createElement("div");
+    box.id = "viddiag";
+    Object.assign(box.style, { position: "fixed", left: "4px", right: "4px", bottom: "4px", zIndex: 1000, padding: "6px",
+      background: "rgba(255, 255, 255, 0.93)", color: "#000", border: "1px solid #888", whiteSpace: "pre-wrap",
+      wordBreak: "break-word", pointerEvents: "none", font: "11px/1.4 ui-monospace, Menlo, monospace" });
+    document.body.appendChild(box);
+    diag = { first: "not asked", events: new Map(), frames: 0, frameAt: null };
+    for (const type of ["loadstart", "loadedmetadata", "loadeddata", "canplay", "play", "playing", "pause", "seeking", "seeked",
+                        "waiting", "stalled", "suspend", "abort", "emptied", "error"])
+      vid.addEventListener(type, () => diag.events.set(type, (diag.events.get(type) || 0) + 1));
+    if (vid.requestVideoFrameCallback) {
+      const count = (now, frame) => { diag.frames++; diag.frameAt = frame.mediaTime; vid.requestVideoFrameCallback(count); };
+      vid.requestVideoFrameCallback(count);
+    }
+    const READY = ["nothing", "size and length", "this frame", "a little ahead", "enough to play"];
+    const NETWORK = ["empty", "idle", "loading", "no source"];
+    const write = () => {
+      const b = vid.buffered, held = [], r = vid.getBoundingClientRect(), e = vid.error;
+      for (let i = 0; i < b.length; i++) held.push(b.start(i).toFixed(1) + " to " + b.end(i).toFixed(1));
+      box.textContent = [
+        "VIDEO READOUT",
+        `loaded: ${vid.readyState} (${READY[vid.readyState]}), network: ${NETWORK[vid.networkState]}`,
+        `first play: ${diag.first}`,
+        `paused: ${vid.paused}, player has it: ${following}, time: ${vid.currentTime.toFixed(3)} of ${vid.duration.toFixed(1)} s`,
+        `picture: ${vid.videoWidth} x ${vid.videoHeight}, box on screen: ${Math.round(r.width)} x ${Math.round(r.height)}`,
+        `seconds held: ${held.join(", ") || "none"}`,
+        "frames drawn: " + (!vid.requestVideoFrameCallback ? "not reported" :
+          diag.frames + (diag.frameAt === null ? "" : ", the last at " + diag.frameAt.toFixed(3) + " s")),
+        `events: ${[...diag.events].map(([type, n]) => (n > 1 ? `${type} x${n}` : type)).join(", ") || "none"}`,
+        `error: ${e ? e.code + " " + e.message : "none"}`,
+        navigator.userAgent,
+      ].join("\n");
+    };
+    write();
+    setInterval(write, 500);
   }
 
   // ------------------------------------------------------------ self-test (?videotest=1)
@@ -260,5 +337,5 @@ const VideoPanel = (() => {
 
   return { load, setup, panel, place, hit, sync, hover, follow, jump, unfollow, toHash, fromHash, test, hold, videoTime,
            get active() { return !!cfg; }, get element() { return vid; },
-           get debug() { return { cfg, aspect, frac, following, seeking, wantT, hoverT, viewT }; } };
+           get debug() { return { cfg, aspect, frac, following, seeking, wantT, hoverT, viewT, woken, waking }; } };
 })();
