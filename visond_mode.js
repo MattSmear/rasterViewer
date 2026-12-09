@@ -226,7 +226,7 @@ const VisondMode = {
   fastest sniffing on top; the lowest and highest rows also take rates below and above that
   range). A mark means at least one inhalation in that row in that screen column; zoomed in, each
   mark is one inhalation. Point at it to read the rate range, the note it plays and its time.
-  The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."}${evs.length ? ` ${evs.map((e) => `<b>${e.label}</b> is a lane with one mark for each ${e.noun}, at its time (${e.times_s.length} in all); zoomed out, a mark is at least one ${e.noun} in that screen column. Point at it to read the time and the drum it plays.`).join(" ")}` : ""} Drag the bar under the lanes to resize them;
+  The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."}${(VISOND.signals || []).map((s) => ` <b>${s.label}</b> (${s.unit}) is a recorded signal as a line, its lowest value at the bottom and its highest at the top; it makes no sound. Point at it to read its value.`).join("")}${evs.length ? ` ${evs.map((e) => `<b>${e.label}</b> is a lane with one mark for each ${e.noun}, at its time (${e.times_s.length} in all); zoomed out, a mark is at least one ${e.noun} in that screen column. Point at it to read the time and the drum it plays.`).join(" ")}` : ""} Drag the bar under the lanes to resize them;
   right-click a lane to hide it.<br>
   In a narrow window (a phone held upright) the page is drawn with less text: the options that choose how the picture
   is drawn (Color by, Neurons, Spikes, Cell, Color range, Map) are behind the <b>View</b> button, each lane's name is

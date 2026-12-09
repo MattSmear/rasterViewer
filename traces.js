@@ -55,6 +55,7 @@
 //     row of its sniff-rate bin (the fastest sniffing on top). It is the sniff track of the
 //     midimatrix as a piano roll. A mark means at least one inhalation of that bin in that
 //     screen column; zoomed in, each mark is one inhalation.
+//   - a trace marked "after_sniffs" in traces.json (head rotation, running speed) is moved under the sniff lane.
 //   - after those, a lane for each of VISOND.events (player.json "events": blinks, gaze shifts, any
 //     list of times): one row of marks, drawn like the sniff lane, from the list the player sounds
 //     (each mark plays one drum note; visond_player.js).
@@ -453,8 +454,12 @@ const Traces = (() => {
 
   async function load() {
     await loadFile();
+    // a trace marked "after_sniffs" goes under the sniff lane, so the breathing line and the sniffs stay together
+    const after = VISOND ? list.filter((t) => t.info.after_sniffs) : [];
+    list = list.filter((t) => !after.includes(t));
     if (VISOND && VISOND.rolls) for (const r of VISOND.rolls) list.push(makeRoll(r));
     if (VISOND && VISOND.sniff) list.push(makeEvents(VISOND.sniff, VisondMode.TRACE_STYLE));
+    list.push(...after);
     if (VISOND && VISOND.events) for (const e of VISOND.events) if (!e.grows) list.push(makeEventLane(e, VisondMode.TRACE_STYLE));
     if (VISOND) frac = fracDefault();
   }
