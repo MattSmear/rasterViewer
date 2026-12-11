@@ -53,12 +53,17 @@ const VideoPanel = (() => {
   }
 
   // ------------------------------------------------------------ the panel and its place
-  // Height taken from the plot area (CSS px): {gap, h}, both 0 without a video. sw: the window's width.
-  function panel(plotH, sw) {
-    if (!cfg) return { gap: 0, h: 0 };
-    const h = frac === null ? Math.min(Math.round(sw / aspect), Math.round(CAP * plotH))
-                            : Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH);
-    return { gap: GAP, h: Math.max(40, h) };
+  // Height taken from the plot area (CSS px): {gap, h, grow}, all 0 without a video. sw: the window's width.
+  // extra: the room hidden lanes leave (Traces.spare). Matt, 2026-12-10: "devote the extra space to let the video grow".
+  // The video grows into it by `grow`, up to the height at which it fills the window's width (taller adds only white
+  // above and below it) and no more than FRAC_MAX of the plot.
+  const fullH = (plotH, sw) => Math.min(Math.round(sw / aspect), Math.round(FRAC_MAX * plotH));
+  function panel(plotH, sw, extra = 0) {
+    if (!cfg) return { gap: 0, h: 0, grow: 0 };
+    const h = Math.max(40, frac === null ? Math.min(Math.round(sw / aspect), Math.round(CAP * plotH))
+                                         : Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH));
+    const grow = Math.max(0, Math.min(Math.round(extra), fullH(plotH, sw) - h));
+    return { gap: GAP, h: h + grow, grow };
   }
 
   function setup() {
@@ -91,7 +96,10 @@ const VideoPanel = (() => {
       if (!dragging) return;
       const r = stage.getBoundingClientRect(), plotH = Math.max(50, layout.sh - TOP - BOT);
       const h = e.clientY - r.top - GAP / 2 - layout.videoY;      // where the panel's bottom edge should be
-      frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, h / plotH));
+      // while lanes are hidden the video is its own height plus the room they leave, up to fullH: its own height is
+      // then h less that room (above fullH it does not grow, so it is h)
+      const own = h <= fullH(plotH, layout.sw) ? h - (layout.videoSpare || 0) : h;
+      frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, own / plotH));
       relayout();
     });
     window.addEventListener("mouseup", () => { if (dragging) { dragging = false; grip.style.background = "#6c747d"; } });

@@ -957,8 +957,11 @@ function computeLayout() {
   const sw = stage.clientWidth, sh = stage.clientHeight;
   const cp = compactView(), mL = cp ? L_COMPACT : L, mR = cp ? RM_COMPACT : RM;
   const pw = Math.max(50, sw - mL - mR), phAll = Math.max(50, sh - TOP - BOT);
-  const vp = VideoPanel.panel(phAll, sw);   // height for the video above the lanes (a ViSoND session; 0 without one)
-  const tp = Traces.panel(phAll, phAll - vp.gap - vp.h);   // height for the behavioral traces under the raster
+  // height for the video above the lanes (a ViSoND session; 0 without one): its own, grown into the room that hidden
+  // lanes leave (Matt, 2026-12-10)
+  const vOwn = VideoPanel.panel(phAll, sw), spare = Traces.spare(phAll, phAll - vOwn.gap - vOwn.h);
+  const vp = VideoPanel.panel(phAll, sw, spare);
+  const tp = Traces.panel(phAll, phAll - vp.gap - vp.h, vp.grow);   // height for the behavioral traces under the raster
   const ph = noUnits() ? 0 : phAll - vp.gap - vp.h - tp.gap - tp.h;
   const b = state.block;
   const W = Math.max(4, Math.floor(pw * dpr / b)), H = Math.max(4, Math.floor(ph * dpr / b));
@@ -970,7 +973,7 @@ function computeLayout() {
   layout = { dpr, sw, sh, W, H, x: x0, y: ry, w: W * b / dpr, h: noUnits() ? 0 : H * b / dpr };
   // the trace panel (traceH is 0 without one) and the time axis below everything
   if (VISOND) {
-    layout.videoY = y0; layout.videoH = vp.h; layout.videoGap = vp.gap;
+    layout.videoY = y0; layout.videoH = vp.h; layout.videoGap = vp.gap; layout.videoGrow = vp.grow; layout.videoSpare = spare;
     layout.traceY = lanesTop; layout.traceH = tp.h; layout.axisY = layout.y + layout.h;
   } else { layout.traceY = layout.y + layout.h + tp.gap; layout.traceH = tp.h; layout.axisY = layout.traceY + tp.h; }
   cvs.width = W; cvs.height = H;

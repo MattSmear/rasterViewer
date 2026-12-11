@@ -111,7 +111,7 @@ const VisondMode = {
   <b>Lanes</b>, one for each kind of behavior, marked by hand as notes in Ableton Live while watching this video: a
   mark for each note, from its start to its end. A row is one pitch (higher pitches higher), named at the left as Live
   names it (C3 = MIDI 60). Zoomed out, a mark is at least one note in that screen column. Point at a mark to read a few
-  of the marker's words and the note's start and end. Right-click a lane to hide it.<br>
+  of the marker's words and the note's start and end. Right-click a lane to hide it; its room goes to the video, until the video fills the window's width.<br>
   ${rows}<br><br>
   ${a.time ? esc(a.time) + " " : ""}${a.past_loop ? `${a.past_loop} notes drawn past the end of a loop set on their clip are shown where they were drawn; Live would not have played them. ` : ""}${a.replays ? `The ${a.replays} repeats Live would have played there are not shown. ` : ""}${(a.left_out || []).length ? `Left out: ${a.left_out.map(esc).join("; ")}.` : ""}<br><br>
   <b>Play:</b> the picture scrolls under a line and each mark crossing it plays its pitch, as long as the mark.
@@ -139,7 +139,7 @@ const VisondMode = {
   ${(+r[0].edges_hz[r[0].n_rows].toPrecision(4))} Hz (top), over the whole session. A mark means at least one pulse in
   that row in that screen column. Point at it to read the rates of its row, the note it plays, its loudness and its time.
   Nothing is filtered: a pulse the table gives to the wrong fish is drawn in that fish's lane.
-  ${VISOND.left_out ? `${VISOND.left_out} pulses before time 0, before the video starts, are left out. ` : ""}Right-click a lane to hide it.<br><br>
+  ${VISOND.left_out ? `${VISOND.left_out} pulses before time 0, before the video starts, are left out. ` : ""}Right-click a lane to hide it; its room goes to the video, until the video fills the window's width.<br><br>
   <b>Play:</b> the picture scrolls under a line and each mark crossing it plays its note, with its own loudness (the
   pulse's peak size, scaled within that fish) and length (from the width of its waveform). <b>Speed</b>, next to Play,
   is how fast it goes compared with real time. In <b>Sound settings</b> each fish can be switched off or given another
@@ -187,8 +187,8 @@ const VisondMode = {
   <b>Speed</b>, next to Play, is how fast it goes compared with real time, and does not change
   with zoom. ${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
   many notes the units are shared among${VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.
-  Each track has its own instrument.${sn ? " Each inhalation plays one drum note, higher for faster sniffing." : ""}${evs.length ? " " +
-    evs.map((e) => `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}
+  Each track has its own instrument.${sn ? " Each inhalation plays one note, higher for faster sniffing: each step of sniffing rate is the next note of the units' <b>Scale</b> and <b>Key</b>, from the sniffs' own <b>Lowest note</b> up (<b>Sniffs</b> in <b>Sound settings</b>)." : ""}${evs.length ? " " +
+    evs.map((e) => `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}${evs.length && VISOND.drum_samples ? ` The <b>Drums</b> menus also offer the drum samples <b>${VISOND.drum_samples.name}</b>: a sample plays once, to its own end, at its own pitch.` : ""}${sn && VISOND.drum_samples && (VISOND.drum_samples.instruments || []).length ? ` The sniffs' <b>Instrument</b> menu also offers ${VISOND.drum_samples.instruments.map((q) => `<b>${q.name}</b>`).join(", ")}: each sniff plays the sample at its note's pitch (faster for a higher note), once, to its end.` : ""}
   All spikes sound, whichever the picture shows.${audio ? ` In <b>Sound settings</b>, <b>Song</b> (off when the page opens) plays
   the recording's own sound along with the picture, at the Speed you chose, as a tape does: slower is also lower in pitch.
   <b>Spike notes</b> switches the notes of the spikes off, so that the song plays alone. The song and the spikes each have a volume.` : ""}<br><br>
@@ -227,7 +227,7 @@ const VisondMode = {
   range). A mark means at least one inhalation in that row in that screen column; zoomed in, each
   mark is one inhalation. Point at it to read the rate range, the note it plays and its time.
   The Spikes menu does not change the lanes.` : " The Spikes menu does not change the lanes."}${(VISOND.signals || []).map((s) => ` <b>${s.label}</b> (${s.unit}) is a recorded signal as a line, its lowest value at the bottom and its highest at the top; it makes no sound. Point at it to read its value.`).join("")}${evs.length ? ` ${evs.map((e) => `<b>${e.label}</b> is a lane with one mark for each ${e.noun}, at its time (${e.times_s.length} in all); zoomed out, a mark is at least one ${e.noun} in that screen column. Point at it to read the time and the drum it plays.`).join(" ")}` : ""} Drag the bar under the lanes to resize them;
-  right-click a lane to hide it.<br>
+  right-click a lane to hide it (its room goes to the video, until the video fills the window's width).<br>
   In a narrow window (a phone held upright) the page is drawn with less text: the options that choose how the picture
   is drawn (Color by, Neurons, Spikes, Cell, Color range, Map) are behind the <b>View</b> button, each lane's name is
   inside the lane, at its top left, what is under the pointer is inside the lane, at its right, the units have no axis title

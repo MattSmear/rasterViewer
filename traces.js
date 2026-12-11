@@ -751,14 +751,27 @@ const Traces = (() => {
 
   // Height taken from the plot area (CSS px): {gap, h}, both 0 when no trace is shown.
   // plotH: the plot area's height, which the share is of; avail: what is left of it when a video
-  // takes the top (the same as plotH when there is none).
-  function panel(plotH, avail = plotH) {
+  // takes the top (the same as plotH when there is none); given: what the panel has given up to the video, which
+  // grows into the room of hidden lanes (spare, viewer.js computeLayout).
+  function panel(plotH, avail = plotH, given = 0) {
     if (noUnits()) return { gap: 0, h: Math.max(0, avail) };    // no units under them: the lanes take it all
     const n = visible().length;
     if (!n) return { gap: 0, h: 0 };
     const hMin = n * MIN_LANE + (n - 1) * LANE_GAP;          // every lane keeps some height
-    const h = Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH);
+    const h = Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH) - given;
     return { gap: GAP, h: Math.max(hMin, Math.min(h, avail - GAP - 50)) };
+  }
+  // The room hidden lanes leave, offered to the video (CSS px). Matt, 2026-12-10: right-click lanes out and "devote the
+  // extra space to let the video grow". Each hidden lane's share of what the lanes take with every lane shown, and the gap
+  // under them too when none is shown. What the video cannot use stays with the lanes (with none shown: the units).
+  // 0 when nothing is hidden, and outside a ViSoND session (no video there).
+  function spare(plotH, avail = plotH) {
+    const n = list.length, k = visible().length;
+    if (!VISOND || !n || k === n) return 0;
+    if (noUnits()) return Math.max(0, avail) * (n - k) / n;
+    const hAll = Math.max(n * MIN_LANE + (n - 1) * LANE_GAP,
+                          Math.min(Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH), avail - GAP - 50));
+    return k ? hAll * (n - k) / n : hAll + GAP;
   }
 
   function setup() {
@@ -793,8 +806,9 @@ const Traces = (() => {
       const r = stage.getBoundingClientRect(), plotH = Math.max(50, layout.sh - TOP - BOT);
       const y = e.clientY - r.top + GAP / 2;                  // where the panel's top edge should be
       // below the raster: the panel runs from y to the bottom of the plot; above it (a ViSoND
-      // session): from the top of the plot to y - GAP
-      const share = VISOND ? (y - GAP - layout.traceY) / plotH : (TOP + plotH - y) / plotH;
+      // session): from the top of the plot to y - GAP, counted from where the lanes would start if the video had not
+      // grown into the room of hidden lanes (the bar then lands at y whether or not the video can grow further)
+      const share = VISOND ? (y - GAP - layout.traceY + (layout.videoGrow || 0)) / plotH : (TOP + plotH - y) / plotH;
       frac = Math.min(FRAC_MAX, Math.max(FRAC_MIN, share));
       relayout();
     });
@@ -1147,12 +1161,30 @@ const Traces = (() => {
               layout.traceY >= layout.y + layout.h && Math.abs(layout.traceY + layout.traceH - layout.axisY) < 1e-6,
               { rasterBottom: layout.y + layout.h, traceY: layout.traceY, axisY: layout.axisY });
       }
-      const hAll = layout.h;
+      // a hidden lane's room goes to the video, up to the height at which the video fills the window's width; what it
+      // cannot use stays with the lanes, and the units keep their height (Matt, 2026-12-10)
+      if (VISOND && layout.videoH && VISOND.video && list.length > 1) {
+        const before = { v: layout.videoH, lanes: layout.traceH, units: layout.h, grow: layout.videoGrow };
+        const plotH = Math.max(50, layout.sh - TOP - BOT), n = list.length;
+        const full = Math.min(Math.round(layout.sw * VISOND.video.height / VISOND.video.width), Math.round(0.7 * plotH));
+        list[0].hidden = true;
+        computeLayout();
+        const want = Math.max(0, Math.min(Math.round(before.lanes / n), full - before.v));
+        check("panel: a hidden lane's room goes to the video, up to the height at which the video fills the width; the units keep their height",
+              before.grow === 0 && layout.videoGrow === want && layout.videoH === before.v + want &&
+              Math.abs(layout.traceH - (before.lanes - want)) <= 1 && layout.h === before.units,
+              { before, after: { v: layout.videoH, lanes: layout.traceH, units: layout.h, grow: layout.videoGrow }, want, full });
+        list[0].hidden = false;
+        computeLayout();
+      }
+      const hAll = layout.h, vAll = layout.videoH || 0, tAll = layout.traceH;
       for (const t of list) t.hidden = true;
       computeLayout();
-      if (!noUnits()) check("panel: with no trace shown it takes no height (the raster reaches the time axis)",
-            layout.traceH === 0 && layout.axisY === layout.y + layout.h && layout.h > hAll && cv.style.display === "none",
-            { traceH: layout.traceH, rasterH: [hAll, layout.h] });
+      // (the raster's height is a whole number of cells, so it is measured to a cell)
+      if (!noUnits()) check("panel: with no trace shown it takes no height (the raster reaches the time axis); its room goes to the video and the units",
+            layout.traceH === 0 && layout.axisY === layout.y + layout.h && (layout.h > hAll || (layout.videoH || 0) > vAll) &&
+            Math.abs(layout.h + (layout.videoH || 0) - (hAll + vAll + tAll + GAP)) <= 2 * state.block / layout.dpr + 1 && cv.style.display === "none",
+            { traceH: layout.traceH, rasterH: [hAll, layout.h], videoH: [vAll, layout.videoH || 0] });
       list.forEach((t, i) => { t.hidden = was[i]; }); frac = wasFrac;
       relayout();
     }
@@ -1689,7 +1721,7 @@ const Traces = (() => {
   const pending = () => list.some((t) => (t.raw && t.raw.pending.size > 0) || (t.spec && t.pending.size > 0));
   const failed = () => list.map((t) => (t.raw && t.raw.failed) || (t.spec && t.failed)).find(Boolean) || null;
 
-  return { load, setup, panel, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, audio, grow, canvas, pending, failed, retry,
+  return { load, setup, panel, spare, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, audio, grow, canvas, pending, failed, retry,
            get count() { return list.length; },
            get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt,
                                   drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout }; } };
