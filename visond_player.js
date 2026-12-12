@@ -23,8 +23,9 @@
 //  - A session of piano-roll lanes (player.json "rolls": the electric fish) plays each lane on its own
 //    channel, with its own instrument, level and pan, each note with its own pitch, loudness and length.
 //    A row whose pitch is -1 plays nothing. With "raster": false there are no units, and no note comes
-//    from the spike files. The lanes' Scale control opens on each lane's own note map; choosing a scale and key
-//    applies it to every lane the way Ableton Live's Scale effect does: each note moved inside its octave.
+//    from the spike files. The lanes' Scale control opens on the scale the session names (player.json
+//    "default_lane_scale": the fish, Pentatonic Minor in C, Matt 2026-12-11), else on Chromatic; a scale and key
+//    applies to every lane the way Ableton Live's Scale effect does: each note moved inside its octave.
 //  - The scrolling follows the original transport in sonify.js: the view moves by whole
 //    columns on a fixed grid with the line at its middle, and the line moves where the view
 //    cannot. Notes are handed to the instrument a little ahead of the line, each with the
@@ -35,6 +36,11 @@
 //    sweeps across it; a longer one scrolls as Play does. The song is cut at b and goes on from a.
 //  - Marks (M while playing, Matt 2026-12-08): a mark at the line's time, on one more lane of events made by
 //    the page (visond_mode.js MARKS_LANE). It first sounds the next time the line reaches it.
+//  - Other sound sources on the same clock (addSource; spiral_sound.js, the rotating waves, 2026-12-11): each is told
+//    when the clock is made anew (reset), every frame what is due (schedule), and when playing stops (end). One may also
+//    ask the line to go on from a later time (skipTo: a stretch with nothing to hear), only when there is no loop.
+//    Save clip's sound has them too (Matt, 2026-12-11: "save clip isn't saving the sound"): a source that offers a
+//    copy of itself (copy) is played into the off-line render, one pass of the loop (addSources).
 "use strict";
 
 const VisondPlayer = (() => {
@@ -44,8 +50,9 @@ const VisondPlayer = (() => {
   const SONG_LOOK_S = 1.0;   // pieces of the song are handed over this far ahead of the line
   const PROCESSOR = "vendor/spessasynth_lib/spessasynth_processor.min.js";
   const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-  const SPEEDS = [[0.1, "1/10 of real time"], [0.2, "1/5 of real time"], [1 / 3, "1/3 of real time"],
-                  [0.5, "1/2 of real time"], [1, "real time"], [2, "2 × real time"]];
+  // the Speed menu; a session may give its own (player.json "speeds", and "default_speed" for the opening one)
+  let SPEEDS = [[0.1, "1/10 of real time"], [0.2, "1/5 of real time"], [1 / 3, "1/3 of real time"],
+                [0.5, "1/2 of real time"], [1, "real time"], [2, "2 × real time"]];
   const noteName = (m) => ROOTS[m % 12] + (Math.floor(m / 12) - 1);
   // a track's name: the one player.json gives it (the label of a group of units), else its number
   const trackName = (i) => VISOND.tracks[i].name || `Track ${i + 1}`;
@@ -55,7 +62,7 @@ const VisondPlayer = (() => {
   const DEF = { speed: 0.2, vol: 0.7, scale: "Pentatonic Major", root: "C", notes: 15, low: 48,
                 len: 10, ring: 127, retrig: false, cap: 350, reverb: false, sniffOn: true,
                 sniffProg: 117, sniffLow: 36, songOn: false, spikesOn: true, songVol: 0.7,
-                laneScale: "", laneRoot: "C" };       // piano-roll lanes: "" is each lane's own note map
+                laneScale: "", laneRoot: "C" };       // piano-roll lanes of rates: setup() opens them on the session's default_lane_scale; "" is no Scale control (lanes of named pitches)
   const cfg = { ...DEF, on: [], prog: [] };
 
   let S = null;              // { ctx, synth, master }
@@ -73,6 +80,11 @@ const VisondPlayer = (() => {
   let song = null, audioSrc = null; // the song being played (songNew), and the session's audio (Traces.audio())
   let map = null;            // pitchMap(cfg)
   let shiftCss = 0, head = null, drawn = { x: -1, shift: -1 }, rendered = "", lat = -1;
+  const sources = [];        // other sound sources on this clock (addSource)
+  let viewMovedAt = -Infinity;      // performance.now() when the view was last moved or zoomed while playing (no skipping just after)
+  let pressed = false;              // a mouse button is down (a drag may hold the view where the hand put it): no skipping
+  window.addEventListener("mousedown", () => { pressed = true; }, { capture: true });
+  window.addEventListener("mouseup", () => { pressed = false; }, { capture: true });
 
   const nTracks = () => VISOND.tracks.length;
   // MIDI channel 9 is the drum channel, so it is skipped
@@ -440,8 +452,9 @@ const VisondPlayer = (() => {
     if (song) { song.pass = pass; song.bus.gain.value = cfg.songVol; }
   }
 
-  // The pitch of every row of lane r under settings c: its own note map's, or the chosen scale and key applied
-  // as Live's Scale effect does (webview.py lane_pitches is the same rule; the self-test compares the two).
+  // The pitch of every row of lane r under settings c: the chosen scale and key applied as Live's Scale effect
+  // does (webview.py lane_pitches is the same rule; the self-test compares the two). A lane of named pitches has
+  // no Scale control and plays the pitches the session gives it.
   function lanePitches(r, c) {
     const map = c.laneScale && VISOND.scale_maps[c.laneScale];
     if (!map) return r.pitch;
@@ -451,6 +464,14 @@ const VisondPlayer = (() => {
       return incoming - above + map[above];
     });
   }
+  // The Scale that lanes of rates open on, in the Key C: the one the session names (player.json "default_lane_scale": the
+  // electric fish name Pentatonic Minor, Matt 2026-12-11: "get rid of "fish's own", default it to pentatonic minor"), else
+  // Chromatic, which moves no row (each row a half step above the one under it, from the lane's shift: what the drop-in
+  // page's lanes play). A lane's own note map is no longer a choice.
+  const openingLaneScale = () => {
+    const maps = VISOND.scale_maps, asked = VISOND.default_lane_scale;
+    return Object.hasOwn(maps, asked) ? asked : Object.hasOwn(maps, "Chromatic (12-tone)") ? "Chromatic (12-tone)" : Object.keys(maps)[0];
+  };
 
   // The notes of the piano-roll lanes that are due: pure in what it is given, so the self-test runs it
   // on a made-up clock. idx[l] is lane l's next note not handed over, and is moved on; emit(lane, pitch,
@@ -477,7 +498,13 @@ const VisondPlayer = (() => {
     cur = { ...indices(sessionLists(), tH), pass: 0 };
     heardPass = 0;
     songRestart(tH);
+    for (const x of sources) x.reset(clock());
   }
+  // What another sound source needs of the clock: the audio context and where to connect (the notes' volume, so the
+  // Volume setting is theirs too), the anchor, the loop, and the clock's own rules (an unwrapped time u: a loop's
+  // pass n of recording time t is u = t + n (b - a)).
+  const clock = () => ({ ctx: S.ctx, dest: S.spikes, A, loop, lead: LEAD_S, look: LOOK_S, dataTime, audioTime, wrapT, passOf });
+  function addSource(x) { sources.push(x); }
   const mine = () => A && state.t0 === A.own.t0 && state.t1 === A.own.t1 && layout.W === A.W;
   // a loop that fits in the view: the picture holds still and the line sweeps across it
   const stillNow = () => !!loop && loop.b - loop.a <= (state.t1 - state.t0) * (1 + 1e-9);
@@ -594,6 +621,22 @@ const VisondPlayer = (() => {
     sg.bus.gain.setValueAtTime(volume, end - ramp);
     sg.bus.gain.linearRampToValueAtTime(0, end);
   }
+  // The other sound sources (addSource: the rotating waves) into an off-line render, as Play sounds them in one pass of
+  // the loop [a, b): each source's copy (a source of its own, so Play's is left as it was) is given a clock that puts
+  // recording time a at 0 s, then all that is due every 1/60 s, as Play's frames give it, before the render starts. Each
+  // goes into dest, the spikes' gain, as on Play (its Volume, then the limiter).
+  function addSources(ctx, dest, a, b, speed, seconds) {
+    const c = { ctx, dest, A: { tH: a, aA: 0, speed }, loop: { a, b }, lead: LEAD_S, look: LOOK_S, dataTime, audioTime, wrapT, passOf };
+    let added = 0;
+    for (const x of sources) {
+      const y = x.copy ? x.copy() : null;
+      if (!y) continue;
+      y.reset(c, 0);
+      for (let k = 0, now = 0; now < seconds; now = ++k / 60) y.schedule(c, now);
+      added++;
+    }
+    return added;
+  }
   // n samples of the clip plus the `late` the limiter takes, the synth and the limiter in one offline render, paused
   // every CLIP_STEP to take the next notes
   async function renderPaused(a, b, speed, n, late, rate, song) {
@@ -604,6 +647,7 @@ const VisondPlayer = (() => {
     synth.connect(spikes);
     applySettings(synth, cfg);
     addSong(ctx, master, song, speed, cfg.songVol);
+    addSources(ctx, spikes, a, b, speed, (n + late) / rate);
     let notes = 0, failed = null;
     const give = passNotes(a, b, speed, { noteOn: (...x) => { notes++; synth.noteOn(...x); }, noteOff: (...x) => synth.noteOff(...x) });
     give(0);
@@ -651,6 +695,7 @@ const VisondPlayer = (() => {
     mix.master.gain.value = 1;
     src.buffer = input; src.connect(mix.spikes); src.start();
     addSong(ctx, mix.master, song, speed, cfg.songVol);
+    addSources(ctx, mix.spikes, a, b, speed, (n + late) / rate);
     return { buf: await ctx.startRendering(), notes: events.length / 2 };
   }
   async function renderSound(a, b, speed, seconds, rate = CLIP_RATE, how = canPause() ? "paused" : "engine") {
@@ -711,12 +756,22 @@ const VisondPlayer = (() => {
     if (loop) {
       if (cfg.speed !== A.speed) anchor(nowRec());
       else if (!still && !held && !mine()) regrid();
-    } else if (!held && !mine()) anchor(0.5 * (state.t0 + state.t1));
+    } else if (!held && !mine()) { anchor(0.5 * (state.t0 + state.t1)); viewMovedAt = performance.now(); }
     else if (cfg.speed !== A.speed) anchor(dataTime(A, ctx.currentTime));
     const l = ctx.outputLatency || ctx.baseLatency || 0;
     lat = lat < 0 ? l : lat + 0.05 * (l - lat);
     const heard = ctx.currentTime - lat, u = dataTime(A, heard), tNow = wrapT(loop, u);
     if (!loop && tNow >= TE) { stop(); return; }
+    // A source may ask to go on from later (a stretch with nothing to hear): not on a loop, not while a Shift drag holds
+    // the picture, not while a mouse button is down nor in the 0.7 s after the view was moved (the line would pull the
+    // view away from the hand). It is told how far past the line sound has been handed over (the output's latency and
+    // LOOK_S), so as not to cut that.
+    if (!loop && !held && !pressed && performance.now() - viewMovedAt > 700) {
+      for (const x of sources) {
+        const tj = x.skipTo ? x.skipTo(tNow, A.speed, LEAD_S, Math.max(0, lat) + LOOK_S) : null;
+        if (tj !== null && tj > tNow && tj < TE) { anchor(tj); return; }     // the next frame goes on from there
+      }
+    }
     // the scrolling view's place; none while the picture holds still
     const p = held || still ? null : loop ? positionAt(A, tNow, firstColumn(A)) : position(A, heard);
     placeLine(tNow, p);
@@ -730,6 +785,7 @@ const VisondPlayer = (() => {
     }
     schedule();
     if (song) songSchedule(ctx, song, A, audioOf(), ctx.currentTime, loop);
+    for (const x of sources) x.schedule(clock(), ctx.currentTime);
     if (frames++ % 15 === 0) { updateStatus(); showNow(); }
   }
 
@@ -869,6 +925,7 @@ const VisondPlayer = (() => {
     S.master.gain.cancelScheduledValues(now); S.master.gain.setTargetAtTime(0, now, 0.03);
     S.synth.stopAll(true);
     songEnd(S.ctx, song); song = null;
+    for (const x of sources) x.end(S.ctx);
     // notes already handed over start within LOOK_S: silence them too, then rest the audio
     flushTimer = setTimeout(() => { if (!playing) S.synth.stopAll(true); }, (LOOK_S + 0.1) * 1000);
     suspendTimer = setTimeout(() => { if (!playing) S.ctx.suspend(); }, 700);
@@ -902,7 +959,7 @@ const VisondPlayer = (() => {
     const loopText = loop ? ` · loop ${loop.a.toFixed(3)} to ${loop.b.toFixed(3)} s` : "";
     if (!playing) return loopText + noteText;
     const au = cfg.songOn && VISOND.audio ? audioOf() : null;
-    return ` · playing at ${speedText()} · ${S.synth.voiceCount} sounds now` +
+    return ` · playing at ${speedText()} · ${S.synth.voiceCount} sounds now` + sources.map((x) => (x.status ? x.status() : "")).join("") +
       (song ? " · song" : "") + (au && au.failed ? ` · song audio could not load: ${au.failed}` : "") + loopText + noteText;
   }
   function showNow() {
@@ -936,8 +993,6 @@ const VisondPlayer = (() => {
   }
 
   function syncUI() {
-    const key = document.querySelector('#vsound [data-key="laneRoot"]');
-    if (key) key.disabled = !cfg.laneScale;          // each lane's own map has no one key
     const b = document.getElementById("sonify");
     if (!b) return;
     b.textContent = loading ? "Loading…" : playing ? "Stop" : "Play";
@@ -958,7 +1013,10 @@ const VisondPlayer = (() => {
     for (const e of VISOND.events || []) { cfg[evOn(e)] = true; cfg[evNote(e)] = e.drum_note; }
     cfg.rollOn = rolls().map(() => true);
     cfg.rollProg = rolls().map((r) => r.program);
+    if (scaled()) cfg.laneScale = openingLaneScale();    // lanes of rates play in a scale from the start
     cfg.ring = VISOND.ring ?? DEF.ring;                  // a session may open on another release
+    if (Array.isArray(VISOND.speeds) && VISOND.speeds.length) SPEEDS = VISOND.speeds.map(([v, t]) => [+v, String(t)]);
+    if (VISOND.default_speed > 0) cfg.speed = VISOND.default_speed;     // ... and on another speed
     readSettings(pendingHash);
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
 
@@ -1033,11 +1091,13 @@ const VisondPlayer = (() => {
     if (rolls().length) {
       if (scaled()) {
         head2("Pitch");
-        row("Scale", select([["", "Each lane's own note map"], ...Object.keys(VISOND.scale_maps).map((s) => [s, s])], "laneScale", undefined, (e) => e.value));
+        row("Scale", select(Object.keys(VISOND.scale_maps).map((s) => [s, s]), "laneScale", undefined, (e) => e.value));
         row("Key", select(ROOTS.map((r) => [r, r]), "laneRoot", undefined, (e) => e.value));
       }
-      head2("Lanes");
-      rolls().forEach((r, l) => row(r.label, box("rollOn", l), select(instruments, "rollProg", l, (e) => +e.value)));
+      // (a lane none of whose rows has a pitch plays nothing, so it has no row here: the rotating waves' Waves lane)
+      const sounding = rolls().map((r) => r.pitch.some((p) => p >= 0));
+      if (sounding.some(Boolean)) head2("Lanes");
+      rolls().forEach((r, l) => { if (sounding[l]) row(r.label, box("rollOn", l), select(instruments, "rollProg", l, (e) => +e.value)); });
     }
     if (hasUnits()) {
     head2("Pitch");
@@ -1107,6 +1167,7 @@ const VisondPlayer = (() => {
       p.set("vrollOn", cfg.rollOn.map((x) => +x).join("")); p.set("vrollProg", cfg.rollProg.join("."));
       p.set("vlaneScale", cfg.laneScale); p.set("vlaneRoot", cfg.laneRoot);
     }
+    for (const x of sources) if (x.toHash) x.toHash(p);
   }
   function fromHash(p) { pendingHash = p; }     // read in setup(), once the session's defaults are set
   function readSettings(p) {
@@ -1423,6 +1484,7 @@ const VisondPlayer = (() => {
     // for the audio engine: nothing is played; its clock is moved by hand, frame by frame
     {
       const wasS = S, wasLoop = loop, view = [state.t0, state.t1], wasAudioSrc = audioSrc, wasAudio = VISOND.audio;
+      const wasSources = sources.splice(0);       // (other sound sources need a real audio context: not on the stand-in)
       const was = { ...cfg, on: cfg.on.slice(), rollOn: cfg.rollOn.slice(), prog: cfg.prog.slice() };
       const ml = VISOND.events.findIndex((e) => e.grows), marks = VISOND.events[ml].times_s, wasMarks = marks.slice();
       const notes = [], gain = () => ({ value: 1, cancelScheduledValues() {}, setTargetAtTime() {} });
@@ -1586,7 +1648,7 @@ const VisondPlayer = (() => {
         ok("page, loop and marks: the checks ran", false, err.stack || err.message);
       } finally {
         halt();
-        S = wasS; loop = wasLoop; audioSrc = wasAudioSrc; VISOND.audio = wasAudio; Object.assign(cfg, was);
+        S = wasS; loop = wasLoop; audioSrc = wasAudioSrc; VISOND.audio = wasAudio; Object.assign(cfg, was); sources.push(...wasSources);
         marks.length = 0; marks.push(...wasMarks);
         const li = Traces.debug.list.findIndex((t) => t.name === "events_" + VISOND.events[ml].key);
         if (li >= 0 && !wasMarks.length) Traces.debug.list.splice(li, 1);
@@ -1699,12 +1761,35 @@ const VisondPlayer = (() => {
         });
         ok("lanes: every scale in every key keeps each note in the scale and within an octave of where it was, with no silent row",
            outside === 0, `${outside} lane tables wrong`);
-        ok("lanes: with no scale chosen, each lane plays its own note map",
-           list.every((r) => lanePitches(r, { laneScale: "", laneRoot: "D" }) === r.pitch), "");
+        const open = openingLaneScale(), sel = document.querySelector('#vsound [data-key="laneScale"]'), menu = [...sel.options].map((o) => o.value);
+        const chosen = pendingHash && Object.hasOwn(VISOND.scale_maps, pendingHash.get("vlaneScale") || "");     // an address that names a scale of this session wins
+        ok("lanes: the Scale control opens on the session's scale (Chromatic when it names none), has no choice of each lane's own note map, and the session's pitch table is that scale in C",
+           open === (Object.hasOwn(VISOND.scale_maps, VISOND.default_lane_scale) ? VISOND.default_lane_scale : "Chromatic (12-tone)") &&
+           (chosen || (cfg.laneScale === open && sel.value === open)) &&
+           menu.length === Object.keys(VISOND.scale_maps).length && menu.includes(open) && !menu.includes("") &&
+           list.every((r) => { const got = lanePitches(r, { laneScale: open, laneRoot: "C" }); return got.length === r.pitch.length && got.every((p, i) => p === r.pitch[i]); }),
+           `${open}; now ${cfg.laneScale} (menu ${sel.value}); ${menu.length} choices`);
         const c = { laneScale: "Pentatonic Major", laneRoot: "C" }, pit = list.map((r) => lanePitches(r, c)), got = [];
         const a2 = makeAnchor(100, 110, 700, 100, 0, 1, TE * FS), idx = list.map((r) => lowerBound(r.times_s, 100));
         for (let t = 0; t < 3; t += 1 / 60) dueRolls(a2, t, list, idx, list.map(() => true), (l, p) => got.push(p % 12), pit);
         ok("lanes: the notes handed over follow the chosen scale", got.length > 0 && got.every((p) => [0, 2, 4, 7, 9].includes(p)), `${got.length} notes`);
+        // No session of lanes of rates has a silent row now that a lane's own note map is gone, so one is made up: every other row of
+        // every lane silent (pitch -1). A silent row hands over nothing; the notes of the other rows are handed over, in order.
+        const hole = list.map((r) => r.pitch.map((p, i) => (i % 2 ? -1 : p))), kept = list.map(() => []), idx3 = list.map((r) => lowerBound(r.times_s, 100));
+        for (let t = 0; t < 3; t += 1 / 60) dueRolls(a2, t, list, idx3, list.map(() => true), (l, p) => kept[l].push(p), hole);
+        let fine = true, handed = 0, skipped = 0;
+        list.forEach((r, l) => {
+          let n = 0;
+          for (let q = lowerBound(r.times_s, 100); n < kept[l].length && q < r.times_s.length; q++) {
+            const p = hole[l][r.rows[q]];
+            if (p < 0) { skipped++; continue; }
+            if (kept[l][n++] !== p) fine = false;
+          }
+          if (n < kept[l].length) fine = false;
+          handed += n;
+        });
+        ok("lanes: a silent row (pitch -1) hands over nothing, and the notes of the rows with a pitch are handed over in order (a table made up with every other row silent)",
+           fine && handed > 0 && skipped > 0, `${handed} handed over, ${skipped} silent notes skipped`);
       }
       {
         const none = [];
@@ -1898,6 +1983,9 @@ const VisondPlayer = (() => {
       };
       const key = (n) => [n[3].toFixed(7), n[0], n[1], n[2], n[4].toFixed(7)].join(" ");
       const same = (x, y) => x.length === y.length && x.map(key).sort().join() === y.map(key).sort().join();
+      // (these checks are of the notes and the song: other sound sources, the rotating waves', are set aside while they
+      // run; their part of a clip is checked by their own self-test, ?wavesoundtest=1)
+      const otherSources = sources.splice(0);
       try {
         cfg.songOn = false; cfg.spikesOn = true; cfg.sniffOn = true; cfg.on.fill(true); cfg.rollOn.fill(true);
         for (const e of VISOND.events) cfg[evOn(e)] = true;
@@ -2066,6 +2154,7 @@ const VisondPlayer = (() => {
       } catch (err) {
         ok("clip sound: renders", false, err.stack || err.message);
       } finally {
+        sources.push(...otherSources);
         Object.assign(cfg, wasCfg);
         VISOND.events.forEach((e, i) => { cfg[evOn(e)] = evKeys[i]; });
         marks.splice(0, marks.length, ...wasMarks);
@@ -2094,7 +2183,8 @@ const VisondPlayer = (() => {
   };
 
   return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, sniffNote, eventNote, rollNote,
-           setLoop, clearLoop, mark, holdView, say, setSaving, poseStart, pose, poseEnd, renderSound,
+           setLoop, clearLoop, mark, holdView, say, setSaving, poseStart, pose, poseEnd, renderSound, addSource,
+           loadSoundFont,                                // the instrument file, checked (spiral_sound.js reads its samples)
            get loop() { return loop; },
            get loopShown() { return posing ? null : loop; },      // the loop's lines: not in a saved clip
            get posing() { return !!posing; }, get speed() { return cfg.speed; },
@@ -2104,5 +2194,6 @@ const VisondPlayer = (() => {
            // the playhead's recording time right now, from the audio clock (not the last frame's); for tests
            get nowT() { return playing && A && S ? wrapT(loop, dataTime(A, S.ctx.currentTime - Math.max(0, lat))) : null; },
            get debug() { return { cfg, A, cur, S, map, song, songNew, songSchedule, songEnd, spikePlays, buildMix, dueRolls, lanePitches, rollPitch,
-                                  scheduleTo, indices, keyTime, insertMark, wrapT, positionAt, passNotes, renderSound }; } };
+                                  scheduleTo, indices, keyTime, insertMark, wrapT, positionAt, passNotes, renderSound,
+                                  dataTime, audioTime, passOf, makeAnchor, sources, LEAD_S, LOOK_S }; } };
 })();

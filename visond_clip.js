@@ -14,6 +14,11 @@
 // Matt, 2026-12-08: "Use Opus"), held in memory and then saved by the browser to its downloads. Play stops, and the
 // page takes no clicks or keys while saving. ?cliptest=1 checks it; ?cliptest=coded also reads the coded frame numbers
 // of the made-up test video.
+//
+// Other drawing over the picture (addLayer; spiral_sound.js, the rotating waves' dot, wheel and key, Matt, 2026-12-11:
+// "it's saving out without the lookup table & the dot"): each layer is given the frame's recording time, draws itself for
+// it on a canvas of its own and says where that canvas goes ({ canvas, x, y, w, h }, stage CSS px); it is put over the
+// frame after the lanes, as it is over the picture on screen.
 "use strict";
 
 const Clip = (() => {
@@ -22,6 +27,8 @@ const Clip = (() => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let busy = false, button = null, cover = null, library = null;
   const lib = () => library || (library = import(LIB).catch((e) => { library = null; throw e; }));
+  const layers = [];       // other drawing over the picture (see the header)
+  const addLayer = (fn) => { layers.push(fn); };
 
   // The frames of the stretch [a, b) at `speed`: how many, and the recording time of frame k.
   function plan(a, b, speed) {
@@ -40,7 +47,7 @@ const Clip = (() => {
     return { x: (sw - vw * s) / 2 * dpr, y: (videoY + (videoH - vh * s) / 2) * dpr, w: vw * s * dpr, h: vh * s * dpr };
   }
   // The page's canvases put together as they are stacked on screen, over the video's frame, on white.
-  function composite(g, sample, rect) {
+  function composite(g, sample, rect, t) {
     const { dpr } = layout, px = (v) => Math.round(v * dpr);
     g.fillStyle = "#ffffff"; g.fillRect(0, 0, g.canvas.width, g.canvas.height);
     if (sample && rect) { g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high"; sample.draw(g, rect.x, rect.y, rect.w, rect.h); }
@@ -54,6 +61,10 @@ const Clip = (() => {
     g.drawImage(document.getElementById("overlay"), 0, 0);
     const lanes = Traces.canvas();
     if (lanes && layout.traceH) g.drawImage(lanes, 0, px(layout.traceY));
+    for (const layer of layers) {
+      const L = layer(t);
+      if (L && L.canvas) { g.imageSmoothingEnabled = false; g.drawImage(L.canvas, px(L.x), px(L.y), px(L.w), px(L.h)); }
+    }
   }
   // While saving, the plot keeps the size it had when Save clip was pressed: the menu bar can change height above it
   // (Play's button changes its word as Play stops, or as the instruments arrive) and the window can be resized.
@@ -213,7 +224,7 @@ const Clip = (() => {
           if (video && !sample) throw new Error(`the video file has no frame for ${times[k].toFixed(3)} s`);
           await drawAt(times[k]);
           if (layoutKey() !== key) throw new Error("the page's layout changed while saving (zoom, or another display)");
-          composite(g, sample, rect);
+          composite(g, sample, rect, times[k]);
           if (look) await look(k, times[k], canvas, rect);
         } finally { if (sample) sample.close(); }
         await file.add(k);
@@ -926,5 +937,5 @@ const Clip = (() => {
     return result();
   }
 
-  return { setup, save, make, plan, fileName, test, get busy() { return busy; } };
+  return { setup, save, make, plan, fileName, test, addLayer, get busy() { return busy; } };
 })();

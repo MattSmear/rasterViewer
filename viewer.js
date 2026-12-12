@@ -8,6 +8,7 @@
 // reference.py implements the same semantics on the CPU; ?test=1 compares the two.
 // sonify.js plays the view as sound (the Sonify button); ?sonifytest=1 checks it.
 // traces.js draws behavioral traces under the raster when data/traces.json exists; ?tracetest=1.
+// An image lane (traces.js, kind "image": the rotating waves) has its own self-test, ?imagetest=1.
 "use strict";
 
 const DATA = "data/";
@@ -1835,6 +1836,9 @@ function runPctTest() {
     syncControls();
     computeLayout();
     setupInteraction();
+    // the rotating waves' sound and the drawing over their movie (spiral_sound.js), on a session that has them; after
+    // setupInteraction, so that its pointer handling over the movie comes after the viewer's
+    if (VISOND && VISOND.spiral_sound && typeof SpiralSound !== "undefined") await SpiralSound.setup();
     if (state.spikes !== "all") {        // a burst mode from the URL: detect before showing
       document.getElementById("loadMsg").textContent = "Detecting bursts";
       await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
@@ -1865,6 +1869,20 @@ function runPctTest() {
       console.log("trace self-test", r);
       document.getElementById("status").textContent = testNote = `Trace self-test: ${r.passed} of ${r.total} checks passed` +
         ` (${r.traces.length} traces loaded)` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") + "; details in console / window.__traceTest";
+    } else if (new URLSearchParams(location.search).has("imagetest")) {
+      const r = window.__imageTest = Traces.imageTest();
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      console.log("image lane self-test", r);
+      document.getElementById("status").textContent = testNote = `Image lane self-test: ${r.passed} of ${r.total} checks passed` +
+        (bad.length ? `; FAILED: ${bad.join("; ")}` : "") + "; details in console / window.__imageTest";
+    } else if (new URLSearchParams(location.search).has("wavesoundtest")) {
+      document.getElementById("status").textContent = "Running the wave sound self-test";
+      const r = window.__waveSoundTest = await SpiralSound.test();
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      console.log("wave sound self-test", r);
+      document.getElementById("status").textContent = testNote = r.error ? "Wave sound self-test: " + r.error :
+        `Wave sound self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
+        "; details in console / window.__waveSoundTest";
     } else if (new URLSearchParams(location.search).has("audiotest")) {
       document.getElementById("status").textContent = "Running the audio lane self-test";
       const r = window.__audioTest = await Traces.audioTest();

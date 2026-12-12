@@ -34,6 +34,35 @@
 // frame edges), in dB, in the colors of ropa from db[0] (white) to db[1] (yellow), cut at both ends.
 // The average of power, not the largest value: the largest of hundreds of quiet frames is already loud.
 //
+// A trace of "kind": "image" is a picture of a movie over time (ViSoND/spirals/make_page.py: the rotating waves of a
+// widefield session): its rows are blocks of pixels in one order ("x, then y" or "y, then x"), its columns are frames,
+// frame j drawn over t0 + (j - 1/2) dt to t0 + (j + 1/2) dt. "levels" lists files of bytes, frame after frame, each
+// frame its pooled rows: level k pools "pool" blocks in a row, finest first. A "value": "phase" byte is an angle
+// (byte b covers -pi + b 2pi/256 to -pi + (b + 1) 2pi/256) and its "agree" file how much the pooled blocks agree (the
+// length of the mean of their unit vectors, times 255); a "value": "dff" byte is dF/F (byte - 128) / 127 * limit.
+// The files are fetched whole when the page opens. A lane of h device pixels draws from the coarsest level with at
+// least h rows (the finest when none has); device row r covers the pooled rows floor(r rows / h) up to
+// floor((r + 1) rows / h) (at least one), weighted by their numbers of blocks. Phase: the angle of their mean
+// vector, in the colors of "colormap", faded toward gray ("gray") as that vector shortens (Matt, 2026-12-10: "1a");
+// dF/F: their mean, -limit to +limit across "colormap". One canvas holds every frame of the lane at its height, and
+// the view draws its part of it, a frame per column without smoothing (zoomed out, a column shows one frame).
+// A "value": "phase_amp" lane (Matt, 2026-12-11: "a phase/amplitude map that is in HSV") has, for each level, the phase
+// byte of each pooled row and an "amp" file: the size of the pooled blocks' mean complex value (amplitude x e^(i phase),
+// in %) as byte / 255 x "amp_max". A device row is the mean of its pooled rows' complex values, weighted by their
+// numbers of blocks; its color is (1 - s) x white + s x "colormap"[its angle's byte], s = (its size - "amp_lo") /
+// ("amp_hi" - "amp_lo") cut to 0..1: hue the phase, white to full color with the amplitude (HSV with value 1). With
+// "amp_scale": "log" (Matt, 2026-12-11: "let's put S & V on a log scale for df/f"; V stays 1), s = log(size /
+// amp_lo) / log(amp_hi / amp_lo), cut to 0..1.
+// With "upsample" U and "smooth_sigma_bins" (Matt, 2026-12-11: "akin to how I do placemaps, upsample then smooth. up
+// sample 10x, smooth 11px width or so"; "this is a 1D smooth"), such a lane is drawn smoothed in time: each device
+// row's frames become U columns each, and its complex values a Gaussian of sigma smooth_sigma_bins frames (cut at 2
+// sigma, symmetric at the ends), as his place maps are smoothed (ViSoND/spirals/spiral_export.py upsample_smooth_1d is
+// the Python of it). U is cut so that the drawing stays under 32,767 columns. The readout gives the frame's own values.
+// ?imagetest=1 compares pixels with those make_page.py worked out ("checks").
+//
+// A lane may give "share" (a roll of player.json, an image entry of traces.json): its part of the height against the
+// others' (1 when left out; other lanes are always 1).
+//
 // A host that cannot serve byte ranges, or limits the size of a file (GitHub Pages: 100 MB), is given the
 // same data cut into files: an entry of traces.json may list "parts" (a file cut in pieces, joined in
 // order), a trace of blocks may give "raw_pieces" (an address with {n} for the number of a piece of the
@@ -403,6 +432,208 @@ const Traces = (() => {
              text: `${(b * tr.binHz / 1000).toFixed(1)} kHz, ${v === 0 ? "≤ " + lo.toFixed(0) : v === 255 ? "≥ " + hi.toFixed(0) : (lo + v / 255 * (hi - lo)).toFixed(0)} dB` };
   }
 
+  // ------------------------------------------------------------ an image lane (see the top of this file)
+  const IMG_COS = new Float64Array(256), IMG_SIN = new Float64Array(256);
+  for (let b = 0; b < 256; b++) { const th = -Math.PI + (b + 0.5) * 2 * Math.PI / 256; IMG_COS[b] = Math.cos(th); IMG_SIN[b] = Math.sin(th); }
+
+  async function makeImageTrace(d) {
+    const pa = d.value === "phase_amp";
+    const ok = (d.value === "phase" || d.value === "dff" || pa) && d.n_frames > 0 && d.n_blocks > 0 && d.dt > 0 &&
+      Array.isArray(d.levels) && d.levels.length && (d.value !== "dff" || d.limit > 0) &&
+      (!pa || (d.amp_max > 0 && d.amp_lo >= 0 && d.amp_hi > d.amp_lo && (d.amp_scale !== "log" || d.amp_lo > 0))) &&
+      Array.isArray(d.block_x_mm) && d.block_x_mm.length === d.n_blocks && Array.isArray(d.block_y_mm) && d.block_y_mm.length === d.n_blocks;
+    if (!ok) throw new Error(`trace ${d.name}: its list is incomplete`);
+    const levels = [];
+    for (const L of d.levels) {
+      const need = d.n_frames * L.rows;
+      if (!(L.pool >= 1) || L.rows !== Math.ceil(d.n_blocks / L.pool)) throw new Error(`trace ${d.name}: level ${L.file} has ${L.rows} rows`);
+      const bytes = new Uint8Array(await fetchParts([L.file]));
+      const agree = d.value === "phase" ? new Uint8Array(await fetchParts([L.agree])) : null;
+      const amp = pa ? new Uint8Array(await fetchParts([L.amp])) : null;
+      if (bytes.length !== need || (agree && agree.length !== need) || (amp && amp.length !== need)) throw new Error(`trace ${d.name}: ${L.file} is not ${need} bytes`);
+      levels.push({ rows: L.rows, pool: L.pool, bytes, agree, amp });
+    }
+    return { name: d.name, label: d.label || d.name, unit: d.unit || "", image: true, value: d.value, t0: d.t0, dt: d.dt,
+             nf: d.n_frames, nb: d.n_blocks, levels, limit: d.limit, gray: d.gray === undefined ? 128 : d.gray,
+             ampMax: d.amp_max, ampLo: d.amp_lo, ampHi: d.amp_hi, ampLog: d.amp_scale === "log",
+             ups: pa && d.upsample > 1 && d.smooth_sigma_bins > 0 ? Math.max(1, Math.min(Math.round(d.upsample), Math.floor(32767 / d.n_frames))) : 1,
+             smoothSig: pa ? d.smooth_sigma_bins : 0, plan: null, bmpU: 1,
+             cmap: d.colormap, xs: d.block_x_mm, ys: d.block_y_mm, share: d.share > 0 ? d.share : 1,
+             lut: null, bmp: null, bmpRows: 0, bmpLevel: 0, id: null,
+             hidden: d.show === false, rect: null, info: d, style: VISOND ? VisondMode.TRACE_STYLE : null, axis: false };
+  }
+
+  // The colors of the lane's colormap (meta.json "colormaps"), 256 of them as r, g, b; gray when the session has none.
+  function imageLut(tr) {
+    const cm = meta.colormaps && meta.colormaps[tr.cmap], lut = new Uint8ClampedArray(768);
+    for (let i = 0; i < 256; i++) for (let c = 0; c < 3; c++) lut[3 * i + c] = cm ? cm[3 * i + c] : i;
+    return lut;
+  }
+
+  // A complex value (cx, sy) of a phase and amplitude lane: its angle and size, s (0 to 1) and its color index.
+  // s of an amplitude (%): on the log scale, log(amp / lo) / log(hi / lo); else (amp - lo) / (hi - lo); cut to 0..1
+  const fullOf = (tr, amp) => (tr.ampLog ? (amp > tr.ampLo ? Math.min(1, Math.log(amp / tr.ampLo) / Math.log(tr.ampHi / tr.ampLo)) : 0)
+                                         : Math.min(1, Math.max(0, (amp - tr.ampLo) / (tr.ampHi - tr.ampLo))));
+  function paOf(tr, cx, sy) {
+    const ang = Math.atan2(sy, cx), amp = Math.hypot(cx, sy), s = fullOf(tr, amp);
+    const index = ((Math.floor((ang + Math.PI) / (2 * Math.PI) * 256) % 256) + 256) % 256;
+    return { cx, sy, ang, amp, s, index };
+  }
+  // The smoothed drawing's columns (see the top): each frame U columns; for each column, the (at most 4) frames it draws
+  // from and their weights, from the Gaussian of sigma smoothSig x U columns cut at 2 sigma, mirrored at the ends.
+  function smoothPlan(tr) {
+    if (tr.plan) return tr.plan;
+    const U = tr.ups, N = tr.nf * U, sigma = tr.smoothSig * U, R = Math.ceil(2 * sigma), k = [];
+    let ks = 0;
+    for (let t = -R; t <= R; t++) { const v = Math.exp(-0.5 * (t / sigma) * (t / sigma)); k.push(v); ks += v; }
+    const F = new Int32Array(N * 4).fill(-1), Wt = new Float64Array(N * 4);
+    for (let c = 0; c < N; c++) for (let t = -R; t <= R; t++) {
+      let u = c + t;
+      if (u < 0) u = -u - 1; else if (u >= N) u = 2 * N - u - 1;
+      u = Math.min(N - 1, Math.max(0, u));
+      const f = Math.floor(u / U);
+      let q = 0;
+      while (q < 4 && F[c * 4 + q] >= 0 && F[c * 4 + q] !== f) q++;
+      if (q === 4) throw new Error("smoothing: a column would draw from more than 4 frames");
+      F[c * 4 + q] = f; Wt[c * 4 + q] += k[t + R] / ks;
+    }
+    return (tr.plan = { U, N, F, Wt });
+  }
+
+  // The level a lane of nRow device rows draws from: the coarsest with at least nRow rows, else the finest.
+  function imageLevel(tr, nRow) {
+    let k = 0;
+    for (let q = 0; q < tr.levels.length; q++) if (tr.levels[q].rows >= nRow) k = q;
+    return k;
+  }
+
+  // Device row r of frame j at level k, for a lane of nRow device rows: the pooled rows it covers (i0 to i1), and
+  // phase: its angle (rad), how much they agree (0 to 1), the color index; dF/F: the value (%) and the color index;
+  // phase and amplitude: the angle (rad) and size (%) of the mean complex value, s (0 to 1) and the color index.
+  function imagePixel(tr, k, j, r, nRow) {
+    const L = tr.levels[k], rows = L.rows, pool = L.pool;
+    const i0 = Math.floor(r * rows / nRow), i1 = Math.max(i0 + 1, Math.floor((r + 1) * rows / nRow));
+    let sw = 0;
+    if (tr.value === "phase_amp") {
+      let cx = 0, sy = 0;
+      for (let i = i0; i < i1; i++) {
+        const w = Math.min(pool, tr.nb - i * pool), o = j * rows + i, b = L.bytes[o], a = L.amp[o] / 255 * tr.ampMax;
+        cx += w * a * IMG_COS[b]; sy += w * a * IMG_SIN[b]; sw += w;
+      }
+      cx /= sw; sy /= sw;
+      return { i0, i1, ...paOf(tr, cx, sy) };
+    }
+    if (tr.value === "phase") {
+      let cx = 0, sy = 0;
+      for (let i = i0; i < i1; i++) {
+        const w = Math.min(pool, tr.nb - i * pool), o = j * rows + i, b = L.bytes[o], a = L.agree[o] / 255;
+        cx += w * a * IMG_COS[b]; sy += w * a * IMG_SIN[b]; sw += w;
+      }
+      cx /= sw; sy /= sw;
+      const ang = Math.atan2(sy, cx), agree = Math.min(1, Math.hypot(cx, sy));
+      const index = ((Math.floor((ang + Math.PI) / (2 * Math.PI) * 256) % 256) + 256) % 256;
+      return { i0, i1, ang, agree, index };
+    }
+    let sum = 0;
+    for (let i = i0; i < i1; i++) {
+      const w = Math.min(pool, tr.nb - i * pool), b = L.bytes[j * rows + i];
+      sum += w * (b - 128) / 127 * tr.limit; sw += w;
+    }
+    const v = sum / sw;
+    return { i0, i1, v, index: Math.round((Math.min(1, Math.max(-1, v / tr.limit)) + 1) / 2 * 255) };
+  }
+  function imageRgb(tr, q) {
+    const lut = tr.lut || (tr.lut = imageLut(tr)), o = 3 * q.index;
+    if (tr.value === "phase_amp") { const s = q.s; return [0, 1, 2].map((c) => Math.round(255 * (1 - s) + s * lut[o + c])); }
+    if (tr.value !== "phase") return [lut[o], lut[o + 1], lut[o + 2]];
+    const a = q.agree, g0 = tr.gray;
+    return [Math.round(a * lut[o] + (1 - a) * g0), Math.round(a * lut[o + 1] + (1 - a) * g0), Math.round(a * lut[o + 2] + (1 - a) * g0)];
+  }
+
+  // Every frame of the lane at nRow device rows, as a canvas nf wide, or nf x U wide when drawn smoothed in time (made
+  // again when the lane's height changes).
+  function imageBitmap(tr, nRow) {
+    const k = imageLevel(tr, nRow), nf = tr.nf, sm = tr.value === "phase_amp" && tr.ups > 1;
+    const P = sm ? smoothPlan(tr) : null, W = sm ? P.N : nf;
+    if (!tr.bmp) { tr.bmp = document.createElement("canvas"); }
+    tr.bmp.width = W; tr.bmp.height = nRow;
+    const cx = tr.bmp.getContext("2d"), id = cx.createImageData(W, nRow), px = id.data;
+    if (!sm) {
+      for (let r = 0; r < nRow; r++) {
+        for (let j = 0; j < nf; j++) {
+          const rgb = imageRgb(tr, imagePixel(tr, k, j, r, nRow)), o = (r * nf + j) * 4;
+          px[o] = rgb[0]; px[o + 1] = rgb[1]; px[o + 2] = rgb[2]; px[o + 3] = 255;
+        }
+      }
+    } else {
+      const lut = tr.lut || (tr.lut = imageLut(tr)), re = new Float64Array(nf), im = new Float64Array(nf);
+      const F = P.F, Wt = P.Wt;
+      for (let r = 0; r < nRow; r++) {
+        for (let j = 0; j < nf; j++) { const q = imagePixel(tr, k, j, r, nRow); re[j] = q.cx; im[j] = q.sy; }
+        for (let c = 0; c < W; c++) {
+          let a = 0, b = 0;
+          for (let q = c * 4, e = q + 4; q < e; q++) { const f = F[q]; if (f < 0) break; a += Wt[q] * re[f]; b += Wt[q] * im[f]; }
+          const s = fullOf(tr, Math.hypot(a, b));
+          const i3 = 3 * ((((Math.floor((Math.atan2(b, a) + Math.PI) / (2 * Math.PI) * 256)) % 256) + 256) % 256), o = (r * W + c) * 4;
+          px[o] = Math.round(255 * (1 - s) + s * lut[i3]); px[o + 1] = Math.round(255 * (1 - s) + s * lut[i3 + 1]);
+          px[o + 2] = Math.round(255 * (1 - s) + s * lut[i3 + 2]); px[o + 3] = 255;
+        }
+      }
+    }
+    cx.putImageData(id, 0, 0);
+    tr.id = id; tr.bmpRows = nRow; tr.bmpLevel = k; tr.bmpU = sm ? P.U : 1;
+  }
+
+  // The lane R: the frames in view, each as wide as its time, no smoothing.
+  function drawImageLane(ctx, tr, R, vw) {
+    const nRow = Math.max(1, Math.round(R.h * vw.dpr));
+    if (!tr.bmp || tr.bmpRows !== nRow) imageBitmap(tr, nRow);
+    const start = tr.t0 - tr.dt / 2, xOfS = (sf) => R.x + (start + sf * tr.dt - vw.t0) / vw.span * R.w - vw.shift;
+    const tL = vw.t0 + vw.shift / R.w * vw.span, sOf = (t) => (t - start) / tr.dt;
+    const sa = Math.max(0, Math.min(tr.nf, Math.floor(sOf(tL)))), sb = Math.max(0, Math.min(tr.nf, Math.ceil(sOf(tL + vw.span))));
+    const st = tr.style || { bg: "#ffffff", border: null };
+    ctx.save();
+    ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
+    ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
+    if (sb > sa) {
+      ctx.imageSmoothingEnabled = false;
+      const U = tr.bmpU || 1;
+      ctx.drawImage(tr.bmp, sa * U, 0, (sb - sa) * U, nRow, xOfS(sa), R.y, xOfS(sb) - xOfS(sa), R.h);
+    }
+    if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
+    ctx.restore();
+    return { sa, sb, nRow, level: tr.bmpLevel };
+  }
+
+  // What the pointer at (x, y), CSS px in the panel, is over in the image lane R, or null outside it.
+  function imageReadout(tr, x, y, R, vw) {
+    if (!tr.bmp || y === null || y < R.y || y >= R.y + R.h || x < R.x || x >= R.x + R.w) return null;
+    const t = vw.t0 + (x - R.x + vw.shift) / R.w * vw.span, s0 = (t - (tr.t0 - tr.dt / 2)) / tr.dt;
+    if (s0 < -1e-9 || s0 > tr.nf + 1e-9) return null;                                // not over a frame
+    const j = Math.min(tr.nf - 1, Math.max(0, Math.floor(s0)));
+    const nRow = tr.bmpRows, r = Math.min(nRow - 1, Math.max(0, Math.floor((y - R.y) / R.h * nRow)));   // as drawImage maps rows
+    const k = tr.bmpLevel, q = imagePixel(tr, k, j, r, nRow), pool = tr.levels[k].pool;
+    const b0 = q.i0 * pool, b1 = Math.min(tr.nb, q.i1 * pool);
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let b = b0; b < b1; b++) { x0 = Math.min(x0, tr.xs[b]); x1 = Math.max(x1, tr.xs[b]); y0 = Math.min(y0, tr.ys[b]); y1 = Math.max(y1, tr.ys[b]); }
+    const span = (a, c) => (a === c ? a.toFixed(2) : `${a.toFixed(2)} to ${c.toFixed(2)}`);
+    let where = `x ${span(x0, x1)} mm, y ${span(y0, y1)} mm (${b1 - b0} blocks)`;
+    const inf = tr.info;
+    if (inf.rows_are && Array.isArray(inf.row_blocks) && Array.isArray(inf.row_span_mm)) {   // rows of whole columns or rows
+      const nbk = inf.row_blocks.slice(b0, b1).reduce((s2, v) => s2 + v, 0), sp = inf.row_span_mm.slice(b0, b1);
+      const o0 = Math.min(...sp.map((q) => q[0])), o1 = Math.max(...sp.map((q) => q[1])), n = b1 - b0;
+      where = inf.rows_are === "camera columns"
+        ? `x ${span(x0, x1)} mm, y ${span(o0, o1)} mm (${n} camera column${n > 1 ? "s" : ""}, ${nbk} blocks)`
+        : `y ${span(y0, y1)} mm, x ${span(o0, o1)} mm (${n} camera row${n > 1 ? "s" : ""}, ${nbk} blocks)`;
+    }
+    let cut = false;
+    if (tr.value === "dff") { const L = tr.levels[k]; for (let i = q.i0; i < q.i1; i++) { const b = L.bytes[j * L.rows + i]; if (b <= 1 || b >= 255) cut = true; } }
+    const what = tr.value === "phase" ? `phase ${(q.ang * 180 / Math.PI).toFixed(0)}°, agreement ${q.agree.toFixed(2)}`
+      : tr.value === "phase_amp" ? `phase ${(q.ang * 180 / Math.PI).toFixed(0)}°, amplitude ${q.amp.toFixed(2)} %`
+      : `dF/F ${q.v >= 0 ? "+" : "−"}${Math.abs(q.v).toFixed(2)} %${cut ? ` (some blocks beyond ±${tr.limit.toFixed(2)} %, counted at it)` : ""}`;
+    return { j, r, q, text: `${what} · ${where}` };
+  }
+
   // The sniff inhalations of a ViSoND session as a lane of marks (see the top of this file).
   // sn is VISOND.sniff: times_s and bins of the sniff notes, n_bins, bin_edges_hz, note_ms.
   // lane (optional): one of VISOND.events, which makes it a lane of one row (n_bins 1) with its own
@@ -442,7 +673,8 @@ const Traces = (() => {
                           { ...VisondMode.TRACE_STYLE, line: "#111827" });
     return Object.assign(tr, { name: "roll_" + r.key, key: r.key, label: r.label, roll: true, noun: r.noun || "pulse",
                                names: r.row_names || null, tags: r.row_tags || null,
-                               durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity });
+                               durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity,
+                               share: r.share > 0 ? r.share : 1 });
   }
   // Where the names of a lane's rows go, beside the lane R: one at the middle of each row, row 0 at the bottom;
   // none when a row is too low for its letters.
@@ -492,6 +724,7 @@ const Traces = (() => {
       const out = [];
       for (const d of man.traces) {
         if (d.kind === "spectrogram") { out.push(makeSpecTrace(d)); continue; }      // fetched in pieces, as needed
+        if (d.kind === "image") { out.push(await makeImageTrace(d)); continue; }      // its level files, fetched whole
         const buf = await fetchParts(d.parts || [d.file]);
         out.push(d.kind === "blocks" ? makeBlocksTrace(d, buf) : makeTrace(d, new Float32Array(buf)));
       }
@@ -768,9 +1001,16 @@ const Traces = (() => {
   function spare(plotH, avail = plotH) {
     const n = list.length, k = visible().length;
     if (!VISOND || !n || k === n) return 0;
-    if (noUnits()) return Math.max(0, avail) * (n - k) / n;
+    if (noUnits()) {
+      const all = list.map(shareOf), hid = list.filter((t) => t.hidden).map(shareOf);
+      if (all.every((v) => v === all[0])) return Math.max(0, avail) * (n - k) / n;
+      return Math.max(0, avail) * hid.reduce((a, v) => a + v, 0) / all.reduce((a, v) => a + v, 0);
+    }
     const hAll = Math.max(n * MIN_LANE + (n - 1) * LANE_GAP,
                           Math.min(Math.round(Math.min(FRAC_MAX, Math.max(FRAC_MIN, frac)) * plotH), avail - GAP - 50));
+    const all = list.map(shareOf);
+    if (k && !all.every((v) => v === all[0]))
+      return hAll * list.filter((t) => t.hidden).map(shareOf).reduce((a, v) => a + v, 0) / all.reduce((a, v) => a + v, 0);
     return k ? hAll * (n - k) / n : hAll + GAP;
   }
 
@@ -854,10 +1094,21 @@ const Traces = (() => {
     }
   }
 
+  const shareOf = (t) => (t.share > 0 ? t.share : 1);
   function lanes() {
     const vis = visible(), n = vis.length, H = layout.traceH || 0;
-    const lh = (H - LANE_GAP * (n - 1)) / n;
-    return vis.map((tr, i) => ({ tr, R: { x: layout.x, y: i * (lh + LANE_GAP), w: layout.w, h: lh } }));
+    const sh = vis.map(shareOf);
+    if (sh.every((v) => v === sh[0])) {                    // equal shares (every page before the image lanes)
+      const lh = (H - LANE_GAP * (n - 1)) / n;
+      return vis.map((tr, i) => ({ tr, R: { x: layout.x, y: i * (lh + LANE_GAP), w: layout.w, h: lh } }));
+    }
+    const room = H - LANE_GAP * (n - 1), tot = sh.reduce((a, v) => a + v, 0);
+    let y = 0;
+    return vis.map((tr, i) => {
+      const h = room * sh[i] / tot, R = { x: layout.x, y, w: layout.w, h };
+      y += h + LANE_GAP;
+      return { tr, R };
+    });
   }
 
   // The lane's name: to the left of the lane, with its unit on a second line (a lane has the room
@@ -926,6 +1177,13 @@ const Traces = (() => {
           if (compactView()) readoutText(g, lines.join(" · "), R, px, pw, ink);
           else lines.forEach((s, k) => g.fillText(s, px + pw + 8, R.y + R.h / 2 - lh * (lines.length - 1) / 2 + k * lh));
         }
+        continue;
+      }
+      if (tr.image) {                        // an image lane: its name, and what is under the pointer
+        drawImageLane(g, tr, R, vw);
+        laneName(g, tr, R, px, ink, ink2, true);
+        const q = hx !== null ? imageReadout(tr, hx, hoverY, R, vw) : null;
+        if (q) readoutText(g, q.text, R, px, pw, ink);
         continue;
       }
       if (tr.spec) {                         // the spectrogram: ropa, a frequency axis, the frequency and level under the pointer
@@ -1701,6 +1959,87 @@ const Traces = (() => {
     return { passed, total: checks.length, checks, pieces: tr.raw.cache.size, failed: tr.raw.failed };
   }
 
+  // ?imagetest=1: every image lane's checks (pixels make_page.py worked out from the same files), through imagePixel and
+  // through the lane's canvas; where a frame is drawn; the lanes' shares; the waves lane silent.
+  function imageTest() {
+    const checks = [], add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
+    const imgs = list.filter((t) => t.image);
+    add("image lanes loaded", imgs.length > 0 && !loadError, `${imgs.length} lanes${loadError ? "; " + loadError : ""}`);
+    for (const tr of imgs) {
+      const cs = tr.info.checks || [];
+      let worst = 0, bad = 0, levelBad = 0, n = 0;
+      for (const nRow of [...new Set(cs.map((c) => c.n_rows))]) {
+        imageBitmap(tr, nRow);                                   // the canvas the lane would draw at that height
+        for (const c of cs.filter((q) => q.n_rows === nRow)) {
+          n++;
+          if (imageLevel(tr, nRow) !== c.level) levelBad++;
+          const q = imagePixel(tr, c.level, c.frame, c.row, nRow), rgb = imageRgb(tr, q);
+          const di = Math.min(Math.abs(q.index - c.index), 256 - Math.abs(q.index - c.index));
+          const d = Math.max(...rgb.map((v, i) => Math.abs(v - c.rgb[i])));
+          const close = tr.value === "phase" ? Math.abs(q.agree - c.agree) < 1e-5
+            : tr.value === "phase_amp" ? Math.abs(q.amp - c.amp) < 1e-5 * tr.ampMax && Math.abs(q.s - c.s) < 1e-5
+            : Math.abs(q.v - c.dff) < 1e-6 * tr.limit;
+          if (!(close && di <= 1 && (di === 0 ? d <= 1 : d <= 24))) bad++;
+          worst = Math.max(worst, d);
+        }
+      }
+      add(`${tr.label}: pixels as make_page.py`, n > 0 && !bad && !levelBad, `${n} pixels, ${bad} differ, ${levelBad} at another level, largest color difference ${worst}`);
+      // drawn smoothed in time: the drawing's pixels against those make_page.py worked out (upsample_smooth_1d)
+      const sc2 = tr.info.smooth_checks || [];
+      if (tr.value === "phase_amp" && tr.info.upsample > 1) {
+        let sn = 0, sbad = 0, sworst = 0;
+        for (const nRow of [...new Set(sc2.map((c) => c.n_rows))]) {
+          imageBitmap(tr, nRow);
+          const W2 = tr.bmp.width, d2 = tr.bmp.getContext("2d").getImageData(0, 0, W2, nRow).data;
+          for (const c of sc2.filter((q) => q.n_rows === nRow)) {
+            sn++;
+            const o = (c.row * W2 + c.col) * 4, dd = Math.max(...[0, 1, 2].map((i) => Math.abs(d2[o + i] - c.rgb[i])));
+            if (dd > 1 || tr.bmpLevel !== c.level) sbad++;
+            sworst = Math.max(sworst, dd);
+          }
+        }
+        add(`${tr.label}: drawn smoothed in time as make_page.py (${tr.bmpU} columns a frame, a Gaussian of ${tr.smoothSig} frame)`,
+            sn > 50 && !sbad && tr.bmpU === tr.info.upsample, `${sn} pixels, ${sbad} differ, largest color difference ${sworst}`);
+      }
+    }
+    // where frames are drawn: a 2 s view around the middle frame; the lanes canvas on screen read back at the middle of
+    // frames, against the lane's own bitmap there (drawImageLane's placement), and the readout under the same point
+    const keep0 = [state.t0, state.t1];
+    const mid = imgs.length ? imgs[0].t0 + Math.floor(imgs[0].nf / 2) * imgs[0].dt : 0;
+    state.t0 = mid - 1; state.t1 = mid + 1; draw();
+    const dpr = layout.dpr || 1, sc = g.getImageData(0, 0, cv.width, cv.height).data, vw = { t0: state.t0, span: 2, shift: Sonify.shiftCss, dpr };
+    for (const tr of imgs) {
+      const R = tr.rect;
+      if (!R) { add(`${tr.label}: frames drawn at their times`, false, "the lane is not drawn"); continue; }
+      const nRow = tr.bmpRows, BW = tr.bmp.width, U = tr.bmpU || 1, bd = tr.bmp.getContext("2d").getImageData(0, 0, BW, nRow).data;
+      let seen = 0, wrong = 0, readWrong = 0;
+      for (let j = 0; j < tr.nf; j++) {
+        const xc = R.x + (tr.t0 + j * tr.dt - vw.t0) / vw.span * R.w - vw.shift;
+        if (xc < R.x + 2 || xc > R.x + R.w - 2) continue;
+        for (const frac of [0.25, 0.5, 0.75]) {
+          const yc = R.y + R.h * frac, r = Math.min(nRow - 1, Math.floor(frac * nRow));
+          const xd = Math.floor(xc * dpr), yd = Math.floor(yc * dpr), o = (yd * cv.width + xd) * 4;
+          const cols = U > 1 ? [j * U + (U >> 1) - 1, j * U + (U >> 1)] : [j];        // the frame's middle column(s)
+          const near = [r - 1, r, r + 1].filter((v) => v >= 0 && v < nRow).some((rr) => cols.some((cc) => {
+            const b = (rr * BW + cc) * 4; return Math.abs(sc[o] - bd[b]) <= 2 && Math.abs(sc[o + 1] - bd[b + 1]) <= 2 && Math.abs(sc[o + 2] - bd[b + 2]) <= 2;
+          }));
+          const q = imageReadout(tr, xc, yc, R, vw);
+          seen++; if (!near) wrong++; if (!q || q.j !== j) readWrong++;
+        }
+      }
+      add(`${tr.label}: frames drawn at their times`, seen > 0 && !wrong && !readWrong,
+          `${seen} points of ${Math.round(seen / 3)} frames: ${wrong} on screen differ from the frame's own pixels, ${readWrong} read as another frame`);
+    }
+    state.t0 = keep0[0]; state.t1 = keep0[1];
+    const L = lanes(), wave = L.find(({ tr }) => tr.roll), img = L.find(({ tr }) => tr.image);
+    add("waves lane's share of the height", wave && img && Math.abs(wave.R.h / img.R.h - wave.tr.share / img.tr.share) < 0.01,
+      wave && img ? `${wave.R.h.toFixed(1)} px against ${img.R.h.toFixed(1)} px, shares ${wave.tr.share} and ${img.tr.share}` : "no waves lane");
+    const r0 = VISOND && VISOND.rolls ? VISOND.rolls[0] : null;
+    add("waves lane silent", r0 && r0.pitch.every((p) => p < 0), r0 ? `pitch ${JSON.stringify(r0.pitch)}` : "no waves lane");
+    draw();
+    return { passed: checks.filter((c) => c.pass).length, total: checks.length, checks };
+  }
+
   // The audio of a session that has a trace of blocks, for the player: null when there is none, otherwise
   // { fs, n, failed, window(a, b), prefetch(a, b) }. window gives the samples [a, b) as an Int16Array, or
   // null while a piece of the file they lie in has not arrived (it is asked for); prefetch only asks.
@@ -1721,8 +2060,9 @@ const Traces = (() => {
   const pending = () => list.some((t) => (t.raw && t.raw.pending.size > 0) || (t.spec && t.pending.size > 0));
   const failed = () => list.map((t) => (t.raw && t.raw.failed) || (t.spec && t.failed)).find(Boolean) || null;
 
-  return { load, setup, panel, spare, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, audio, grow, canvas, pending, failed, retry,
+  return { load, setup, panel, spare, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, imageTest, audio, grow, canvas, pending, failed, retry,
            get count() { return list.length; },
            get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt,
-                                  drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout }; } };
+                                  drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout,
+                                  imageLevel, imagePixel, imageRgb, imageBitmap, imageReadout, paOf, fullOf }; } };
 })();

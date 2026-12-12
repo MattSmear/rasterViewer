@@ -11,6 +11,9 @@
 // (offset_s is 0). Which time it shows:
 //   - playing: the playhead. The video plays at the Speed menu's speed and is kept on the
 //     playhead: if it drifts more than 0.1 s it jumps back; if less, its speed is nudged.
+//     Browsers play a video no slower than 1/16 of its speed (Chrome refuses a slower playbackRate).
+//     Below that (the rotating waves' 1/20 and 1/40, 2026-12-11) the video stays paused and is
+//     put on the playhead's frame each time the frame changes, and a nudge never goes below it.
 //   - not playing: the time under the pointer while it is over the lanes or the units, else the
 //     middle of the view.
 // A frame is chosen by the middle of its 1/fps interval, so a time never lands between frames.
@@ -27,6 +30,9 @@ const VideoPanel = (() => {
   const CAP = 0.35, FRAC_MIN = 0.08, FRAC_MAX = 0.7;
   const DRIFT_JUMP_S = 0.1;                  // while playing: further off than this, jump
   const NUDGE_S = 0.5;                       // while playing: close the drift over about this long
+  const MIN_RATE = 0.0625;                   // the slowest playbackRate browsers take (Chrome's limit)
+  let refused = null;                        // a speed this browser refused as a playbackRate: stepped, as below MIN_RATE
+  let stepping = false;                      // following by stepping (paused, put on each frame), not by playing
 
   let cfg = null, vid = null, handle = null, note = null;
   let frac = null;                           // share of the plot height; null: fit the video's width, up to CAP
@@ -136,6 +142,7 @@ const VideoPanel = (() => {
     if (woken) return;
     woken = true; waking = false;
     for (const type of GESTURES) window.removeEventListener(type, wake, { capture: true });
+    if (following && stepping) { vid.pause(); return; }      // (stepping: the next frame puts it on the playhead's frame)
     if (following) return;
     vid.pause();
     seeking = false;
@@ -177,10 +184,20 @@ const VideoPanel = (() => {
   const hold = (on) => { onHold = !!on; hoverT = null; if (on) wantT = null; };
   const videoTime = (t) => frameTime(t - offset());     // the video time of the frame shown for recording time t
 
+  // the playback rate r, or false if the browser refuses it (then the video is stepped, as below MIN_RATE)
+  const rate = (r) => { try { vid.playbackRate = r; return true; } catch (e) { return false; } };
   // While playing: t is the playhead (recording time), speed the Speed menu's value.
   function follow(t, speed) {
     if (!vid || vid.readyState === 0) return;
     const want = frameTime(t - offset());
+    if (speed >= MIN_RATE && speed !== refused && !following && !rate(speed)) refused = speed;
+    if (speed < MIN_RATE || speed === refused) {                // too slow to play: paused, put on each frame
+      following = true; wantT = null; stepping = true;
+      if (!vid.paused && !waking) vid.pause();      // (the first play on its way is left to woke(), which pauses it)
+      if (!vid.seeking && Math.abs(vid.currentTime - want) > 0.25 / fps()) vid.currentTime = want;
+      return;
+    }
+    stepping = false;
     if (!following) {
       following = true; seeking = false; wantT = null;
       vid.playbackRate = speed; vid.currentTime = want;
@@ -189,20 +206,25 @@ const VideoPanel = (() => {
     }
     const drift = vid.currentTime - want;    // seconds of recording the video is ahead (+) or behind (-)
     if (vid.paused || Math.abs(drift) > DRIFT_JUMP_S) {
-      vid.playbackRate = speed; vid.currentTime = want;
+      if (!rate(speed)) { refused = speed; vid.pause(); return; }   // (stepped from the next frame on)
+      vid.currentTime = want;
       if (vid.paused) vid.play().catch(() => {});
     } else {
-      vid.playbackRate = Math.min(1.5 * speed, Math.max(0.5 * speed, speed - drift / NUDGE_S));
+      // (a nudge the browser refuses: the speed itself; refused too, stepped from here on)
+      if (!rate(Math.max(MIN_RATE, Math.min(1.5 * speed, Math.max(0.5 * speed, speed - drift / NUDGE_S)))) && !rate(speed)) {
+        refused = speed; stepping = true; vid.pause();
+      }
     }
   }
   // a loop's repeat (visond_player.js): go back at once; the drift rule would not jump for a loop under 0.1 s
   function jump(t, speed) {
     if (!vid || !following || vid.readyState === 0) return;
-    vid.playbackRate = speed; vid.currentTime = frameTime(t - offset());
+    if (speed >= MIN_RATE && speed !== refused && !rate(speed)) refused = speed;
+    vid.currentTime = frameTime(t - offset());
   }
   function unfollow() {
     if (!vid) return;
-    following = false; vid.pause();
+    following = false; stepping = false; vid.pause();
     show(hoverT === null ? viewT : hoverT);
   }
 
@@ -339,11 +361,71 @@ const VideoPanel = (() => {
             Math.abs(advanced - 4 * speed) < 0.1 && maxDrift <= 3 / fps() + 0.005,
             { videoAdvancedS: +advanced.toFixed(3), expectedS: +(4 * speed).toFixed(3), maxDriftFrames: +(maxDrift * fps()).toFixed(2), meanDriftFrames: +(sum / n * fps()).toFixed(2), paused: vid.paused });
     }
+
+    // 6. slower than browsers play (1/20): first played at 1/3, then 1/20: the video stops playing at once, and is put on
+    //    the playhead's frame, exactly, read back from its pixels whenever no seek is under way, for 3 s; then a loop's
+    //    repeat (jump) puts it on the frame asked for
+    const stepRun = async (t0, before, speed, ms) => {
+      const res = { n: 0, bad: 0, playedAfter: false, pausedAtOnce: null, examples: [] };
+      let start = performance.now(), playhead = t0;
+      follow(t0, before);
+      while (performance.now() - start < 600) { await sleep(40); playhead = t0 + (performance.now() - start) / 1000 * before; follow(playhead, before); }
+      res.playingBefore = !vid.paused;
+      const t1 = playhead; start = performance.now();
+      follow(t1, speed); res.pausedAtOnce = vid.paused;
+      while (performance.now() - start < ms) {
+        await sleep(40);
+        playhead = t1 + (performance.now() - start) / 1000 * speed;
+        follow(playhead, speed);
+        if (!vid.paused) res.playedAfter = true;
+        if (!vid.seeking && vid.readyState >= 2) {
+          const k = Math.floor(vid.currentTime * fps() + 1e-6), want = Math.floor(playhead * fps() + 1e-6), code = shown();
+          res.n++;
+          if (k !== want || circ(code, k % 50, 50) > 0.6) { res.bad++; if (res.examples.length < 3) res.examples.push({ k, want, code: +code.toFixed(2) }); }
+        }
+      }
+      return res;
+    };
+    {
+      let r = null, err = null, jumped = null;
+      try {
+        r = await stepRun(40, 1 / 3, 1 / 20, 3000);
+        jump(60.123, 1 / 20); await waitSeek(); for (let i = 0; i < 100 && vid.seeking; i++) await sleep(20);
+        jumped = { frame: Math.floor(vid.currentTime * fps() + 1e-6), want: Math.floor(60.123 * fps() + 1e-6), code: +shown().toFixed(2) };
+      } catch (e) { err = e.message; }
+      unfollow();
+      check("from 1/3 to 1/20 (below the 1/16 browsers play): the video stops playing at once and is put on the playhead's frame exactly (read from its pixels); a loop's repeat puts it on the frame asked for",
+            !err && r.playingBefore && r.pausedAtOnce && !r.playedAfter && r.n > 10 && r.bad === 0 && jumped.frame === jumped.want && circ(jumped.code, jumped.want % 50, 50) < 0.6,
+            { ...r, jumped, error: err });
+    }
+
+    // 7. a speed the browser refuses as a playback rate (made to here: setting the video's playbackRate between 0.1 and 0.3
+    //    throws), chosen while the video plays at 1/2: stepped like a slow one from then on, never played, exact frames
+    {
+      const own = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, "playbackRate");
+      Object.defineProperty(vid, "playbackRate", { configurable: true, get() { return own.get.call(this); },
+        set(r) { if (r > 0.1 && r < 0.3) throw new DOMException("refused for the test", "NotSupportedError"); own.set.call(this, r); } });
+      let r = null, err = null;
+      try { r = await stepRun(50, 0.5, 0.2, 2000); } catch (e) { err = e.message; } finally { delete vid.playbackRate; unfollow(); refused = null; }
+      check("a speed the browser refuses as a playback rate (made to, here, for 1/5), chosen while playing at 1/2: stepped from then on like a slow one, never played, exact frames",
+            !err && r.playingBefore && r.pausedAtOnce && !r.playedAfter && r.n >= 3 && r.bad === 0, { ...r, error: err });     // (at 1/5 on this 100 fps clip it is mostly seeking)
+    }
     const passed = checks.filter((c) => c.pass).length;
     return { passed, total: checks.length, checks };
   }
 
-  return { load, setup, panel, place, hit, sync, hover, follow, jump, unfollow, toHash, fromHash, test, hold, videoTime,
+  // Where the picture is drawn inside the panel (object-fit: contain), in CSS px of the stage: { x, y, w, h, scale },
+  // scale = CSS px per video pixel; null without a video or before its size is known.
+  function pictureRect() {
+    if (!vid || !layout.videoH) return null;
+    const W = vid.videoWidth || (cfg && cfg.width), H = vid.videoHeight || (cfg && cfg.height);
+    if (!(W > 0 && H > 0)) return null;
+    const bw = layout.sw, bh = layout.videoH, scale = Math.min(bw / W, bh / H);
+    return { x: (bw - W * scale) / 2, y: layout.videoY + (bh - H * scale) / 2, w: W * scale, h: H * scale, scale };
+  }
+  return { load, setup, panel, place, hit, sync, hover, follow, jump, unfollow, toHash, fromHash, test, hold, videoTime, pictureRect,
            get active() { return !!cfg; }, get element() { return vid; },
+           // the recording time of the frame shown when not playing (the pointer's, else the view's middle); null while playing
+           get shownT() { return following ? null : (hoverT === null ? viewT : hoverT); },
            get debug() { return { cfg, aspect, frac, following, seeking, wantT, hoverT, viewT, woken, waking }; } };
 })();
