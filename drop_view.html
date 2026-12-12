@@ -1,0 +1,234 @@
+<!doctype html>
+<!-- Made from index.html by ViSoND/tools/make_drop_view.py. Do not edit: change index.html or that script. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+<title>ViSoND, your data (the viewer)</title>
+<style>
+  :root {
+    --bg: #0d0f12; --panel: #161a1f; --ink: #e6e9ed; --ink2: #a9b0b8; --ink3: #6c747d;
+    --line: #2a3038; --accent: #4ea8ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+    font-family: Arial, Helvetica, sans-serif; font-size: 13px; overflow: hidden; }
+  #bar { position: absolute; left: 0; right: 0; top: 0; height: 44px; display: flex;
+    align-items: center; gap: 14px; padding: 0 12px; background: var(--panel);
+    border-bottom: 1px solid var(--line); white-space: nowrap; overflow-x: auto;
+    scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+  #bar label { color: var(--ink2); display: flex; align-items: center; gap: 5px; }
+  #bar input[type=number] { width: 62px; }
+  #bar input, #bar select, #bar button { background: #0f1216; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 4px; padding: 3px 5px; font: inherit; }
+  #bar button { cursor: pointer; }
+  #bar button:hover { border-color: var(--accent); }
+  .sep { width: 1px; height: 24px; background: var(--line); }
+  #title { font-weight: bold; color: var(--ink); }
+  #stage { position: absolute; left: 0; right: 0; top: 44px; bottom: 26px; }
+  #gl { position: absolute; image-rendering: pixelated; image-rendering: crisp-edges;
+    cursor: crosshair; }
+  #rawcv { position: absolute; display: none; image-rendering: pixelated;
+    image-rendering: crisp-edges; pointer-events: none; }
+  #overlay { position: absolute; left: 0; top: 0; pointer-events: none; }
+  #status { position: absolute; left: 0; right: 0; bottom: 0; height: 26px; padding: 5px 12px;
+    background: var(--panel); border-top: 1px solid var(--line); color: var(--ink2);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hover { position: absolute; pointer-events: none; background: rgba(22,26,31,0.94);
+    border: 1px solid var(--line); border-radius: 4px; padding: 6px 8px; color: var(--ink);
+    line-height: 1.45; display: none; white-space: nowrap; font-size: 12px; }
+  #hover .k { color: var(--ink2); }
+  #box { position: absolute; border: 1px dashed var(--ink); background: rgba(255,255,255,0.08);
+    pointer-events: none; display: none; }
+  #loading { position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; flex-direction: column; gap: 10px; background: var(--bg);
+    font-size: 15px; color: var(--ink2); z-index: 5; }
+  #help { position: absolute; right: 12px; top: 52px; width: 340px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; display: none;
+    line-height: 1.5; z-index: 4; color: var(--ink2); }
+  #help b { color: var(--ink); }
+  /* browser_visond (a session with data/player.json): white background, dark lettering */
+  body.visond { --bg: #ffffff; --panel: #f4f5f6; --ink: #16191d; --ink2: #3f4650; --ink3: #7a828b;
+    --line: #d5d9de; --accent: #1f6fd0; }
+  body.visond #bar input, body.visond #bar select, body.visond #bar button { background: #ffffff; }
+  body.visond #hover { background: rgba(255,255,255,0.95); }
+  body.visond #box { background: rgba(0,0,0,0.06); }
+  body.visond #help { max-height: calc(100% - 90px); overflow-y: auto; }
+  /* The menu bar is one row in the original viewer and scrolls sideways when the window is too
+     narrow. Here it wraps onto more rows instead, and the plot and the panels start under it
+     (--barh is the bar's height, set in visond_mode.js). */
+  body.visond #bar { height: auto; min-height: 44px; flex-wrap: wrap; row-gap: 6px; padding: 6px 12px;
+    overflow: visible; }
+  body.visond #bar .sep { display: none; }
+  body.visond #stage { top: var(--barh, 44px); }
+  body.visond #help, body.visond #vsound { top: calc(var(--barh, 44px) + 8px); }
+  /* the video above the lanes (video_panel.js): the panel is the window's width, the video keeps its
+     shape inside it and the rest is the page's white */
+  #vid { position: absolute; left: 0; top: 0; object-fit: contain; background: #ffffff; display: none;
+    pointer-events: none; }
+  #vidnote { position: absolute; display: none; text-align: center; color: var(--ink2); pointer-events: none; }
+  #vsound { position: absolute; right: 12px; top: 52px; width: 360px; max-width: calc(100% - 24px); max-height: calc(100% - 90px);
+    overflow-y: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+    padding: 10px 14px; display: none; z-index: 4; color: var(--ink2); box-shadow: 0 4px 18px rgba(0,0,0,0.15); }
+  #vsound b { display: block; color: var(--ink); margin: 8px 0 3px; }
+  #vsound b:first-child { margin-top: 0; }
+  #vsound .vrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+  #vsound .vrow span { flex: 0 0 138px; }
+  #vsound select, #vsound input[type=number] { flex: 1; min-width: 0; background: #fff; color: var(--ink);
+    border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: inherit; }
+  #vsound input[type=range] { flex: 1; }
+  #vnow { margin-top: 4px; font-size: 12px; }
+  /* a narrow window (a phone held upright; Matt, 2026-12-06): the view options sit behind a View button,
+     the title is left out, and the panels use the window's width. viewer.js (compactView) makes the plot's
+     margins smaller at the same width (COMPACT_PX). */
+  #vviewbtn { display: none; }
+  @media (max-width: 639px) {
+    body.visond #bar { column-gap: 8px; padding: 5px 8px; }
+    body.visond #title { display: none; }
+    body.visond #vviewbtn { display: inline-block; }
+    body.visond:not(.vopen) #bar .vmore { display: none !important; }
+    body.visond #vsound, body.visond #help { left: 8px; right: 8px; width: auto; max-width: none; }
+  }
+</style>
+<!-- the instrument player in vendor/ (used only by visond_player.js) names its parts like this -->
+<script type="importmap">
+{ "imports": { "spessasynth_core": "./vendor/spessasynth_core/index.js",
+               "fflate": "./vendor/fflate/browser.js",
+               "stb-vorbis": "./vendor/stb-vorbis/index.js" } }
+</script>
+</head>
+<body>
+<div id="bar">
+  <span id="title">FD_016 population raster</span>
+  <div class="sep"></div>
+  <button id="sonify" title="Play the view as sound: the raster scrolls under a line and what crosses it is played (S or space)">Sonify</button>
+  <span id="sonWrap" style="display:none; gap:10px; align-items:center; color:var(--ink2)">
+    <label>Key <select id="sonKey"></select></label>
+    <label title="Each row sounds the nearest note of this scale">Scale <select id="sonScale"></select></label>
+    <label title="How a note rises and rings out">Sound <select id="sonInst"></select></label>
+    <label title="Pitch range from the bottom to the top of the plot, centered on A4 (440 Hz)">Range
+      <select id="sonOct"></select> octaves</label>
+    <label title="Time the raster takes to cross the plot. The playback rate follows from the zoom.">Crossing
+      <select id="sonCross"></select> s</label>
+    <label>Volume <input id="sonVol" type="range" min="0" max="1.5" step="0.05" style="width:70px; padding:0"></label>
+  </span>
+  <div class="sep"></div>
+  <label>Color by
+    <select id="mode">
+      <option value="abs">Firing rate (spikes/s)</option>
+      <option value="norm">Rate / (session mean + ε)</option>
+    </select>
+  </label>
+  <label id="epsWrap" title="Softening rate added to each neuron's session mean, in spikes/s">ε
+    <input id="eps" type="number" min="0" step="0.05" value="0.1"> spikes/s</label>
+  <label title="How neurons are placed on the vertical axis">Neurons
+    <select id="ymode">
+      <option value="rows">Sorted by depth</option>
+      <option value="depth">Plotted by depth (to scale)</option>
+      <option value="rastermap">Rastermap order</option>
+    </select>
+  </label>
+  <label title="Which spikes to show. Bursts: >= K spikes of one unit, every ISI <= M ms, after >= S ms of silence">Spikes
+    <select id="spikes">
+      <option value="all">All</option>
+      <option value="tonic">Tonic only</option>
+      <option value="burst">Burst spikes</option>
+      <option value="onset">Burst onsets</option>
+      <option value="overlay">Burst + tonic (magenta / green)</option>
+    </select>
+  </label>
+  <span id="burstWrap" style="display:none; gap:5px; align-items:center; color:var(--ink2)"
+        title="Burst definition. Default: the thalamic low-threshold-burst convention (Lu, Guido &amp; Sherman 1992)">
+    silence ≥<input id="bS" type="number" min="0" step="10" style="width:52px"> ms,
+    ISI ≤<input id="bM" type="number" min="0.1" step="0.5" style="width:46px"> ms,
+    ≥<input id="bK" type="number" min="2" max="16" step="1" style="width:38px"> spikes
+  </span>
+  <label title="Each displayed cell averages over a block of N x N screen pixels">Cell
+    <select id="block"><option>1</option><option selected>2</option><option>3</option><option>4</option>
+      <option>6</option><option>8</option></select> px</label>
+  <div class="sep"></div>
+  <label>Color range <input id="vmin" type="number" step="any"> to
+    <input id="vmax" type="number" step="any"></label>
+  <label>Map <select id="cmap"></select></label>
+  <div class="sep"></div>
+  <button id="reset" title="Whole session, all neurons (R)">Reset</button>
+  <button id="allN" title="Show all neurons, keep time window (A)">All neurons</button>
+  <button id="allT" title="Whole session, keep neurons (W)">Whole session</button>
+  <button id="helpBtn">Help</button>
+</div>
+<div id="stage">
+  <canvas id="rawcv"></canvas>
+  <canvas id="gl"></canvas>
+  <canvas id="overlay"></canvas>
+  <div id="box"></div>
+  <div id="hover"></div>
+</div>
+<div id="status">Loading</div>
+<div id="help">
+  <b>Zoom time:</b> mouse wheel over the raster (or over the time axis). On a trackpad:
+  two-finger vertical scroll, or pinch.<br>
+  <b>Zoom neurons:</b> Shift + wheel, or wheel over the neuron axis on the left.<br>
+  <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
+  <b>Box zoom:</b> Ctrl + drag, ⌘ + drag on a Mac, or right-drag.<br>
+  <b>Jump:</b> click or drag in the overview strip at the top.<br>
+  <b>Zoom to a probe or shank:</b> click its label (or its color band) on the left.<br>
+  <b>Readout:</b> click a cell to show its values (until the view changes; Esc clears), or
+  hold Alt (Option on a Mac) to have it follow the pointer.<br>
+  <b>Keys:</b> R reset, A all neurons, W whole session, + / − zoom time, S or space sonify.<br>
+  <b>Sonify:</b> the raster scrolls left under a line, one plot width in 30 s at any zoom, and
+  what crosses the line is played. Height is pitch (high at the top, rounded to the chosen
+  scale) and color is loudness, so the color range also sets what is audible. Zoomed in, each
+  spike is a struck note; zoomed out, each note is a sustained tone that follows the firing
+  rate. You can pan, zoom and change the display while it plays.<br>
+  <b>Raw voltage:</b> with neurons plotted by depth, a window of 4 s or less and few enough
+  shanks in view (one probe up to 2.5 s, 12 shanks up to 0.5 s), the recorded voltage of every
+  site is drawn under the spikes: high-pass filtered at 300 Hz, referenced to the median of
+  its shank, and shifted along the shank by the sorter's motion estimate so that it lines up
+  with the sorted units. It is downloaded as needed, about 0.3 MB per shank for every 50 ms;
+  in longer windows (from about 0.3 s) the largest of every 8 samples, about 0.4 MB per shank
+  for every 0.5 s. [ and ] set the gray range, O the opacity of the spikes, M switches the
+  motion shift off and on, V switches between this filtered copy and the recorded samples
+  filtered in the browser (slower), U hides the voltage.<br><br>
+  Each displayed cell is the mean firing rate over every neuron and instant it covers.
+  <b>Neurons</b> sets the vertical axis: sorted by depth (probe, shank, then position along
+  the shank, shallow at top, one row per neuron); plotted by depth (each shank to scale, each
+  neuron a 15 µm band at its position, so neurons at similar depths overlap and gaps show
+  as zero rate); or Rastermap order (similar neurons adjacent). In the first two, cells
+  never average across a shank boundary: a cell that straddles one uses only the neurons of
+  the shank under its center. In Rastermap order, cells average across probes.
+  <b>Spikes</b>: all spikes, only tonic ones, only burst spikes, only burst onsets (the
+  first spike of each burst, so the rate is bursts/s), or burst and tonic overlaid in magenta
+  and green (both together add up to white). A burst is a run of at least K spikes of one
+  unit with every ISI at most M ms, after at least S ms without a spike from that unit. The
+  default (100 ms, 4 ms, 2 spikes) is the usual criterion for thalamic low-threshold bursts.<br>
+  <b>Behavioral traces</b> (when the data set has them) are drawn under the raster on the same
+  time axis: a white line, a gray dashed line at zero, and shading between zero and the line,
+  green above zero and red below, deeper further from zero. A lane's vertical range is fixed,
+  so the shading shows the level even in a window too short to show any change. When a screen
+  column holds several samples the line is their mean and a pale band spans their smallest to
+  largest value. Point at the traces to read their values. Right-click a trace to hide it. The
+  names of traces that are not shown are at the bottom left; click one to show that trace (a data set
+  can start with some or all of its traces not shown). Drag the bar between
+  the raster and the traces to give one more height.<br>
+  The view is saved in the URL, so it can be bookmarked.
+</div>
+<div id="loading"><div id="loadMsg">Loading spikes</div></div>
+<script>
+  // The raw voltage can only be read from the https address of this page.
+  if (location.protocol === "http:" && /(^|\.)steinmetzlab\.net$/.test(location.hostname))
+    location.replace("https://" + location.host + location.pathname + location.search + location.hash);
+</script>
+<script src="drop_build.js"></script>
+<script src="visond_mode.js"></script>
+<script src="raw_underlay.js"></script>
+<script src="sonify.js"></script>
+<script src="visond_player.js"></script>
+<script src="traces.js"></script>
+<script src="video_panel.js"></script>
+<script src="spiral_sound.js"></script>
+<script src="visond_clip.js"></script>
+<script src="drop_shim.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>

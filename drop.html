@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The page and its viewer load and fetch from this server only (and from the blob: addresses of the files read in this tab) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'">
+<title>ViSoND: drop in your own data</title>
+<style>
+  :root { --bg: #ffffff; --panel: #f4f5f6; --ink: #16191d; --ink2: #3f4650; --ink3: #7a828b; --line: #d5d9de;
+          --accent: #1f6fd0; --err: #b3261e; --warn: #8a5a00; --ok: #1b7a3a; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 13px/1.4 Arial, Helvetica, sans-serif; }
+  #app { display: flex; height: 100%; }
+  #left { flex: 0 0 410px; max-width: 46vw; min-width: 300px; height: 100%; overflow-y: auto; background: var(--panel);
+          border-right: 1px solid var(--line); padding: 12px 12px 40px; }
+  #right { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; background: #fff; }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+  #placeholder, #busy { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center;
+                        padding: 30px; color: var(--ink2); font-size: 15px; line-height: 1.5; background: #fff; }
+  #busy { background: rgba(255,255,255,0.85); display: none; z-index: 3; }
+  #dropOverlay { position: absolute; inset: 0; display: none; z-index: 5; align-items: center; justify-content: center;
+                 background: rgba(31,111,208,0.10); border: 3px dashed var(--accent); font-size: 18px; color: var(--accent); }
+  body.dragging-files #dropOverlay { display: flex; }
+  h1 { font-size: 17px; margin: 0 0 4px; }
+  h2 { font-size: 13px; margin: 16px 0 6px; color: var(--ink2); text-transform: none; }
+  p { margin: 4px 0; color: var(--ink2); }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 6px 0; }
+  .card.dropping { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(31,111,208,0.25); }
+  .card.dragging { opacity: 0.45; }
+  .card.dropline { box-shadow: 0 -3px 0 var(--accent); }
+  .card.dropline-below { box-shadow: 0 3px 0 var(--accent); }
+  .head { display: flex; align-items: center; gap: 6px; }
+  .handle { cursor: grab; color: var(--ink3); user-select: none; padding: 0 3px; font-size: 16px; line-height: 1; }
+  .head input.name { flex: 1 1 auto; min-width: 0; font-weight: bold; }
+  .head select.type { flex: 0 0 auto; }
+  button, select, input { font: inherit; color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.icon { padding: 1px 6px; }
+  input[type=number] { width: 70px; }
+  input[type=checkbox] { width: auto; }
+  .rule { color: var(--ink3); font-size: 12px; margin: 5px 0; }
+  .filebox { border: 1px dashed var(--line); border-radius: 4px; padding: 6px 8px; margin: 5px 0; color: var(--ink2); display: flex;
+             align-items: center; gap: 8px; background: #fafbfb; }
+  .filebox.has { border-style: solid; background: #fff; }
+  .filebox .fname { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; margin-top: 6px; }
+  .grid label { display: flex; align-items: center; gap: 5px; color: var(--ink2); flex-wrap: wrap; }
+  .grid label.wide { grid-column: 1 / -1; }
+  .grid select { max-width: 100%; }
+  .msg { font-size: 12px; margin: 4px 0 0; overflow-wrap: anywhere; }
+  .msg.err { color: var(--err); } .msg.warn { color: var(--warn); } .msg.info { color: var(--ink3); } .msg.ok { color: var(--ok); }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  #adders button { margin-right: 4px; }
+  #dropAll { border: 2px dashed var(--line); border-radius: 6px; padding: 14px; text-align: center; color: var(--ink3); margin: 8px 0; }
+  #dropAll.dropping { border-color: var(--accent); color: var(--accent); }
+  #status { margin-top: 10px; color: var(--ink2); }
+  #status.err { color: var(--err); }
+  small { color: var(--ink3); }
+  summary { cursor: pointer; }
+  pre { background: #f4f5f6; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; margin: 4px 0; font-size: 12px; }
+  .field-invalid { border-color: var(--err) !important; }
+  .about { font-size: 12px; color: var(--ink3); margin-top: 18px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="left" aria-label="Your files and lanes">
+    <h1>ViSoND: drop in your own data</h1>
+    <p>Each file you drop becomes a lane, in the order of the column. Your files are read in this browser tab and are not sent anywhere.</p>
+
+    <details class="card" id="formats">
+      <summary><b>What files can I drop?</b></summary>
+      <p><b>Event times</b>: a text file (.csv, .tsv or .txt) with one time on each line, or all the times on one line. Seconds, milliseconds or samples (say which in the lane). A header line, blank lines and lines starting with # are fine. If there are several columns, the lane says which it read; a "time column" box picks another.</p>
+      <pre>1.000
+1.517
+2.766</pre>
+      <p><b>Spikes</b>: one line for every spike with two columns, the unit number and the time.</p>
+      <pre>unit,time_s
+3,0.03555
+5,0.05516</pre>
+      <p><b>Video</b>: an MP4 or WebM file the browser can play (H.264, VP9 or AV1). To check an offset, point at an event's mark in the viewer: the video shows the frame at that time.</p>
+    </details>
+
+    <h2>Video (optional)</h2>
+    <div id="videoSlot" class="card"></div>
+
+    <h2>Lanes, top to bottom</h2>
+    <div id="slots"></div>
+    <div id="adders" class="row" role="group" aria-label="Add a lane">
+      <button type="button" data-add="drum" title="One hit of a drum sound for every event">+ Drum lane</button>
+      <button type="button" data-add="pulse" title="One note for every event, its pitch from the time since the event before it in the same list">+ Pulse interval lane</button>
+      <button type="button" data-add="spikes" title="One note for every spike, one row for every unit">+ Spikes lane</button>
+    </div>
+    <div id="dropAll">Drop files here: each one becomes a lane (a video goes at the top).<br><button type="button" id="chooseAll">Choose files…</button></div>
+    <div id="dropNote" class="msg warn" style="display:none"></div>
+
+    <h2>Pulse interval lanes</h2>
+    <div class="card" id="pulseSettings">
+      <div class="row">
+        <label>Rows <input id="rows" type="number" min="2" max="96" step="1" value="24"></label>
+        <label>Lowest rate <input id="rateLo" type="number" min="0" step="any" placeholder="auto"> Hz</label>
+        <label>Highest rate <input id="rateHi" type="number" min="0" step="any" placeholder="auto"> Hz</label>
+      </div>
+      <p class="msg info" id="rangeNote">All pulse interval lanes share these rows, so a row is the same rate in every lane (and the same pitch, in lanes with the same lowest note). Left empty, the range is the lowest to the highest rate in all of them.</p>
+    </div>
+
+    <p id="status" role="status"></p>
+    <p class="about">A toy version. Time zero is the start of the recording for every file; an offset moves a file's events later (+) or earlier (−) in seconds. Events that fall before time 0 are left out.</p>
+  </aside>
+  <main id="right">
+    <iframe id="view" title="The ViSoND viewer"></iframe>
+    <div id="placeholder"><div>Drop a file of event times (or of unit numbers and spike times) on the left.<br>Each file becomes a lane, and the lanes play together.</div></div>
+    <div id="busy"><div id="busyText">Building the page…</div></div>
+    <div id="dropOverlay">Drop to add a lane</div>
+  </main>
+</div>
+<input id="picker" type="file" multiple hidden>
+<script src="drop_build.js"></script>
+<script src="drop_page.js"></script>
+</body>
+</html>

@@ -1,0 +1,867 @@
+// browser_visond, drop-in page: the left column (drop.html).
+//
+// A person drops in a video and any number of files; each file is a LANE in a slot of the left column. A slot says what kind of
+// lane it is (drum, pulse interval, spikes as notes), which instrument or drum it plays, how long its notes are, how loud, and
+// by how many seconds its events are moved. The slots, top to bottom, are the lanes of the viewer, top to bottom.
+//
+// The slots are the truth. Whenever one changes the page builds the session again (drop_build.js, in this tab, from the files'
+// numbers) and loads it into the viewer in the frame on the right (drop_view.html, which is index.html with the scripts of
+// drop_shim.js: the viewer is the one every ViSoND page uses). The view and the sound settings are carried across in the viewer's
+// address; a lane's own sound (instrument, drum, on or off) is read back from the viewer first, so a change made in its Sound
+// settings is not lost. An offset does not build the page again: the lane's times are changed where they are (DropLive.setLane).
+//
+// Nothing is sent anywhere. A file is read with File.text(); the numbers stay in this tab; the viewer takes its five files from
+// window.__DROP (this tab's memory) through drop_shim.js. The page asks its own server for the code, the scale tables
+// (drop_template.json) and the instrument file, and for nothing else.
+"use strict";
+
+const DropPage = (() => {
+  const B = DropBuild;
+  const $ = (id) => document.getElementById(id);
+  const h = (tag, props = {}, ...kids) => {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
+      else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+      else if (v === true) e.setAttribute(k, ""); else e.setAttribute(k, v);
+    }
+    for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) e.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+    return e;
+  };
+  const num = (n) => Number(n).toLocaleString("en-US");
+  const fmt = (x) => String(+Number(x).toFixed(4));
+  const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+  const noteName = (m) => ROOTS[m % 12] + (Math.floor(m / 12) - 1);
+  // The General MIDI drum sounds, notes 35 to 81 (the player's own list: the self-test compares the two)
+  const DRUMS = ["Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap", "Electric Snare",
+                 "Low Floor Tom", "Closed Hi-Hat", "High Floor Tom", "Pedal Hi-Hat", "Low Tom", "Open Hi-Hat",
+                 "Low-Mid Tom", "Hi-Mid Tom", "Crash Cymbal 1", "High Tom", "Ride Cymbal 1", "Chinese Cymbal",
+                 "Ride Bell", "Tambourine", "Splash Cymbal", "Cowbell", "Crash Cymbal 2", "Vibraslap",
+                 "Ride Cymbal 2", "Hi Bongo", "Low Bongo", "Mute Hi Conga", "Open Hi Conga", "Low Conga",
+                 "High Timbale", "Low Timbale", "High Agogo", "Low Agogo", "Cabasa", "Maracas", "Short Whistle",
+                 "Long Whistle", "Short Guiro", "Long Guiro", "Claves", "Hi Wood Block", "Low Wood Block",
+                 "Mute Cuica", "Open Cuica", "Mute Triangle", "Open Triangle"];
+  const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|ogg|avi)$/i;
+
+  const TYPES = {
+    drum: { label: "Drum", rule: "One hit of one drum sound for every event, at the time it happened." },
+    pulse: { label: "Pulse interval", rule: "One note for every event after the first. Its pitch is how fast the events came: 1 over the time since the event before it in this same list (a short gap is a high note)." },
+    spikes: { label: "Spikes as notes", rule: "One note for every spike and one row for every unit, the lowest unit number on top. The file has two columns: the unit number and the time." },
+  };
+  const soundDefaults = (type) => {
+    const d = B.DEFAULTS[type];
+    return type === "drum" ? { drumNote: d.note, noteMs: d.noteMs, velocity: d.velocity }
+      : type === "pulse" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low }
+      : { program: d.program, noteMs: d.noteMs, velocity: d.velocity };
+  };
+
+  // ------------------------------------------------------------ state
+  // loadHash, loadKeep: what the viewer that is loading (or loaded) was given: its address, and the marks, loop and open panels
+  // carried into it. marksAside: marks outside the session the viewer holds now, kept for a later one. dragDepth: how many
+  // elements a file drag is over (the overlay is shown while it is above 0).
+  // parked: the build whose viewer was taken down because no lane could be made for a moment (carriedHash judges against it).
+  // loopAside, marksHidden: a loop that does not fit the session now, and whether the Marks lane was hidden, kept for later.
+  const S = { slots: [], video: null, nextId: 1, template: null, built: null, version: 0, viewerReady: false, viewToken: 0,
+              buildTimer: 0, busy: 0, query: "", drag: null, pickTarget: null, loadHash: "", loadKeep: null, marksAside: [], dragDepth: 0,
+              parked: null, loopAside: null, loopShown: null, marksHidden: false, unitsAside: null, oldVideoUrls: [] };
+  const slotById = (id) => S.slots.find((s) => s.id === id) || null;
+  const view = $("view");
+
+  function newSlot(type) {
+    // dirty: the sound fields the column changed since the last build (the viewer does not have them yet: absorbFromViewer leaves them)
+    return { id: S.nextId++, type, name: "", nameEdited: false, file: null, fileName: "", dataFile: "", data: null, dataVersion: 0, parseError: "",
+             warnings: [], notes: [], reading: false, parseToken: 0, unit: "s", rate: 30000, col: "", unitCol: "", timeCol: "", offset: 0, sound: true,
+             problem: "", summary: "", dirty: new Set(), ui: null, ...soundDefaults(type) };
+  }
+  const baseName = (f) => f.replace(/\.[^.]*$/, "");
+
+  // ------------------------------------------------------------ the status line, the placeholder
+  function setStatus(text, kind = "") { const s = $("status"); s.textContent = text; s.className = kind; }
+  function showPlaceholder(text) { const p = $("placeholder"); p.firstElementChild.textContent = text; p.style.display = "flex"; }
+  function hidePlaceholder() { $("placeholder").style.display = "none"; }
+  function showBusy(text) { $("busyText").textContent = text; $("busy").style.display = "flex"; }
+  function hideBusy() { $("busy").style.display = "none"; }
+  const DEFAULT_PLACEHOLDER = "Drop a file of event times (or of unit numbers and spike times) on the left.\nEach file becomes a lane, and the lanes play together.";
+
+  // ------------------------------------------------------------ the viewer in the frame
+  // The viewer's hands (drop_shim.js DropLive), when the viewer in the frame is the one for the current build and has opened. While a
+  // new build loads, the frame still holds the old document for a moment: its DropLive says another build number and is not trusted.
+  const liveOf = () => { try { const L = view.contentWindow && view.contentWindow.DropLive; return L && L.build === String(S.viewerVersion) ? L : null; } catch (e) { return null; } };
+  const live = () => { const L = liveOf(); return L && L.ready ? L : null; };
+  // The viewer's address now: from the viewer itself once it is up (it writes its address only 300 ms after a change). While a
+  // viewer is still loading, the frame may still show the one before it: then it is the address the loading viewer was given
+  // (S.loadHash), the address carriedHash() must judge against S.built, the build that viewer is for.
+  const viewHash = () => {
+    const L = live();
+    if (L && S.viewerReady) { try { return L.freshHash(); } catch (e) { /* (the viewer went away) */ } }
+    return S.loadHash;
+  };
+  // What lives only in the viewer and is to survive a build (drop_shim.js readKeep): the marks, the loop, which panels are open.
+  // A viewer still loading holds what it was given.
+  function viewerKeep() {
+    const L = live();
+    if (L && S.viewerReady) {
+      try {
+        const k = L.readKeep();
+        k.marks = k.marks.concat(S.marksAside).sort((a, b) => a - b);
+        // a loop the session's end cut, or took out: while the viewer shows what restore() left of it (S.loopShown), the whole loop
+        // (S.loopAside) is the person's; one they have changed since is theirs instead
+        const same = (x, y) => (!x && !y) || (!!x && !!y && x.a === y.a && x.b === y.b);
+        if (S.loopAside) k.loop = same(k.loop, S.loopShown) ? S.loopAside : k.loop;
+        if (k.marksHidden === null) k.marksHidden = S.marksHidden; else S.marksHidden = k.marksHidden;   // (null: no Marks lane now)
+        return k;
+      } catch (e) { /* (as below) */ }
+    }
+    return S.loadKeep;
+  }
+  // Puts back what viewerKeep took, in viewer L: what fits the session is shown, the rest kept aside for a later one
+  function restoreKeep(L, keep) {
+    try {
+      const back = (keep && L.restore(keep)) || { marks: [], loop: null, shown: null };
+      S.marksAside = back.marks; S.loopAside = back.loop; S.loopShown = back.shown;
+    } catch (e) { console.error(e); }
+  }
+
+  // What the viewer's Sound settings say now, written back into the slots (a slot's own edit follows this, in edit()). Only from a
+  // viewer of the current build that has opened (a viewer on its way still holds the last build's sound), and only into a slot that
+  // is still the lane the viewer shows (the same kind of lane: a slot whose kind was just changed has the new kind's sound, which the
+  // viewer does not have yet). A field the column changed since that build is the column's until the next build (slot.dirty): the
+  // viewer's value is not taken over it. Everything else the viewer says is taken, also while a build waits and while the lane's file
+  // is read again: a change made in Sound settings then is not lost.
+  function absorbFromViewer() {
+    const L = live();
+    if (!L || !S.viewerReady || !S.built || S.built.version !== S.viewerVersion) return;
+    let snd;
+    try { snd = L.readSound(); } catch (e) { return; }
+    const set = (key, f) => {
+      const s = slotById(+String(key).slice(1)), bl = s && S.built.built.find((l) => l.id === s.id);
+      if (s && bl && bl.type === s.type) f(s, (field, v) => { if (!s.dirty.has(field)) s[field] = v; });
+    };
+    for (const r of snd.rolls) set(r.key, (s, take) => { if (Number.isInteger(r.program)) take("program", r.program); take("sound", r.on); });
+    for (const e of snd.events) set(e.key, (s, take) => { if (Number.isInteger(e.note)) take("drumNote", e.note); take("sound", e.on); });
+    const sp = snd.spikes && S.built.built.find((l) => l.type === "spikes");
+    if (sp) set(sp.key, (s, take) => {
+      if (Number.isInteger(snd.spikes.program)) take("program", snd.spikes.program);
+      take("sound", snd.spikes.on);
+      if (Number(snd.spikes.len) >= 1 && Number(snd.spikes.len) <= 5000) take("noteMs", Number(snd.spikes.len));    // (Note length in Sound settings)
+    });
+  }       // (state only: the controls are brought in line by whoever called, after their own change, never before it)
+
+  // The address the viewer is built again with: the view and every global setting stay; which lanes are hidden stays for the lanes that
+  // are still there; a lane's own sound comes from the slots (drop_shim.js), so the keys that hold it are dropped here, and so is the
+  // spikes' note length (vlen: the slot's Note length, which the session's note_ms carries; the viewer reads vlen after note_ms, so a
+  // carried vlen would win). The Marks lane's own sound (vev_my_marks_...) is the viewer's, and stays.
+  // What belongs to the units: how they are drawn and sounded (RASTER_KEYS: layout, colors, scale, key, lowest note) goes from one
+  // session with a units raster to the next; which units are in view and how many notes they share (UNIT_KEYS) only to the same
+  // units (unitsKey: the spikes slot and its unit numbers), not to another file's (1 to 8 of 8 in view would be 1 to 8 of 100).
+  // Neither goes into or out of a session of lanes alone: there the viewer's hidden row of "units" would give the spikes one note
+  // (Notes = 1) and the colors of a raster that was not there.
+  const RASTER_KEYS = ["ymode", "spikes", "bS", "bM", "bK", "mode", "eps", "block", "vmin", "vmax", "cmap", "vlow", "vscale", "vroot"];
+  const UNIT_KEYS = ["n0", "n1", "vnotes"];
+  function carriedHash(prev, next) {
+    const p = new URLSearchParams(viewHash());
+    for (const k of [...p.keys()]) if (/^v(rollOn|rollProg|on|prog|len)$/.test(k) || (/^vev_/.test(k) && !k.startsWith("vev_my_marks_"))) p.delete(k);
+    const raster = (r) => !!r && r.player.raster !== false;
+    const all = [...RASTER_KEYS, ...UNIT_KEYS];
+    // The color mode and its range were a choice only where the per-unit mode could be chosen: a session whose units have no
+    // percentiles opens in the plain rate colors, and that is not carried to one that has them
+    const hadPct = (r) => !!(r && r.meta && r.meta.rows && r.meta.rows.rate_p05), COLOR_KEYS = ["mode", "vmin", "vmax"];
+    if (raster(prev) && raster(next)) {
+      if (prev.unitsKey !== next.unitsKey) for (const k of UNIT_KEYS) p.delete(k);
+      if (!hadPct(prev)) for (const k of COLOR_KEYS) p.delete(k);
+    } else {
+      // into a session without units: what belonged to the units is kept aside for the next session that has them (a spikes
+      // lane given a column its file does not have, or made a drum lane for a moment, comes back with its settings)
+      if (raster(prev)) S.unitsAside = { key: prev.unitsKey, pct: hadPct(prev), params: all.filter((k) => p.has(k)).map((k) => [k, p.get(k)]) };
+      for (const k of all) p.delete(k);
+      if (raster(next) && S.unitsAside) {
+        const A = S.unitsAside;
+        for (const [k, v] of A.params) if ((RASTER_KEYS.includes(k) || A.key === next.unitsKey) && (A.pct || !COLOR_KEYS.includes(k))) p.set(k, v);
+        S.unitsAside = null;
+      }
+    }
+    if (p.has("tshow")) {
+      const shown = new Set(p.get("tshow").split(",")), before = new Set(prev ? prev.laneNames : []);
+      const hidden = next.laneNames.filter((n) => before.has(n) && !shown.has(n));
+      if (hidden.length) p.set("tshow", next.laneNames.filter((n) => !hidden.includes(n)).join(",")); else p.delete("tshow");
+    }
+    return p.toString();
+  }
+  const laneNamesOf = (res) => res.laneOrder.slice();
+
+  // The frame is sent to the new build's viewer with location.replace, which adds no entry to the browser's history: a page built
+  // again a hundred times is still one Back press from where it came from, and Back never shows an old build. rawbase=off: the
+  // viewer never looks for raw voltage data (raw_underlay.js would ask its hosted copy on another server for a session it has no
+  // files of).
+  function loadView(hash, keep) {
+    S.viewerReady = false;
+    const token = ++S.viewToken;
+    showBusy("Building the page…");
+    S.viewerVersion = S.built.version;
+    S.loadHash = hash; S.loadKeep = keep;
+    const url = `drop_view.html?b=${S.built.version}&rawbase=off${S.query}${hash ? "#" + hash : ""}`;
+    try { view.contentWindow.location.replace(url); } catch (e) { view.src = url; }
+    const t0 = performance.now();
+    const iv = setInterval(() => {
+      if (token !== S.viewToken) return clearInterval(iv);
+      const L = liveOf();                       // (null until the document of this build is there)
+      if (L && L.error) { clearInterval(iv); hideBusy(); showPlaceholder("The viewer could not open this: " + L.error); setStatus(L.error, "err"); }
+      else if (L && L.ready) {
+        clearInterval(iv); S.viewerReady = true; hideBusy(); hidePlaceholder();
+        restoreKeep(L, keep);
+        L.onSound = () => { absorbFromViewer(); syncAll(); };        // a change in Sound settings shows in the column at once
+        for (const u of S.oldVideoUrls.splice(0)) if (!S.video || u !== S.video.url) URL.revokeObjectURL(u);
+        const n = S.built.info.lanes.length;
+        setStatus(`${n === 1 ? "1 lane" : n + " lanes"}, ${num(S.built.info.lanes.reduce((a, l) => a + l.notes, 0))} notes.`);
+      } else if (performance.now() - t0 > 90000) { clearInterval(iv); hideBusy(); setStatus("The viewer did not start within 90 s.", "err"); }
+    }, 50);
+  }
+  // No lane can be made just now. While the page still has a file (a value out of range, a file that cannot be read as the kind
+  // chosen, every event before 0; or the video alone), what the viewer holds is parked for the next viewer: its view and settings (S.loadHash), its
+  // marks, loop and open panels (S.loadKeep), and its build (S.parked, for carriedHash). With no file left, the next viewer starts
+  // afresh.
+  function parkViewer() {
+    if (S.slots.some((s) => s.file) || S.video) {
+      if (live() && S.viewerReady) { S.loadHash = viewHash(); S.loadKeep = viewerKeep(); S.marksAside = []; S.loopAside = null; }
+      if (S.built) S.parked = S.built;
+    } else { S.loadHash = ""; S.loadKeep = null; S.marksAside = []; S.loopAside = null; S.parked = null; S.marksHidden = false; }
+  }
+  function unloadView() {
+    parkViewer();
+    for (const u of S.oldVideoUrls.splice(0)) URL.revokeObjectURL(u);       // (no viewer is left to read an old video)
+    S.viewToken++; S.viewerReady = false; S.viewerVersion = -1;
+    try { view.contentWindow.location.replace("about:blank"); } catch (e) { view.src = "about:blank"; }
+    hideBusy();
+  }
+
+  // ------------------------------------------------------------ reading a file into a slot
+  async function readText(file) {
+    let text;
+    try { text = await file.text(); }
+    catch (e) { throw new B.DropError(e instanceof RangeError ? `This file is too big to read in a browser tab (${(file.size / 1e6).toFixed(0)} MB).` : `This file could not be read: ${String(e.message || e).replace(/\.+$/, "")}.`); }
+    // Chrome gives a file too big for one string (about 536 MB) as empty text, with no error
+    if (text.length === 0 && file.size > 3)                         // (3 bytes: a byte order mark alone, which File.text() drops)
+      throw new B.DropError(`This file is too big for this browser to read as text (${(file.size / 1e6).toFixed(0)} MB; Chrome reads up to about 500 MB). Split it into smaller files, or open the page in Firefox.`);
+    return text;
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  async function parseSlot(slot) {
+    if (!slot.file) { slot.data = null; syncSlot(slot); return; }
+    const token = ++slot.parseToken;
+    slot.reading = true; S.busy++;
+    syncSlot(slot);
+    await tick();
+    try {
+      const text = await readText(slot.file);
+      if (token !== slot.parseToken) return;
+      await tick();
+      const r = slot.type === "spikes"
+        ? B.readSpikes(text, { unit: slot.unit, rate: slot.rate, unitCol: slot.unitCol, timeCol: slot.timeCol })
+        : B.readEvents(text, { unit: slot.unit, rate: slot.rate, col: slot.col });
+      if (token !== slot.parseToken) return;
+      slot.data = r; slot.dataFile = slot.fileName; slot.dataVersion++; slot.parseError = ""; slot.warnings = r.warnings;
+      if (slot.nameFromFile && !slot.nameEdited) slot.name = slot.nameFromFile;
+      slot.nameFromFile = "";
+    } catch (e) {
+      if (token !== slot.parseToken) return;
+      if (!(e instanceof B.DropError)) { console.error(e); slot.parseError = `Something went wrong reading this file (${e.message || e}).`; }
+      else slot.parseError = e.message;
+      slot.data = null; slot.dataVersion++; slot.warnings = [];
+    } finally {
+      if (token === slot.parseToken) { slot.reading = false; }
+      S.busy--;
+    }
+    absorbFromViewer();          // (a change made in the viewer's Sound settings while the file was read is kept)
+    syncAll(); scheduleBuild();
+  }
+
+  // The kind of lane a file probably is, from its first lines: two columns with unit-like and time-like names are spikes; anything else a list of events
+  async function guessType(file) {
+    try {
+      const head = await file.slice(0, 65536).text();
+      const p = B.probeTable(head.replace(/^﻿/, ""));
+      if (p.nCols >= 2 && p.header && p.header.some((x) => /^(unit|units|unit_id|cluster|cluster_id|neuron|neuron_id|cell|cell_id|spike_clusters)$/i.test(x))) return "spikes";
+    } catch (e) { /* the real reading will say what is wrong */ }
+    return "drum";
+  }
+
+  // ------------------------------------------------------------ the slots
+  function makeSlotEl(slot) {
+    const u = {};
+    slot.ui = u;
+    u.name = h("input", { class: "name", type: "text", "aria-label": "Lane name", maxlength: "60", title: "The lane's name (at most 16 characters are drawn)" });
+    u.type = h("select", { class: "type", "aria-label": "Kind of lane" }, Object.entries(TYPES).map(([k, t]) => h("option", { value: k, text: t.label })));
+    u.up = h("button", { type: "button", class: "icon", "aria-label": "Move this lane up", title: "Move up", text: "▲" });
+    u.down = h("button", { type: "button", class: "icon", "aria-label": "Move this lane down", title: "Move down", text: "▼" });
+    u.remove = h("button", { type: "button", class: "icon", "aria-label": "Remove this lane", title: "Remove this lane", text: "×" });
+    u.handle = h("span", { class: "handle", title: "Drag to move this lane up or down", draggable: "true", text: "⋮⋮", "aria-hidden": "true" });
+    u.rule = h("div", { class: "rule" });
+    u.fname = h("span", { class: "fname" });
+    u.choose = h("button", { type: "button", text: "Choose…" });
+    u.filebox = h("div", { class: "filebox" }, u.fname, u.choose);
+    u.unit = h("select", { "aria-label": "Time unit of the file" }, [["s", "seconds"], ["ms", "milliseconds"], ["samples", "samples"]].map(([v, t]) => h("option", { value: v, text: t })));
+    u.rate = h("input", { type: "number", min: "1", step: "any", "aria-label": "Samples a second", title: "Samples in a second" });
+    u.rateBox = h("span", {}, u.rate, " per s");
+    u.offset = h("input", { type: "number", step: "0.01", "aria-label": "Offset in seconds", title: "Seconds added to every time in this file (arrow keys: 0.01 s). A minus moves the lane earlier." });
+    u.col = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of times", title: "Which column holds the times, when the file has several (1 is the first)" });
+    u.unitCol = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of unit numbers" });
+    u.timeCol = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of times" });
+    u.sound = h("select", { "aria-label": "Instrument or drum sound" });
+    u.noteMs = h("input", { type: "number", min: "1", max: "5000", step: "any", "aria-label": "Note length in ms" });
+    u.velocity = h("input", { type: "number", min: "1", max: "127", step: "1", "aria-label": "Loudness from 1 to 127" });
+    u.low = h("input", { type: "number", min: "0", max: "127", step: "1", "aria-label": "Lowest note, a MIDI note number" });
+    u.lowName = h("small", {});
+    u.on = h("input", { type: "checkbox", "aria-label": "This lane sounds" });
+    const lab = (text, ...els) => h("label", {}, text, ...els);
+    u.rowTime = lab("Time unit ", u.unit, u.rateBox);
+    u.rowOffset = lab("Offset (s) ", u.offset);
+    u.rowCol = lab("Time column ", u.col);
+    u.rowCols = lab("Unit column ", u.unitCol, " time column ", u.timeCol);
+    u.rowSound = lab("Sound ", u.sound);
+    u.rowSound.className = "wide";
+    u.rowLen = lab("Note length (ms) ", u.noteMs);
+    u.rowVel = lab("Loudness ", u.velocity);
+    u.rowLow = lab("Lowest note ", u.low, u.lowName);
+    u.rowOn = lab(u.on, " Sound on");
+    u.msgs = h("div", {});
+    u.el = h("div", { class: "card slot", "data-id": String(slot.id) },
+      h("div", { class: "head" }, u.handle, u.name, u.type, u.up, u.down, u.remove), u.rule, u.filebox,
+      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowSound, u.rowLen, u.rowVel, u.rowLow, u.rowOn), u.msgs);
+
+    // --- what a person does
+    u.name.addEventListener("change", () => edit(slot, () => { slot.name = u.name.value; slot.nameEdited = true; }));
+    u.type.addEventListener("change", () => edit(slot, () => { slot.type = u.type.value; Object.assign(slot, soundDefaults(slot.type)); }, { reparse: true, dirty: ["program", "drumNote", "noteMs", "sound"] }));
+    u.up.addEventListener("click", () => edit(slot, () => moveSlot(slot, -1)));
+    u.down.addEventListener("click", () => edit(slot, () => moveSlot(slot, +1)));
+    u.remove.addEventListener("click", () => edit(slot, () => { S.slots = S.slots.filter((s) => s !== slot); u.el.remove(); }));
+    u.choose.addEventListener("click", () => { S.pickTarget = slot.id; $("picker").click(); });
+    u.unit.addEventListener("change", () => edit(slot, () => { slot.unit = u.unit.value; }, { reparse: true }));
+    u.rate.addEventListener("change", () => edit(slot, () => { slot.rate = Number(u.rate.value); }, { reparse: true }));
+    u.col.addEventListener("change", () => edit(slot, () => { slot.col = u.col.value; }, { reparse: true }));
+    u.unitCol.addEventListener("change", () => edit(slot, () => { slot.unitCol = u.unitCol.value; }, { reparse: true }));
+    u.timeCol.addEventListener("change", () => edit(slot, () => { slot.timeCol = u.timeCol.value; }, { reparse: true }));
+    u.sound.addEventListener("change", () => edit(slot, () => { if (slot.type === "drum") slot.drumNote = Number(u.sound.value); else slot.program = Number(u.sound.value); }, { dirty: ["program", "drumNote"] }));
+    u.noteMs.addEventListener("change", () => edit(slot, () => { slot.noteMs = Number(u.noteMs.value); }, { dirty: ["noteMs"] }));
+    u.velocity.addEventListener("change", () => edit(slot, () => { slot.velocity = Number(u.velocity.value); }));
+    u.low.addEventListener("change", () => edit(slot, () => { slot.low = Number(u.low.value); }));
+    u.on.addEventListener("change", () => edit(slot, () => { slot.sound = u.on.checked; }, { dirty: ["sound"] }));
+    let offTimer = 0;
+    const offsetNow = () => { clearTimeout(offTimer); offsetChanged(slot); };
+    u.offset.addEventListener("input", () => { clearTimeout(offTimer); offTimer = setTimeout(offsetNow, 120); });
+    u.offset.addEventListener("change", offsetNow);
+
+    // --- a file dropped on this slot fills it; a slot dragged by its handle moves, above this card or below it, as the line shows
+    // (the half of the card the pointer is over)
+    const below = (e) => { const r = u.el.getBoundingClientRect(); return e.clientY > r.top + r.height / 2; };
+    u.el.addEventListener("dragover", (e) => {
+      if (isFileDrag(e)) { e.preventDefault(); e.stopPropagation(); u.el.classList.add("dropping"); }
+      else if (S.drag && S.drag !== slot) { e.preventDefault(); const b = below(e); u.el.classList.toggle("dropline", !b); u.el.classList.toggle("dropline-below", b); }
+    });
+    u.el.addEventListener("dragleave", () => { u.el.classList.remove("dropping", "dropline", "dropline-below"); });
+    u.el.addEventListener("drop", (e) => {
+      u.el.classList.remove("dropping", "dropline", "dropline-below");
+      if (isFileDrag(e)) { e.preventDefault(); e.stopPropagation(); endFileDrag(); dropped(e.dataTransfer, { into: slot }); }
+      else if (S.drag && S.drag !== slot) { e.preventDefault(); const d = S.drag, b = below(e); S.drag = null; edit(d, () => placeSlotBy(d, slot, b)); }
+    });
+    u.handle.addEventListener("dragstart", (e) => { S.drag = slot; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", "lane " + slot.id); u.el.classList.add("dragging"); });
+    u.handle.addEventListener("dragend", () => { S.drag = null; u.el.classList.remove("dragging"); for (const c of document.querySelectorAll(".dropline, .dropline-below")) c.classList.remove("dropline", "dropline-below"); });
+    return u.el;
+  }
+  const isFileDrag = (e) => !!e.dataTransfer && [...(e.dataTransfer.types || [])].includes("Files");
+
+  function placeSlot(slot, index) {
+    const from = S.slots.indexOf(slot);
+    if (from < 0) return;
+    S.slots.splice(from, 1);
+    S.slots.splice(Math.max(0, Math.min(S.slots.length, index)), 0, slot);
+    renderSlots();
+  }
+  const moveSlot = (slot, d) => placeSlot(slot, S.slots.indexOf(slot) + d);
+  // a slot put just above or just below another
+  function placeSlotBy(slot, target, after) {
+    const rest = S.slots.filter((s) => s !== slot), at = rest.indexOf(target);
+    if (at < 0) return;
+    rest.splice(at + (after ? 1 : 0), 0, slot);
+    S.slots = rest;
+    renderSlots();
+  }
+
+  // The slots' cards in the order of S.slots. Only a card that is not where it belongs is moved; a moved element loses the keyboard
+  // (the ▲ just pressed, a field being typed in), so the element that had it gets it back.
+  function renderSlots() {
+    const box = $("slots"), had = document.activeElement;
+    S.slots.forEach((s, i) => {
+      if (!s.ui) makeSlotEl(s);
+      if (box.children[i] !== s.ui.el) box.insertBefore(s.ui.el, box.children[i] || null);
+    });
+    while (box.children.length > S.slots.length) box.lastElementChild.remove();      // (a removed slot's card)
+    syncAll();
+    if (had && had.isConnected && box.contains(had) && (had !== document.activeElement || had.disabled)) {
+      const card = had.closest(".slot"), other = card && [card.querySelector('button[aria-label="Move this lane up"]'), card.querySelector('button[aria-label="Move this lane down"]')].find((b) => b && b !== had && !b.disabled);
+      (had.disabled ? other : had)?.focus({ preventScroll: true });      // (an arrow that took its lane to the top or bottom is off: the keyboard goes to the other)
+    }
+  }
+
+  function instrumentOptions(slot) {
+    if (slot.type === "drum") return DRUMS.map((n, i) => [35 + i, n]);
+    return S.template ? S.template.soundfont.presets : [[0, "Acoustic Grand Piano"], [117, "Melodic Tom"]];
+  }
+  const setOptions = (sel, entries) => {
+    if (sel.dataset.kind === entries.length + ":" + entries[0][1] + ":" + entries[entries.length - 1][1]) return;
+    sel.dataset.kind = entries.length + ":" + entries[0][1] + ":" + entries[entries.length - 1][1];
+    sel.replaceChildren(...entries.map(([v, t]) => h("option", { value: String(v), text: t })));
+  };
+  const setVal = (el, v) => { const s = String(v); if (el.value !== s && document.activeElement !== el) el.value = s; };
+
+  // Brings a slot's element in line with its state (never while a field is being typed in)
+  function syncSlot(slot) {
+    if (!slot.ui) return;
+    const u = slot.ui, T = TYPES[slot.type], multi = slot.data && slot.data.nCols > 1 && !slot.data.singleRow;
+    setVal(u.name, slot.name); setVal(u.type, slot.type); setVal(u.unit, slot.unit); setVal(u.rate, slot.rate);
+    setVal(u.offset, slot.offset); setVal(u.col, slot.col); setVal(u.unitCol, slot.unitCol); setVal(u.timeCol, slot.timeCol);
+    setOptions(u.sound, instrumentOptions(slot));
+    setVal(u.sound, slot.type === "drum" ? slot.drumNote : slot.program);
+    setVal(u.noteMs, slot.noteMs); setVal(u.velocity, slot.velocity); setVal(u.low, slot.low);
+    u.on.checked = !!slot.sound;
+    u.lowName.textContent = Number.isInteger(slot.low) && slot.low >= 0 && slot.low <= 127 ? ` ${noteName(slot.low)}` : "";
+    u.rule.textContent = T.rule;
+    u.rateBox.style.display = slot.unit === "samples" ? "" : "none";
+    u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
+    u.rowCols.style.display = slot.type === "spikes" ? "" : "none";
+    u.rowLow.style.display = slot.type === "pulse" ? "" : "none";
+    u.rowSound.firstChild.textContent = slot.type === "drum" ? "Drum sound " : "Instrument ";
+    u.el.classList.toggle("has", !!slot.file);
+    u.filebox.classList.toggle("has", !!slot.file);
+    u.fname.textContent = slot.reading ? `Reading ${slot.fileName}…` : slot.file ? slot.fileName : "Drop a file here, or choose one.";
+    u.choose.textContent = slot.file ? "Choose another…" : "Choose…";
+    const msgs = [];
+    if (slot.parseError) msgs.push(h("div", { class: "msg err", text: slot.parseError }));
+    if (slot.problem) msgs.push(h("div", { class: "msg err", text: slot.problem }));
+    if (!slot.parseError && !slot.problem && slot.summary) msgs.push(h("div", { class: "msg ok", text: slot.summary }));
+    for (const w of [...(slot.warnings || []), ...(slot.notes || [])]) msgs.push(h("div", { class: "msg warn", text: w }));
+    u.msgs.replaceChildren(...msgs);
+    u.up.disabled = S.slots.indexOf(slot) === 0;
+    u.down.disabled = S.slots.indexOf(slot) === S.slots.length - 1;
+  }
+  const syncAll = () => { for (const s of S.slots) syncSlot(s); syncVideo(); };
+
+  // edit(slot, fn, { reparse }): what a person's change does: first take what the viewer's Sound settings say into the slots (so that
+  // it is not lost), then the change, then read the file again if it needs that, then build the page again. A slot with no numbers
+  // (no file yet, or one that could not be read) is not in the session: a change to it alone builds nothing, so the viewer, its
+  // marks and its loop stay as they are.
+  function edit(slot, fn, o = {}) {
+    absorbFromViewer();
+    const inSession = !slot || !!slot.data;
+    fn();
+    if (slot) for (const f of o.dirty || []) slot.dirty.add(f);
+    renderSlots();
+    if (o.reparse && slot && S.slots.includes(slot)) { slot.problem = ""; parseSlot(slot); }
+    else if (inSession) scheduleBuild();
+  }
+
+  // ------------------------------------------------------------ files in
+  const isVideo = (f) => (f.type && f.type.startsWith("video/")) || VIDEO_EXT.test(f.name);
+  function endFileDrag() {
+    S.dragDepth = 0;
+    document.body.classList.remove("dragging-files");
+    for (const el of document.querySelectorAll(".dropping")) el.classList.remove("dropping");
+  }
+  // What a drop holds: its files, and the names of any folders (a folder arrives as a File that cannot be read; the page reads
+  // files, and says so, rather than making a lane that cannot be read)
+  function dropped(dt, opts = {}) {
+    const folders = new Set();
+    for (const it of (dt && dt.items) || []) {
+      if (it.kind !== "file" || typeof it.webkitGetAsEntry !== "function") continue;
+      const en = it.webkitGetAsEntry();
+      if (en && en.isDirectory) folders.add(en.name);
+    }
+    const files = [...((dt && dt.files) || [])].filter((f) => !folders.has(f.name));
+    const note = $("dropNote");
+    if (folders.size) {
+      const names = [...folders];
+      note.textContent = `${names.length === 1 ? `"${names[0]}" is a folder` : `${names.length} folders were dropped`}: the page reads files, not folders. Open the folder and drop the files that are in it.`;
+      note.style.display = "";
+      setStatus(note.textContent, "err");
+    } else note.style.display = "none";                // (a drop with no folder in it clears the note)
+    if (files.length) addFiles(files, opts);
+  }
+  // Files dropped or chosen. A video goes to the video slot. The first other file goes into the slot it was dropped on (filling it,
+  // or replacing its file: the slot keeps its kind and its settings); every other file is a new lane, below that slot, or at the
+  // end when they were dropped anywhere else. A new lane's kind is guessed from the file (guessType) and can be changed.
+  async function addFiles(files, { into = null } = {}) {
+    files = files.filter((f) => f && f.name !== undefined);
+    const vids = files.filter(isVideo), rest = files.filter((f) => !isVideo(f));
+    absorbFromViewer();                                         // before any change of the slots
+    if (vids.length > 1) setStatus("There is room for one video: the first one was used.");
+    if (vids.length) await setVideo(vids[0]);
+    let target = into;                                          // the slot the next file goes into: only the first, and only when dropped on a slot
+    let after = into;                                           // a new lane goes below this slot (at the end when it is null)
+    for (const f of rest) {
+      let slot = target;
+      target = null;
+      if (!slot) {
+        slot = newSlot(await guessType(f));
+        S.slots.splice(after ? S.slots.indexOf(after) + 1 : S.slots.length, 0, slot);
+      }
+      after = slot;
+      slot.file = f; slot.fileName = f.name;
+      // (a slot given another file keeps its name, as its numbers, until the new file is read: parseSlot)
+      if (!slot.nameEdited) { if (slot.data) slot.nameFromFile = baseName(f.name); else slot.name = baseName(f.name); }
+      // (a slot given another file keeps the numbers of its last one until the new file is read: a build meanwhile keeps its lane)
+      slot.problem = ""; slot.parseError = ""; slot.warnings = []; slot.summary = "";
+      renderSlots();
+      parseSlot(slot);
+    }
+    renderSlots();
+    if (rest.length === 0) scheduleBuild();
+  }
+
+  // ------------------------------------------------------------ the video
+  const mb = (n) => (n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : (n / 1e6).toFixed(1) + " MB");
+  let mediabunny = null;
+  async function readVideoTrack(file) {
+    try {
+      mediabunny = mediabunny || (await import("./vendor/mediabunny/mediabunny.min.mjs"));
+      const MB = mediabunny, input = new MB.Input({ formats: MB.ALL_FORMATS, source: new MB.BlobSource(file) });
+      try {
+        const track = await input.getPrimaryVideoTrack();
+        if (!track) return null;
+        const stats = await track.computePacketStats(300);
+        return { codec: track.codec || null, fps: stats && stats.averagePacketRate > 0 ? Math.round(stats.averagePacketRate * 1000) / 1000 : null };
+      } finally { input.dispose(); }
+    } catch (e) { return null; }
+  }
+  async function setVideo(file) {
+    clearVideo(false);
+    const v = { file, name: file.name, bytes: file.size, url: URL.createObjectURL(file), offset: 0, duration_s: 0, width: 0, height: 0, fps: null, codec: null, error: "", reading: true };
+    S.video = v; syncVideo();
+    const probe = document.createElement("video");
+    probe.muted = true; probe.preload = "metadata";
+    const meta = new Promise((resolve) => {
+      probe.addEventListener("loadedmetadata", () => resolve(true), { once: true });
+      probe.addEventListener("error", () => resolve(false), { once: true });
+    });
+    probe.src = v.url;
+    const [ok, track] = await Promise.all([meta, readVideoTrack(file)]);
+    if (S.video !== v) return;
+    v.reading = false;
+    if (!ok || !(probe.duration > 0) || !probe.videoWidth) {
+      v.error = `This browser cannot play ${file.name}: it shows video in MP4, M4V or WebM files made with H.264, VP9 or AV1. (The ffmpeg commands in ViSoND/VIDEO_RECIPES.md make such a copy.)`;
+    } else if (!Number.isFinite(probe.duration)) {
+      v.error = `${file.name} does not say how long it is (a WebM written by a screen recorder can be like that), so the page cannot place it in time. An MP4 copy made with ffmpeg says it (ViSoND/VIDEO_RECIPES.md).`;
+    } else { v.duration_s = probe.duration; v.width = probe.videoWidth; v.height = probe.videoHeight; }
+    if (track) { v.codec = track.codec; v.fps = track.fps; }
+    probe.removeAttribute("src"); probe.load();
+    absorbFromViewer();          // (a change made in the viewer's Sound settings while the video was read is kept)
+    syncAll(); scheduleBuild();
+  }
+  // (the old video's address is given up when a viewer without it has opened: the viewer before may still read it, saving a clip)
+  function clearVideo(rebuild = true) {
+    if (S.video) { S.oldVideoUrls.push(S.video.url); S.video = null; }
+    syncVideo();
+    if (rebuild) scheduleBuild();
+  }
+  const videoSpec = () => (S.video && !S.video.error && !S.video.reading
+    ? { url: S.video.url, name: S.video.name, bytes: S.video.bytes, duration_s: S.video.duration_s, width: S.video.width, height: S.video.height,
+        fps: S.video.fps, codec: S.video.codec, offset_s: Number(S.video.offset) || 0 } : null);
+  // The video slot: its elements are made once and brought in line with S.video, as a lane's are (never while one is being typed in)
+  const V = {};
+  function makeVideoEl() {
+    const box = $("videoSlot");
+    V.fname = h("span", { class: "fname" });
+    V.choose = h("button", { type: "button", text: "Choose…" });
+    V.remove = h("button", { type: "button", class: "icon", title: "Remove the video", "aria-label": "Remove the video", text: "×" });
+    V.filebox = h("div", { class: "filebox" }, V.fname, V.choose, V.remove);
+    V.offset = h("input", { type: "number", step: "0.01", "aria-label": "Video offset in seconds",
+      title: "The recording time the video's first frame is at, in seconds (arrow keys: 0.01 s). A minus: the video starts before the recording does." });
+    V.fps = h("input", { type: "number", min: "1", step: "any", placeholder: "?", "aria-label": "Frames a second" });
+    V.grid = h("div", { class: "grid" }, h("label", {}, "Offset (s) ", V.offset), h("label", {}, "Frames a second ", V.fps));
+    V.msgs = h("div", {});
+    box.replaceChildren(V.filebox, V.grid, V.msgs);
+    V.choose.addEventListener("click", () => { S.pickTarget = "video"; $("picker").click(); });
+    V.remove.addEventListener("click", () => { absorbFromViewer(); clearVideo(); });
+    let timer = 0;
+    const apply = () => {
+      clearTimeout(timer);
+      const x = V.offset.value === "" ? 0 : Number(V.offset.value);
+      if (!S.video || !Number.isFinite(x)) return;
+      absorbFromViewer(); S.video.offset = x; videoOffsetChanged(); syncAll();
+    };
+    V.offset.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(apply, 120); });
+    V.offset.addEventListener("change", apply);
+    V.fps.addEventListener("change", () => { if (!S.video) return; absorbFromViewer(); const x = Number(V.fps.value); S.video.fps = x > 0 ? x : null; scheduleBuild(); });
+    box.addEventListener("dragover", (e) => { if (isFileDrag(e)) { e.preventDefault(); e.stopPropagation(); box.classList.add("dropping"); } });
+    box.addEventListener("dragleave", () => box.classList.remove("dropping"));
+    box.addEventListener("drop", (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault(); e.stopPropagation(); endFileDrag();
+      dropped(e.dataTransfer);
+    });
+  }
+  function syncVideo() {
+    if (!V.filebox) makeVideoEl();
+    const v = S.video, busy = (el) => document.activeElement === el;
+    V.fname.textContent = !v ? "Drop a video here, or choose one." : v.reading ? `Reading ${v.name}…` : v.name;
+    V.filebox.classList.toggle("has", !!v);
+    V.choose.textContent = v ? "Choose another…" : "Choose…";
+    V.remove.style.display = v ? "" : "none";
+    V.grid.style.display = v ? "" : "none";
+    if (v && !busy(V.offset)) V.offset.value = String(v.offset);
+    if (v && !busy(V.fps)) V.fps.value = v.fps ? String(v.fps) : "";
+    const lines = [];
+    if (v && v.reading) lines.push(h("div", { class: "msg info", text: "Reading the video…" }));
+    else if (v && v.error) lines.push(h("div", { class: "msg err", text: v.error }));
+    else if (v) {
+      if (v.problem) lines.push(h("div", { class: "msg err", text: v.problem }));
+      lines.push(h("div", { class: "msg ok", text: `${mb(v.bytes)} · ${v.width} × ${v.height} · ${fmt(v.duration_s)} s${v.fps ? ` · ${fmt(v.fps)} frames a second` : ""}${v.codec ? ` · ${v.codec}` : ""}` }));
+      if (!v.fps) lines.push(h("div", { class: "msg warn", text: "The frame rate could not be read. The page shows the right picture anyway; Save clip needs it (type it in the box)." }));
+    }
+    V.msgs.replaceChildren(...lines);
+  }
+  // The video's offset: moved at once in the viewer, and the session's end with it when it moves (the video is the longest thing,
+  // or was): the session is what a fresh build of the slots gives (drop_build.js sessionEnd), without building again.
+  function videoOffsetChanged() {
+    const L = live(), b = S.built;
+    if (L && S.viewerReady && !S.buildTimer && !L.saving && b && b.version === S.viewerVersion && b.player.video) {
+      const end = B.sessionEnd(b.built, { ...b.player.video, offset_s: S.video.offset });
+      if (!(end * B.FS < B.TIME_LIMIT)) { scheduleBuild(); return; }             // (the build says what is wrong with it)
+      L.setVideoOffset(S.video.offset);
+      b.player.video.offset_s = S.video.offset;
+      if (end !== b.meta.t_end) { L.setEnd(end); b.meta.t_end = end; restoreKeep(L, viewerKeep()); }    // (marks and a loop that left or came back)
+    } else scheduleBuild();
+  }
+
+  // ------------------------------------------------------------ building the page
+  function scheduleBuild(ms = 250) {
+    clearTimeout(S.buildTimer);
+    S.buildTimer = setTimeout(() => { S.buildTimer = 0; rebuild(); }, ms);
+  }
+  function laneSpec(s) {
+    const base = { id: s.id, type: s.type, name: s.name, file: s.dataFile || s.fileName, offset: s.offset === "" ? 0 : Number(s.offset), sound: s.sound,
+                   noteMs: Number(s.noteMs), velocity: Number(s.velocity), times: s.data.times };
+    if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote) };
+    if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low) };
+    return { ...base, program: Number(s.program), unitIds: s.data.unitIds, unitIdx: s.data.unitIdx };
+  }
+  const pulseSettings = () => ({ rows: $("rows").value, rateLo: $("rateLo").value, rateHi: $("rateHi").value, maxUnits: gpuMaxUnits() });
+  // The most units the viewer can draw in this browser: it draws the units in view as the rows of one GPU texture (viewer.js
+  // ensureTarget), and a texture is at most MAX_TEXTURE_SIZE high (16,384 on this Mac). Asked once, of a canvas of this page.
+  let maxUnits = null;
+  function gpuMaxUnits() {
+    if (maxUnits !== null) return maxUnits;
+    try {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      maxUnits = gl ? gl.getParameter(gl.MAX_TEXTURE_SIZE) : 65535;
+      const lose = gl && gl.getExtension("WEBGL_lose_context");
+      if (lose) lose.loseContext();
+    } catch (e) { maxUnits = 65535; }
+    return maxUnits;
+  }
+
+  // which units a build shows: the slot and its units' numbers (a hash of them), so the same file read again is the same units
+  function unitsKeyOf(id, ids) {
+    let h = 2166136261;
+    for (const u of ids) { h = Math.imul(h ^ (u & 0xffff), 16777619); h = Math.imul(h ^ ((u / 65536) & 0xffff), 16777619); }
+    return `${id}:${ids.length}:${h >>> 0}`;
+  }
+
+  function rebuild() {
+    const Lsave = live();
+    if (Lsave && Lsave.saving) {         // a clip is being saved from this viewer: building now would take it away; build after
+      setStatus("A clip is being saved: the page is built again when it is done.");
+      scheduleBuild(500);
+      return;
+    }
+    for (const s of S.slots) { s.problem = ""; s.notes = []; }
+    if (S.video) S.video.problem = "";
+    // a slot's numbers count when they are of its kind (a kind just changed is read again first)
+    const ready = S.slots.filter((s) => s.data && !s.parseError && (s.data.kind === "spikes") === (s.type === "spikes"));
+    if (!S.template) { setStatus("Waiting for the scale tables from the server…"); return; }
+    if (!ready.length) {
+      unloadView(); S.built = null;
+      showPlaceholder(DEFAULT_PLACEHOLDER);
+      syncAll(); setStatus(S.slots.some((s) => s.parseError) ? "Nothing to show yet: see the messages on the lanes." : "");
+      return;
+    }
+    let res;
+    try { res = B.buildSession({ title: "ViSoND, your data", lanes: ready.map(laneSpec), video: videoSpec(), settings: pulseSettings(), template: S.template }); }
+    catch (e) {
+      // (buildSession names every problem of a lane or the video; a throw is a fault of the page. No viewer is left showing an
+      // older build than the column: the next change builds again from the slots.)
+      console.error(e);
+      unloadView(); S.built = null;
+      showPlaceholder(`The page could not be built: ${e.message || e}`);
+      syncAll(); setStatus(`Could not build the page (${e.message || e}).`, "err");
+      return;
+    }
+    for (const p of res.problems) {
+      if (p.id === "video") { if (S.video) S.video.problem = p.text; continue; }
+      const s = slotById(p.id); if (s) s.problem = p.text;
+    }
+    if (!res.ok) {
+      unloadView(); S.built = null;
+      showPlaceholder("None of the lanes could be made: see the messages on the lanes on the left.");
+      syncAll(); setStatus("Nothing to show: see the messages on the lanes.", "err");
+      return;
+    }
+    const prev = S.built || S.parked;
+    S.parked = null;
+    res.version = ++S.version;
+    res.laneNames = laneNamesOf(res);
+    for (const x of S.slots) x.dirty.clear();          // (the build has the column's values: the viewer will show them)
+    // the units' identity (carriedHash): the spikes slot and the numbers of the units it shows
+    const sp = res.built.find((l) => l.type === "spikes");
+    res.unitsKey = sp ? unitsKeyOf(sp.id, sp.unitIdsKept || sp.unitIds) : null;
+    for (const l of res.info.lanes) {
+      const s = slotById(l.id);
+      if (!s) continue;
+      s.summary = summaryOf(l, s);
+      if (l.unitsWithoutPercentiles)
+        s.notes.push(`${num(l.unitsWithoutPercentiles)} of these units ${l.unitsWithoutPercentiles === 1 ? "has" : "have"} the same 5th and 95th percentile firing rate in 1 s bins (both are 0 for a unit that fires in fewer than 1 second in 20), so no unit is colored on its own scale: the picture uses the plain firing rate colors.`);
+    }
+    const hash = carriedHash(prev, res), keep = viewerKeep();        // (read from the viewer before it is replaced)
+    S.built = res;
+    const sets = (window.__DROP && window.__DROP.sets) || {};
+    sets[res.version] = res.files;
+    for (const k of Object.keys(sets)) if (+k < res.version - 2) delete sets[k];         // (a viewer is given its build's files by number: drop_shim.js)
+    window.__DROP = { sets, drums: DRUMS, version: res.version };
+    updateRangeNote(res);
+    syncAll();
+    loadView(hash, keep);
+  }
+  function summaryOf(l, s) {
+    const d = s.data;
+    const span = `${fmt(d.first + l.offset)} to ${fmt(d.last + l.offset)} s`;
+    if (l.type === "spikes") return `${num(l.events)} spikes of ${num(l.units)} units · ${span}${l.beforeZero ? ` · ${num(l.beforeZero)} before time 0 left out` : ""}`;
+    const left = l.beforeZero ? ` · ${num(l.beforeZero)} before time 0 left out` : "";
+    return l.type === "pulse" ? `${num(l.events)} events, ${num(l.notes)} notes · ${span}${left}` : `${num(l.events)} events · ${span}${left}`;
+  }
+  function updateRangeNote(res) {
+    const p = res.info.pulse, note = $("rangeNote");
+    $("rateLo").placeholder = p ? `auto (${fmt(p.lo)})` : "auto";
+    $("rateHi").placeholder = p ? `auto (${fmt(p.hi)})` : "auto";
+    note.textContent = p
+      ? `Rows in use: ${p.rows}, from ${fmt(p.lo)} Hz (lowest row) to ${fmt(p.hi)} Hz (highest), the same in every pulse interval lane, so a row is the same rate in every lane (and the same pitch, in lanes with the same lowest note). ${p.widened ? "Every gap was the same, so the range was opened to half and twice that rate. " : ""}A rate outside the range goes in the lowest or highest row.`
+      : "All pulse interval lanes share these rows, so a row is the same rate in every lane (and the same pitch, in lanes with the same lowest note). Left empty, the range is the lowest to the highest rate in all of them.";
+  }
+
+  // An offset: the lane's times change where they are, and the session's end with them when it moves (the lane is the last thing
+  // in it, or becomes it), so that the session is what a fresh build of the slots gives; unless that changes which events are
+  // shown (some cross time 0): then the page is built again.
+  function offsetChanged(slot) {
+    const raw = slot.ui.offset.value, x = raw === "" ? 0 : Number(raw);
+    slot.ui.offset.classList.toggle("field-invalid", !Number.isFinite(x));
+    if (!Number.isFinite(x)) return;
+    absorbFromViewer();
+    slot.offset = x;
+    if (!tryLive(slot)) scheduleBuild();
+    syncAll();
+  }
+  function tryLive(slot) {
+    const L = live(), b = S.built;
+    if (!L || !b || !S.viewerReady || b.version !== S.viewerVersion || !slot.data || S.buildTimer || L.saving) return false;     // (a viewer still loading will not have this change; one saving a clip waits)
+    const bl = b.built.find((l) => l.id === slot.id);
+    if (!bl || bl.type === "spikes") return false;
+    const { i0, t } = B.laneEvents(slot.data.times, slot.offset, bl.type);
+    if (i0 !== bl.i0 || t.length !== bl.t.length) return false;
+    const end = B.sessionEnd(b.built.map((l) => (l === bl ? { ...l, t } : l)), b.player.video);
+    if (!(t[t.length - 1] * B.FS < B.TIME_LIMIT)) return false;                     // (the build says what is wrong with it)
+    const old = bl.t;
+    bl.t = t; bl.offset = slot.offset;
+    const hr = b.player.raster === false ? B.hiddenRows(b.built) : null;
+    try {
+      L.setLane(bl.key, t, hr && { ticks: hr.ticks, rows: hr.rows }, slot.offset);
+      if (end !== b.meta.t_end) { L.setEnd(end); b.meta.t_end = end; restoreKeep(L, viewerKeep()); }
+    } catch (e) { bl.t = old; return false; }
+    const info = b.info.lanes.find((l) => l.id === slot.id);
+    if (info) { info.offset = slot.offset; slot.summary = summaryOf(info, slot); }
+    syncSlot(slot);
+    return true;
+  }
+
+  // ------------------------------------------------------------ the page's own wiring
+  function wire() {
+    for (const b of document.querySelectorAll("#adders button")) b.addEventListener("click", () => {
+      absorbFromViewer();
+      const s = newSlot(b.dataset.add);
+      S.slots.push(s); renderSlots();
+    });   // (an empty slot builds nothing, so the page stays as it is)
+    $("chooseAll").addEventListener("click", () => { S.pickTarget = null; $("picker").click(); });
+    $("picker").addEventListener("change", (e) => {
+      const files = [...e.target.files], target = S.pickTarget;
+      e.target.value = "";
+      if (target === "video") { absorbFromViewer(); const v = files.find((f) => (f.type || "").startsWith("video/") || VIDEO_EXT.test(f.name)) || files[0]; if (v) setVideo(v).then(() => {}); return; }
+      const slot = typeof target === "number" ? slotById(target) : null;
+      addFiles(files, slot ? { into: slot } : {});
+    });
+    for (const id of ["rows", "rateLo", "rateHi"]) $(id).addEventListener("change", () => { absorbFromViewer(); scheduleBuild(); });
+    // Files dropped anywhere: onto the column background they make new lanes; onto the viewer, the overlay takes them. The overlay
+    // is shown while a file drag is over the page (dragDepth counts the elements it has entered and not left); a drop on a slot or
+    // the video box ends the drag there (endFileDrag), and so does any mouse move (the browser sends none during a drag), so that a
+    // drag that left the window can never leave the overlay over the viewer.
+    window.addEventListener("dragenter", (e) => { if (isFileDrag(e)) { S.dragDepth++; document.body.classList.add("dragging-files"); } });
+    window.addEventListener("dragleave", (e) => { if (isFileDrag(e) && --S.dragDepth <= 0) endFileDrag(); });
+    window.addEventListener("dragover", (e) => { if (isFileDrag(e)) e.preventDefault(); });
+    window.addEventListener("drop", (e) => {
+      if (!isFileDrag(e)) return;
+      e.preventDefault(); endFileDrag();
+      dropped(e.dataTransfer);
+    });
+    window.addEventListener("mousemove", () => { if (document.body.classList.contains("dragging-files")) endFileDrag(); });
+    // A drag that comes in straight over the viewer is seen only by the viewer's document: drop_shim.js tells this page (the overlay
+    // then covers the viewer and takes the drop), and hands over a drop that lands on the viewer itself.
+    window.__dropHooks = {
+      fileDragOverViewer() { document.body.classList.add("dragging-files"); },
+      filesDropped(dt) { endFileDrag(); dropped(dt); },
+      // the viewer's document was reloaded by itself (not by this page): it holds its build's files as they were built, not the
+      // lanes moved since, so the page builds again
+      viewerReloaded(build, hash) {
+        if (String(build) !== String(S.viewerVersion)) return;
+        if (typeof hash === "string" && hash) S.loadHash = hash;      // (the viewer's own address: the view and settings it had)
+        S.viewerReady = false; scheduleBuild(0);
+      },
+    };
+    $("dropAll").addEventListener("dragover", () => $("dropAll").classList.add("dropping"));
+    $("dropAll").addEventListener("dragleave", () => $("dropAll").classList.remove("dropping"));
+    // a slot dragged over the gaps between slots and below them
+    for (const id of ["slots", "adders", "dropAll"]) {
+      $(id).addEventListener("dragover", (e) => { if (S.drag) e.preventDefault(); });
+      $(id).addEventListener("drop", (e) => { if (S.drag && !isFileDrag(e) && e.target.closest(".slot") === null) { e.preventDefault(); const d = S.drag; S.drag = null; edit(d, () => placeSlot(d, S.slots.length)); } });
+    }
+    syncVideo();
+  }
+
+  async function start() {
+    wire();
+    try {
+      const r = await fetch("drop_template.json");
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      S.template = await r.json();
+    } catch (e) {
+      setStatus(`The page could not load its scale tables (${e.message}). Is tools/serve_drop.py running?`, "err");
+      showPlaceholder("This page needs ViSoND/tools/serve_drop.py running on this Mac (see its first lines).");
+      return;
+    }
+    showPlaceholder(DEFAULT_PLACEHOLDER);
+    syncAll();
+    if (S.slots.length || S.video) scheduleBuild(0);
+  }
+
+  // Resolves when nothing is being read or built and the viewer, if there is one, has opened (the self-test waits on this)
+  function whenIdle(timeoutMs = 120000) {
+    return new Promise((resolve, reject) => {
+      const t0 = performance.now();
+      const iv = setInterval(() => {
+        const L = liveOf();
+        const settled = !S.busy && !S.buildTimer && !(S.video && S.video.reading) && (S.built ? (S.viewerReady || (L && L.error)) : true);
+        if (settled) { clearInterval(iv); resolve(); }
+        else if (performance.now() - t0 > timeoutMs) { clearInterval(iv); reject(new Error("the page did not settle")); }
+      }, 40);
+    });
+  }
+
+  start();
+  return { S, DRUMS, view, addFiles, newSlot, renderSlots, rebuild, scheduleBuild, whenIdle, parseSlot, setVideo, clearVideo, tryLive, slotById, live,
+           setQuery: (q) => { S.query = q; }, absorbFromViewer, syncAll, laneSpec, makeSlotEl, TYPES };
+})();
