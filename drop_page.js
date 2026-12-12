@@ -615,7 +615,7 @@ const DropPage = (() => {
     else if (v) {
       if (v.problem) lines.push(h("div", { class: "msg err", text: v.problem }));
       lines.push(h("div", { class: "msg ok", text: `${mb(v.bytes)} · ${v.width} × ${v.height} · ${fmt(v.duration_s)} s${v.fps ? ` · ${fmt(v.fps)} frames a second` : ""}${v.codec ? ` · ${v.codec}` : ""}` }));
-      if (!v.fps) lines.push(h("div", { class: "msg warn", text: "The frame rate could not be read. The page shows the right picture anyway; Save clip needs it (type it in the box)." }));
+      if (!v.fps) lines.push(h("div", { class: "msg warn", text: "The frame rate could not be read. The page shows the right picture anyway; the Save menu's video files need it (type it in the box)." }));
     }
     V.msgs.replaceChildren(...lines);
   }

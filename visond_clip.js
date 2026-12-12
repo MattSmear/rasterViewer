@@ -1,9 +1,10 @@
-// browser_visond: save the loop as a video clip (Matt, 2026-12-08): the picture, and the notes' sound.
+// browser_visond: the Save menu (Matt, 2026-12-12; first, 2026-12-08, as Save clip): save the loop as a video clip with the
+// notes' sound, or the video alone, or the sound alone (a WAV file), or the notes as a MIDI file; any of them, ticked in the menu.
 //
 // What is saved: the plot area as on screen (video, lanes and their names, units, axes, color bar, the line), without
 // the menu bar, the panels, the status line, readouts or the loop's own lines, at the screen's pixels (trimmed to even
 // numbers, as H.264 needs). 30 frames a second; frame k stands for recording time a + k x speed / 30 in the loop
-// [a, b), so the clip is (b - a) / speed long, at most 60 s. The sound is one pass of the loop as Play sounds it: the
+// [a, b), so the clip is (b - a) / speed long, at most 300 s (Matt, 2026-12-12: "expand the max length of a Visond save to 5 min"; it was 60 s). The sound is one pass of the loop as Play sounds it: the
 // notes, instruments, volumes and limiter of Sound settings, and the recording's own sound only when Song is checked.
 //
 // How: each frame is drawn by the page's own drawing (visond_player.js pose: the picture holds still or scrolls as
@@ -22,7 +23,7 @@
 "use strict";
 
 const Clip = (() => {
-  const FPS = 30, MAX_S = 60, SOUND_BITRATE = 192000;
+  const FPS = 30, MAX_S = 300, MAX_MIDI_S = 4 * 3600, SOUND_BITRATE = 192000;
   const LIB = "./vendor/mediabunny/mediabunny.min.mjs";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let busy = false, button = null, cover = null, library = null;
@@ -38,7 +39,9 @@ const Clip = (() => {
   // The session's short name, from its title: "browser_visond, Niell lab: blinks and gaze shifts" is niell_lab.
   const sessionName = () => String(VISOND.title || "").replace(/^browser_visond,\s*/i, "").split(":")[0].toLowerCase()
     .replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "clip";
-  const fileName = (a, b, speed) => `${sessionName()}_${a.toFixed(3)}-${b.toFixed(3)}s_x${+speed.toFixed(3)}.mp4`;
+  // each thing the menu saves has its own ending: the ViSoND clip (video and sound), the video alone, the sound, the MIDI file
+  const ENDING = { mp4: ".mp4", video: "_video.mp4", sound: "_sound.wav", midi: ".mid" };
+  const fileName = (a, b, speed, kind = "mp4") => `${sessionName()}_${a.toFixed(3)}-${b.toFixed(3)}s_x${+speed.toFixed(3)}${ENDING[kind]}`;
 
   // ------------------------------------------------------------ one frame
   // Where the video's picture sits in its panel: the video element's own fit (object-fit: contain), in screen pixels.
@@ -180,12 +183,14 @@ const Clip = (() => {
   // what its audio track was made from ({ rate, channels, notes, codec }), or null when this browser cannot make one. A reason
   // the clip cannot be made is an Error that says so. The view, the loop and the settings are as before when it
   // returns; Play has stopped. look(k, t, canvas, video's place), if given, sees each frame before it is encoded.
-  async function make(look = null) {
+  // opts.sound: false makes the video alone (no sound is rendered, no sound track); opts.keepSound renders the sound even where
+  // this browser cannot put it in the file (it is then in `rendered`, and `sound` stays null), for a WAV file made at the same time.
+  async function make(look = null, opts = {}) {
     if (busy) throw new Error("a clip is being saved");
     const lp = Sonify.loop;
-    if (!lp) throw new Error("make a loop first (Shift + drag): Save clip saves the loop");
-    const speed = Sonify.speed, P = plan(lp.a, lp.b, speed);
-    if (P.n > MAX_S * FPS) throw new Error(`a clip is at most ${MAX_S} s long: this loop at this speed would be ${P.seconds.toFixed(P.seconds < 61 ? 2 : 1)} s`);
+    if (!lp) throw new Error("make a loop first (Shift + drag): the Save menu saves the loop");
+    const speed = Sonify.speed, P = plan(lp.a, lp.b, speed), withSound = opts.sound !== false;
+    if (P.n > MAX_S * FPS) throw new Error(`a clip is at most ${MAX_S} s long: this loop at this speed would be ${P.seconds.toFixed(P.seconds < MAX_S + 1 ? 2 : 1)} s`);
     if (typeof VideoEncoder === "undefined") throw new Error("this browser cannot encode video");
     busy = true;
     holdSize(true);                  // before Play stops: its button's new word can move the menu bar
@@ -204,11 +209,12 @@ const Clip = (() => {
       if (!(await MB.canEncodeVideo("avc", { width: W, height: H, quality: MB.QUALITY_VERY_HIGH, frameRate: FPS })))
         throw new Error(`this browser cannot encode H.264 video at ${W} × ${H}`);
       // the sound first: one pass of the loop as Play sounds it, as long as the picture
-      let sound = null;
-      const codec = await soundCodec(MB);
-      if (codec) {
+      let sound = null, rendered = null;
+      const codec = withSound ? await soundCodec(MB) : null;
+      if (withSound && (codec || opts.keepSound)) {
         Sonify.say("saving a clip: making its sound…", 3600000);
-        sound = { ...(await Sonify.renderSound(lp.a, lp.b, speed, P.seconds)), codec };
+        rendered = await Sonify.renderSound(lp.a, lp.b, speed, P.seconds);
+        if (codec) sound = { ...rendered, codec };
         Sonify.say(`saving a clip of ${P.n} frames…`, 3600000);
       }
       const file = await writer(MB, W, H, sound), { canvas, g } = file;
@@ -230,12 +236,13 @@ const Clip = (() => {
         await file.add(k);
         k++;
         await file.addSound(k / FPS);
+        if (k % 60 === 0) Sonify.say(`saving a clip: ${Math.round(100 * k / P.n)}% (${k} of ${P.n} frames)…`, 3600000);
       }
       if (k !== P.n) throw new Error(`${k} frames were drawn, ${P.n} were wanted`);
       await file.addSound(Infinity);
       await output.finalize();
       done = true;
-      return { buffer: output.target.buffer, name: fileName(lp.a, lp.b, speed), frames: k, seconds: k / FPS, width: W, height: H, sound };
+      return { buffer: output.target.buffer, name: fileName(lp.a, lp.b, speed, withSound ? "mp4" : "video"), frames: k, seconds: k / FPS, width: W, height: H, sound, rendered, withSound };
     } finally {
       try {
         if (output && !done) await output.cancel().catch(() => {});
@@ -252,37 +259,208 @@ const Clip = (() => {
     }
   }
 
-  function download(buffer, name) {
-    const url = URL.createObjectURL(new Blob([buffer], { type: "video/mp4" })), a = document.createElement("a");
+  // The sound alone, in memory, for the Sound only box: { channels, rate, notes, song, name, seconds }, the sound a clip would
+  // hold (renderSound), under the same rules (a loop, at most MAX_S s). Play has stopped and the page takes no clicks meanwhile.
+  async function makeSound() {
+    if (busy) throw new Error("a clip is being saved");
+    const lp = Sonify.loop;
+    if (!lp) throw new Error("make a loop first (Shift + drag): the Save menu saves the loop");
+    const speed = Sonify.speed, P = plan(lp.a, lp.b, speed);
+    if (P.n > MAX_S * FPS) throw new Error(`a clip is at most ${MAX_S} s long: this loop at this speed would be ${P.seconds.toFixed(P.seconds < MAX_S + 1 ? 2 : 1)} s`);
+    busy = true;
+    Sonify.setSaving(true);
+    block(true);
+    Sonify.say("saving the sound: making it…", 3600000);
+    try {
+      const s = await Sonify.renderSound(lp.a, lp.b, speed, P.seconds);
+      return { ...s, name: fileName(lp.a, lp.b, speed, "sound"), seconds: P.seconds };
+    } finally { block(false); Sonify.setSaving(false); busy = false; Sonify.say("", 0); }
+  }
+  // The notes of the loop as a MIDI file, for the MIDI file box: { bytes, name, notes, tracks, seconds, skipped }. The notes are the
+  // ones the sound is made of (Sonify.midiOf), at the Speed chosen, one track for each instrument with notes. Nothing is
+  // drawn or played, so it needs no cover; it has no 300 s limit (a MIDI file of the notes is small), only MAX_MIDI_S.
+  function makeMidi() {
+    const lp = Sonify.loop;
+    if (!lp) throw new Error("make a loop first (Shift + drag): the Save menu saves the loop");
+    const speed = Sonify.speed, seconds = (lp.b - lp.a) / speed;
+    if (seconds > MAX_MIDI_S) throw new Error(`a MIDI file is at most ${MAX_MIDI_S / 3600} hours long: this loop at this speed would be ${(seconds / 3600).toFixed(1)}`);
+    const m = Sonify.midiOf(lp.a, lp.b, speed, seconds);
+    if (!m.notes.length) throw new Error("no note is sounded in this loop with these settings, so there is no MIDI file");
+    const f = SaveFiles.midi({ name: `${sessionName()} ${lp.a.toFixed(3)}-${lp.b.toFixed(3)} s at ${+speed.toFixed(3)} x real time`,
+      text: `browser_visond: recording time ${lp.a.toFixed(3)} to ${lp.b.toFixed(3)} s, played ${+speed.toFixed(3)} x real time, as the page sounds it; 1920 ticks a second`,
+      channels: m.channels, notes: m.notes });
+    return { bytes: f.bytes, name: fileName(lp.a, lp.b, speed, "midi"), notes: f.notes, tracks: f.tracks - 1, seconds, skipped: m.skipped };
+  }
+  // The file of a clip without its sound track, made from the file itself: the picture's packets are copied, not encoded again.
+  async function withoutSound(buffer) {
+    const MB = await lib();
+    const input = new MB.Input({ formats: MB.ALL_FORMATS, source: new MB.BufferSource(buffer) });
+    const output = new MB.Output({ format: new MB.Mp4OutputFormat(), target: new MB.BufferTarget() });
+    try {
+      const conversion = await MB.Conversion.init({ input, output, audio: { discard: true } });
+      await conversion.execute();
+      return output.target.buffer;
+    } finally { input.dispose(); }
+  }
+
+  const MIME = { mp4: "video/mp4", video: "video/mp4", sound: "audio/wav", midi: "audio/midi" };
+  function download(data, name, kind = "mp4") {
+    const url = URL.createObjectURL(new Blob([data], { type: MIME[kind] })), a = document.createElement("a");
     a.href = url; a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
-  async function save() {
-    if (busy) return;
-    try {
-      const c = await make();
-      download(c.buffer, c.name);
-      const heard = !c.sound ? "" : c.sound.song ? ", with sound, the recording's own included" : ", with sound";
-      const left = c.sound ? "" : "; no sound: this browser cannot make AAC or Opus sound";
-      Sonify.say(`clip saved to the browser's downloads: ${c.name} (${c.seconds.toFixed(1)} s, ${c.width} × ${c.height}${heard})${left}`, 10000);
-    } catch (err) {
-      console.error("clip:", err);
-      Sonify.say(`clip not saved: ${err.message}`, 10000);
+  // What the status line says of each thing saved (the ViSoND clip's words are the ones Save clip had).
+  const bytesText = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} kB`);
+  // Saves what is ticked: `want` is { vis, video, sound, midi }. The picture is drawn once for the ViSoND clip and the video
+  // alone, the sound rendered once for the clip and the sound file; each thing that cannot be made says why and the others
+  // are still saved. Returns what was saved ([name, kind]) and what was not ([kind, reason]).
+  let lastSave = Promise.resolve({ saved: [], failed: [] });        // the last saving, for a test to wait for
+  function saveWays(want = { vis: true }) { return (lastSave = saveNow(want)); }
+  async function saveNow(want) {
+    if (busy) return { saved: [], failed: [] };
+    const saved = [], failed = [], said = [];
+    const fail = (kind, err) => { console.error("save:", kind, err); failed.push([kind, err.message]); };
+    if (want.midi) {
+      try {
+        const m = makeMidi();
+        download(m.bytes, m.name, "midi"); saved.push([m.name, "midi"]);
+        const left = [m.skipped.notes ? `${m.skipped.notes} drum-sample notes left out (a sample is not a MIDI note)` : "",
+                      m.skipped.sources ? "the rotating waves' own sound is not in it" : "", m.skipped.song ? "the recording's own sound is not in it" : ""].filter(Boolean);
+        said.push(`MIDI file ${m.name} (${m.notes.toLocaleString("en-US")} notes on ${m.tracks} track${m.tracks === 1 ? "" : "s"}, ${m.seconds.toFixed(1)} s, ${bytesText(m.bytes.length)}${left.length ? "; " + left.join("; ") : ""})`);
+      } catch (err) { fail("midi", err); }
     }
+    const picture = want.vis || want.video, soundRender = want.vis || want.sound;
+    let c = null;
+    if (picture) {
+      try { c = await make(null, { sound: soundRender, keepSound: want.sound }); } catch (err) { if (want.vis) fail("vis", err); if (want.video) fail("video", err); }
+    }
+    if (c) {
+      if (want.vis) {
+        download(c.buffer, c.name, "mp4"); saved.push([c.name, "mp4"]);
+        const heard = !c.sound ? "" : c.sound.song ? ", with sound, the recording's own included" : ", with sound";
+        const left = c.sound ? "" : "; no sound: this browser cannot make AAC or Opus sound";
+        said.push(`${c.name} (${c.seconds.toFixed(1)} s, ${c.width} × ${c.height}${heard}, ${bytesText(c.buffer.byteLength)})${left}`);
+      }
+      if (want.video) {
+        try {
+          const alone = c.sound ? await withoutSound(c.buffer) : c.buffer;
+          const name = fileName(Sonify.loop.a, Sonify.loop.b, Sonify.speed, "video");
+          download(alone, name, "video"); saved.push([name, "video"]);
+          said.push(`${name} (the picture alone, ${c.seconds.toFixed(1)} s, ${bytesText(alone.byteLength)})`);
+        } catch (err) { fail("video", err); }
+      }
+    }
+    if (want.sound) {
+      try {
+        const s = (c && c.rendered) || (picture && !c ? null : await makeSound());
+        if (!s) throw new Error("the picture could not be made, and the sound is made with it");
+        const lp = Sonify.loop, name = fileName(lp.a, lp.b, Sonify.speed, "sound"), wavBytes = SaveFiles.wav(s.channels, s.rate);
+        download(wavBytes, name, "sound"); saved.push([name, "sound"]);
+        said.push(`${name} (the sound alone, WAV, ${s.rate / 1000} kHz stereo, ${(s.channels[0].length / s.rate).toFixed(1)} s, ${bytesText(wavBytes.length)}${s.song ? ", the recording's own included" : ""})`);
+      } catch (err) { fail("sound", err); }
+    }
+    const lead = saved.length === 1 && saved[0][1] === "mp4" ? "clip saved to the browser's downloads: " : "saved to the browser's downloads: ";
+    const bad = failed.length ? `${saved.length ? " · " : ""}not saved: ${failed.map(([k, why]) => `${{ vis: "the ViSoND clip", video: "the video", sound: "the sound", midi: "the MIDI file" }[k]} (${why})`).join("; ")}` : "";
+    Sonify.say((saved.length ? lead + said.join(" · ") : "") + (saved.length ? bad : (failed.length ? "nothing saved: " + bad : "")), 12000);
+    return { saved, failed };
+  }
+
+  // ------------------------------------------------------------ the Save menu
+  // Opens at the upper left of the window, under the menu bar (Matt, 2026-12-12: "When clicked it opens in the upperleft corner of
+  // the window"), with a box for each thing it saves, and Save.
+  const WAYS = [["vis", "ViSoND (video + sound)", "The loop as a video file with the sound Play makes, at the Speed chosen (MP4)."],
+                ["video", "Video only", "The same picture, without the sound (MP4)."],
+                ["sound", "Sound only", "The sound alone, as a WAV file (16 bits, 48 kHz, stereo)."],
+                ["midi", "MIDI file", "The notes as a MIDI file, one track for each instrument, at the Speed chosen."]];
+  const choose = { vis: true, video: false, sound: false, midi: false };       // what is ticked (it opens on the clip Save clip made)
+  let menu = null, menuNote = null, menuGo = null;
+  const speedWords = () => { const s = document.querySelector('#bar [data-key="speed"]'); return s && s.selectedOptions[0] ? s.selectedOptions[0].textContent : `${+Sonify.speed.toFixed(3)} × real time`; };
+  function refreshMenu() {
+    if (!menu) return;
+    const lp = Sonify.loop, speed = Sonify.speed, s = lp ? (lp.b - lp.a) / speed : 0;
+    const canVideo = typeof VideoEncoder !== "undefined";
+    for (const [key] of WAYS) {
+      const el = menu.querySelector(`[data-way="${key}"]`);
+      el.checked = !!choose[key];
+      const off = (key === "vis" || key === "video") && !canVideo;
+      el.disabled = off;
+      el.parentElement.title = (off ? "This browser cannot encode video. " : "") + WAYS.find((w) => w[0] === key)[2];
+      el.parentElement.style.opacity = off ? "0.5" : "";
+    }
+    const tooLong = lp && s > MAX_S, pictureTicked = choose.vis || choose.video || choose.sound;
+    menuNote.textContent = !lp ? "Shift + drag across the lanes to choose the loop to save."
+      : `Loop ${lp.a.toFixed(3)} to ${lp.b.toFixed(3)} s at ${speedWords()}: ${s.toFixed(1)} s long.` +
+        (tooLong && pictureTicked ? ` Video and sound are at most ${MAX_S} s: shorten the loop or raise the Speed.` : "") +
+        (WAYS.filter(([k]) => choose[k]).length > 1 ? " Several files: the browser may ask once to allow several downloads; choose Allow." : "");
+    menuNote.style.color = !lp || (tooLong && pictureTicked) ? "#b45309" : "";
+    menuGo.disabled = busy;
+  }
+  function closeMenu() {
+    if (!menu || menu.style.display === "none") return;
+    menu.style.display = "none";
+    window.removeEventListener("keydown", menuKey, true);
+  }
+  function menuKey(e) { if (e.key === "Escape" && !busy) { e.stopPropagation(); closeMenu(); } }
+  function openMenu() {
+    if (!menu) buildMenu();
+    refreshMenu();
+    menu.style.display = "block";
+    window.addEventListener("keydown", menuKey, true);
+  }
+  function buildMenu() {
+    const style = document.createElement("style");
+    style.textContent = "#vsavemenu{position:fixed;left:8px;top:calc(var(--barh,44px) + 8px);width:292px;z-index:50;background:#fff;color:var(--ink,#111827);" +
+      "border:1px solid var(--line,#d1d5db);border-radius:8px;box-shadow:0 4px 18px rgba(0,0,0,.18);padding:10px 14px 12px;font-size:13px;display:none}" +
+      "#vsavemenu .vshead{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}" +
+      "#vsavemenu label{display:flex;align-items:center;gap:8px;margin:5px 0;cursor:pointer}#vsavemenu .vsnote{margin:8px 0 8px;line-height:1.35;color:var(--ink2,#4b5563)}" +
+      "#vsavemenu .vsclose{border:none;background:none;font-size:20px;line-height:1;cursor:pointer;padding:0 2px;color:inherit}";
+    document.head.appendChild(style);
+    menu = document.createElement("div");
+    menu.id = "vsavemenu"; menu.setAttribute("role", "dialog"); menu.setAttribute("aria-label", "Save menu");
+    const head = document.createElement("div"); head.className = "vshead";
+    const title = document.createElement("b"); title.textContent = "Save the loop";
+    const x = document.createElement("button"); x.className = "vsclose"; x.type = "button"; x.textContent = "×"; x.setAttribute("aria-label", "Close the Save menu");
+    x.addEventListener("click", closeMenu);
+    head.append(title, x); menu.appendChild(head);
+    for (const [key, text] of WAYS) {
+      const label = document.createElement("label"), box = document.createElement("input");
+      box.type = "checkbox"; box.dataset.way = key; box.checked = !!choose[key];
+      box.addEventListener("change", () => { choose[key] = box.checked; refreshMenu(); scheduleHash(); });
+      label.append(box, document.createTextNode(text)); menu.appendChild(label);
+    }
+    menuNote = document.createElement("div"); menuNote.className = "vsnote"; menu.appendChild(menuNote);
+    menuGo = document.createElement("button"); menuGo.type = "button"; menuGo.className = "vsgo"; menuGo.textContent = "Save";
+    menuGo.addEventListener("click", () => {
+      if (busy) return;
+      if (!WAYS.some(([k]) => choose[k])) { Sonify.say("the Save menu: tick what to save", 6000); return; }
+      closeMenu(); saveWays({ ...choose });
+    });
+    menu.appendChild(menuGo);
+    document.body.appendChild(menu);
+  }
+  const toggleMenu = () => (menu && menu.style.display === "block" ? closeMenu() : openMenu());
+  // what is ticked is in the address (vsaveOn: ViSoND, Video, Sound, MIDI)
+  const ORDER = WAYS.map((w) => w[0]);
+  function toHash(p) { p.set("vsaveOn", ORDER.map((k) => +choose[k]).join("")); }
+  function fromHash(p) {
+    const on = p.get("vsaveOn") || "";
+    if (/^[01]{4}$/.test(on)) ORDER.forEach((k, i) => { choose[k] = on[i] === "1"; });
   }
 
   function setup() {
     const play = document.getElementById("sonify");
     if (!play || button) return;
     button = document.createElement("button");
-    button.id = "vclip"; button.textContent = "Save clip";
-    button.title = `Save the loop (Shift + drag) as a video file: the plot as Play shows it, with the sound Play makes, at the Speed chosen. At most ${MAX_S} s.`;
+    button.id = "vclip"; button.textContent = "Save menu";
+    button.title = `Open the Save menu: the loop (Shift + drag) as video with sound, video only, sound only or a MIDI file, at the Speed chosen. Video and sound at most ${MAX_S} s.`;
     // in a narrow window (a phone) it is behind View, so that layout is as before; a page of lanes only has no View
     // button there (visond_mode.js applyLanesOnly), so there it stays in the bar
     button.className = VISOND.raster === false ? "" : "vmore";
-    button.addEventListener("click", () => { button.blur(); save(); });
+    button.addEventListener("click", () => { button.blur(); toggleMenu(); });
     play.after(button);
+    fromHash(new URLSearchParams(location.hash.slice(1)));
+    Sonify.addSource({ reset() {}, schedule() {}, end() {}, toHash });
   }
 
   // ------------------------------------------------------------ self-test (?cliptest=1, ?cliptest=coded)
@@ -419,7 +597,7 @@ const Clip = (() => {
       {
         const view = document.getElementById("vviewbtn"), seen = (el) => !!el && el.isConnected && getComputedStyle(el).display !== "none";
         const afterPlay = !!button && button.isConnected && !!button.previousElementSibling && button.previousElementSibling.id === "sonify";
-        check("the Save clip button is next to Play and can be reached: shown, or behind View with the View button shown",
+        check("the Save menu button is next to Play and can be reached: shown, or behind View with the View button shown",
               afterPlay && (seen(button) || (button.classList.contains("vmore") && seen(view))),
               { width: window.innerWidth, nextToPlay: afterPlay, button: seen(button), view: seen(view), behindView: !!button && button.classList.contains("vmore") });
       }
@@ -464,13 +642,15 @@ const Clip = (() => {
       {
         Sonify.clearLoop(); show(mid - 1, mid + 1);
         const none = await refusal();
-        cfg.speed = 0.1; Sonify.setLoop(mid - 3.5, mid + 3.5);
+        cfg.speed = 0.1; Sonify.setLoop(mid - 17.5, mid + 17.5);
         const before = [state.t0, state.t1].join(), long = await refusal();
-        cfg.speed = 1; Sonify.setLoop(mid - 30, mid + 30.015);
+        Sonify.setLoop(mid - 15, mid + 15.0015);
         const before2 = [state.t0, state.t1].join(), justOver = await refusal();
-        check("no loop, or a clip over 60 s (70 s, and just over): refused with the reason, and nothing changes",
-              /loop/.test(none) && /at most 60 s/.test(long) && /70\.0 s/.test(long) && /60\.03 s/.test(justOver) && [state.t0, state.t1].join() === before2 &&
-              before === [state.t0, state.t1].join() && !Sonify.playing && !document.getElementById("vsaving"), { none, long, justOver });
+        const exact = plan(0, 30, 0.1), over = plan(0, 30.0015, 0.1);
+        check("no loop, or a clip over 300 s (350 s, and just over): refused with the reason, and nothing changes; 300 s exactly (9,000 frames) is not over",
+              /loop/.test(none) && /at most 300 s/.test(long) && /350\.0 s/.test(long) && /300\.03 s/.test(justOver) && [state.t0, state.t1].join() === before2 &&
+              before === [state.t0, state.t1].join() && !Sonify.playing && !document.getElementById("vsaving") && exact.n === 9000 && exact.seconds === 300 && over.n === 9001,
+              { none, long, justOver, exact: exact.n, over: over.n });
       }
       // 3. a loop that fits in the view, at 1/5 speed
       cfg.speed = 0.2; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.4, mid + 0.35); render();
@@ -634,35 +814,173 @@ const Clip = (() => {
               Math.abs(state.t0 - v0[0]) < 1e-12 && Math.abs(state.t1 - v0[1]) < 1e-12 && S.info.times.length === 36 && panelT === null,
               { ...L, movedS: +moved.toFixed(4), frames: S.info.times.length, atMidView: middle, panelLeftOnPointer: panelT });
       }
-      // 7. the button: a file is handed to the browser under its name (caught here, so nothing is saved)
+      // 7. the Save menu: what is ticked is saved, each thing as a file of its own (caught here, so nothing is saved)
       {
-        cfg.speed = 1; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.1, mid + 0.1);
-        let got = null;
-        HTMLAnchorElement.prototype.click = function () { got = { name: this.download, href: this.href }; };
+        const got = [], chooseWas = { ...Clip.choose };
+        const tickOnly = (keys) => { for (const k of Object.keys(Clip.choose)) Clip.choose[k] = keys.includes(k); Clip.refreshMenu(); };
+        HTMLAnchorElement.prototype.click = function () { got.push({ name: this.download, href: this.href }); };
+        // the button opens the menu, its Save saves; the test waits for the whole saving and reads every file handed over
+        const press = async () => {
+          got.length = 0; Sonify.say("", 0);
+          if (!Clip.menuOpen) button.click();
+          Clip.menu.querySelector(".vsgo").click();
+          await Clip.last;
+          const out = [];
+          for (const g of got) out.push({ name: g.name, bytes: new Uint8Array(await (await fetch(g.href)).arrayBuffer()) });
+          return out;
+        };
+        const shortLoop = () => { cfg.speed = 1; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.1, mid + 0.1); };
         try {
-          button.click();
-          for (let i = 0; i < 3000 && (busy || !got); i++) await sleep(10);
-          const blob = got ? await (await fetch(got.href)).blob() : null;
-          const sounds = await wanted();
-          check("the button: saves one MP4 under the name made for the window, and says in the status line that it did, with its sound or why not",
-                got && got.name === fileName(Sonify.loop.a, Sonify.loop.b, 1) && blob && blob.size > 1000 && blob.type === "video/mp4" && /clip saved/.test(Sonify.status()) &&
-                (sounds ? /with sound/ : /no sound: this browser cannot make AAC or Opus sound/).test(Sonify.status()),
-                { name: got && got.name, bytes: blob && blob.size, status: Sonify.status(), sounds });
-          if (VISOND.audio && sounds) {          // a page with the recording's own sound: the status line says when it is in
-            const was = cfg.songOn;
-            const said = [];
-            try {
-              for (const checked of [true, false]) {
-                cfg.songOn = checked; got = null;
-                button.click();
-                for (let i = 0; i < 3000 && (busy || !got); i++) await sleep(10);
-                said.push(!!got && /clip saved/.test(Sonify.status()) && /the recording's own included/.test(Sonify.status()));
-              }
-              check("the status line says that the recording's own sound is in the clip when Song is checked, and not when it is not",
-                    said[0] === true && said[1] === false, { said, status: Sonify.status() });
-            } finally { cfg.songOn = was; }
+          // (a) the menu: its place and boxes, how it closes, and the address
+          Clip.closeMenu(); tickOnly(["vis"]); button.click();
+          const m = Clip.menu, r = m.getBoundingClientRect(), bar = document.getElementById("bar").getBoundingClientRect();
+          const labels = [...m.querySelectorAll("label")].map((l) => l.textContent), ticks = [...m.querySelectorAll("input[data-way]")].map((b) => b.checked);
+          check("the Save menu opens at the upper left of the window, under the menu bar (8 px from the left, 8 px under the bar, all inside the window), with four boxes in order, ViSoND (video + sound), Video only, Sound only, MIDI file, and Save; only ViSoND ticked",
+                Clip.menuOpen && Math.abs(r.left - 8) <= 1 && Math.abs(r.top - (bar.bottom + 8)) <= 3 && r.right <= innerWidth && r.bottom <= innerHeight &&
+                JSON.stringify(labels) === JSON.stringify(["ViSoND (video + sound)", "Video only", "Sound only", "MIDI file"]) && JSON.stringify(ticks) === "[true,false,false,false]" && !!m.querySelector(".vsgo"),
+                { left: r.left, top: r.top, barBottom: bar.bottom, right: r.right, windowWidth: innerWidth, labels, ticks });
+          m.querySelector(".vsclose").click(); const byX = !Clip.menuOpen;
+          button.click(); window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); const byEscape = !Clip.menuOpen;
+          button.click(); button.click(); const byButton = !Clip.menuOpen;
+          check("the Save menu is closed by its ×, by Escape and by the button again", byX && byEscape && byButton, { byX, byEscape, byButton });
+          tickOnly(["sound", "midi"]); await sleep(700);
+          const q = new URLSearchParams(); Clip.toHash(q);
+          Clip.fromHash(new URLSearchParams("vsaveOn=0100")); const readBack = JSON.stringify(Object.values(Clip.choose));
+          Clip.fromHash(new URLSearchParams("vsaveOn=02x1")); const refused = JSON.stringify(Object.values(Clip.choose));
+          check("what is ticked is in the address (vsaveOn, in the menu's order: 0011 for Sound and MIDI), is read from it, and an address that says anything else is not taken",
+                q.get("vsaveOn") === "0011" && /vsaveOn=0011/.test(location.hash) && readBack === "[false,true,false,false]" && refused === readBack,
+                { hash: q.get("vsaveOn"), inAddress: /vsaveOn=0011/.test(location.hash), readBack, refused });
+          // (b) nothing ticked, no loop, a loop too long for video and sound
+          tickOnly([]); button.click(); got.length = 0; Sonify.say("", 0); Clip.menu.querySelector(".vsgo").click(); await sleep(60);
+          check("Save with nothing ticked saves nothing, says to tick something and leaves the menu open", got.length === 0 && /tick what to save/.test(Sonify.status()) && Clip.menuOpen, { status: Sonify.status() });
+          Clip.closeMenu();
+          Sonify.clearLoop(); tickOnly(["vis", "sound", "midi"]);
+          let files = await press(); const none = Sonify.status();
+          button.click(); const shown = Clip.menu.querySelector(".vsnote").textContent; Clip.closeMenu();
+          check("with no loop nothing is saved: the status line says nothing was saved and to make a loop, and the menu itself says to Shift + drag",
+                files.length === 0 && /nothing saved/.test(none) && /make a loop first/.test(none) && /Shift \+ drag/.test(shown), { none, shown });
+          cfg.speed = 0.1; Sonify.setLoop(mid - 17.5, mid + 17.5); tickOnly(["vis", "video", "sound", "midi"]);
+          files = await press(); const longSaid = Sonify.status();
+          check("a loop too long for video and sound (350 s) still saves the MIDI file, and the status line says which are not saved and why",
+                files.length === 1 && /\.mid$/.test(files[0].name) && /not saved: the ViSoND clip \(a clip is at most 300 s long/.test(longSaid) && /the video \(/.test(longSaid) && /the sound \(/.test(longSaid),
+                { files: files.map((f) => f.name), longSaid });
+          // (c) each thing alone, then together
+          shortLoop();
+          const lp0 = { ...Sonify.loop }, sounds = await wanted();
+          tickOnly(["vis", "midi"]); const noteTwo = Clip.menu.querySelector(".vsnote").textContent;
+          tickOnly(["midi"]); const noteOne = Clip.menu.querySelector(".vsnote").textContent;
+          check("the menu's note tells that the browser may ask to allow several downloads when more than one thing is ticked, and not when one is",
+                /may ask once to allow several downloads/.test(noteTwo) && !/several downloads/.test(noteOne) && /^Loop /.test(noteOne), { noteTwo, noteOne });
+          tickOnly(["vis"]); files = await press();
+          const mp4 = files[0], stat = Sonify.status();
+          check("with only ViSoND ticked the menu saves one MP4 under the name made for the window, and says in the status line that it did, with its sound or why not",
+                files.length === 1 && mp4.name === fileName(lp0.a, lp0.b, 1) && mp4.bytes.length > 1000 && /clip saved/.test(stat) &&
+                (sounds ? /with sound/ : /no sound: this browser cannot make AAC or Opus sound/).test(stat) && !Clip.menuOpen,
+                { name: mp4 && mp4.name, bytes: mp4 && mp4.bytes.length, status: stat, sounds });
+          const pic = async (bytes) => {
+            const frames = [], info = await read(bytes.buffer, (k, g) => frames.push(g.getImageData(0, 0, g.canvas.width, g.canvas.height).data));
+            return { info, frames, sound: await readSound(bytes.buffer) };
+          };
+          const A = await pic(mp4.bytes);
+          tickOnly(["video"]); files = await press();
+          const V = files[0] ? await pic(files[0].bytes) : null;
+          check("with only Video ticked: one MP4 ending _video, with as many frames at the same times as the ViSoND clip, and no sound track",
+                files.length === 1 && files[0].name === fileName(lp0.a, lp0.b, 1, "video") && V && V.sound === null && V.info.times.length === A.info.times.length &&
+                V.info.times.every((t, k) => Math.abs(t - A.info.times[k]) < 1e-4) && /saved to the browser's downloads: .*_video\.mp4/.test(Sonify.status()),
+                { name: files[0] && files[0].name, hasSound: V && V.sound !== null, frames: V && V.info.times.length, wanted: A.info.times.length });
+          tickOnly(["vis", "video"]); files = await press();
+          const P1 = files.find((f) => !/_video/.test(f.name)), P2 = files.find((f) => /_video/.test(f.name));
+          const B1 = P1 && (await pic(P1.bytes)), B2 = P2 && (await pic(P2.bytes));
+          const same = !!B1 && !!B2 && B1.frames.length === B2.frames.length && B1.frames.every((f, k) => meanDiff(f, B2.frames[k], 1) === 0);
+          check("ViSoND and Video ticked together: two files, the second the first without its sound track and its pictures identical to the first's, frame for frame (the picture is copied, not encoded again)",
+                files.length === 2 && !!P1 && !!P2 && same && B2.sound === null && (sounds ? B1.sound !== null : B1.sound === null) && P2.bytes.length <= P1.bytes.length && B1.info.times.length === B2.info.times.length,
+                { names: files.map((f) => f.name), same, sizes: files.map((f) => f.bytes.length), sound: [!!B1 && B1.sound !== null, !!B2 && B2.sound !== null] });
+          tickOnly(["sound"]); files = await press();
+          const wv = files[0] ? SaveFiles.readWav(files[0].bytes) : null, secs = plan(lp0.a, lp0.b, 1).seconds;
+          const ref = await Sonify.renderSound(lp0.a, lp0.b, 1, secs);
+          let worstWav = 0;
+          if (wv && wv.channels[0].length === ref.channels[0].length) ref.channels.forEach((x, c) => { for (let i = 0; i < x.length; i++) worstWav = Math.max(worstWav, Math.abs(wv.channels[c][i] - Math.max(-1, Math.min(1, x[i])))); });
+          else worstWav = Infinity;
+          const peak = ref.channels[0].reduce((mx, v) => Math.max(mx, Math.abs(v)), 0);
+          check("with only Sound ticked: one WAV file (16 bits, 48 kHz, stereo) as long as the clip, holding the sound a clip makes for the loop, to within 1.5 steps of 16 bits",
+                files.length === 1 && files[0].name === fileName(lp0.a, lp0.b, 1, "sound") && !!wv && wv.nch === 2 && wv.rate === 48000 && wv.bits === 16 && wv.channels[0].length === Math.round(secs * 48000) &&
+                worstWav <= 1.5 / 32768 + 1e-9 && /sound alone/.test(Sonify.status()) && (peak > 0 || ref.notes === 0),
+                { name: files[0] && files[0].name, nch: wv && wv.nch, rate: wv && wv.rate, length: wv && wv.channels[0].length, wanted: Math.round(secs * 48000), worstWav, peak });
+          // (d) the MIDI file, against the notes the session's own data give. A loop that sounds no note has no MIDI file (a file of
+          // silence is not saved), as on a page with few marks: the first thing is that refusal, then the loop moves to the first note.
+          const rolls = VISOND.rolls || [], pitchOf = Sonify.debug.rollPitch;
+          const noteCount = (lp) => Sonify.midiOf(lp.a, lp.b, 1, lp.b - lp.a).notes.length;
+          const silentLoop = noteCount(lp0) === 0;
+          let lpM = lp0;
+          if (silentLoop) {
+            tickOnly(["midi"]); files = await press();
+            check("with only MIDI ticked in a loop that sounds no note: no file is made, and the status line says why",
+                  files.length === 0 && /nothing saved/.test(Sonify.status()) && /no note is sounded in this loop/.test(Sonify.status()), { files: files.map((f) => f.name), status: Sonify.status() });
+            let first = null;                                                 // the first note of any lane that is on
+            rolls.forEach((rl, l) => { if (cfg.rollOn[l]) for (let k = 0; k < rl.times_s.length; k++) if (pitchOf[l][rl.rows[k]] >= 0 && (first === null || rl.times_s[k] < first)) first = rl.times_s[k]; });
+            if (first !== null) { lpM = { a: Math.max(0, first - 0.05), b: first + 0.6 }; Sonify.setLoop(lpM.a, lpM.b); }
           }
-        } finally { delete HTMLAnchorElement.prototype.click; }
+          let mf = null;
+          if (noteCount(lpM)) { tickOnly(["midi"]); files = await press(); mf = files[0] ? SaveFiles.readMidi(files[0].bytes) : null; }
+          if (!noteCount(lpM)) console.info("clip test: no loop with a note was found on this page; the MIDI file's contents are not tried");
+          else if (mf && rolls.length && !(VISOND.events || []).some((e) => cfg[`ev_${e.key}_on`] && e.times_s.some((t) => t >= lpM.a && t < lpM.b))) {
+            const TPS = 1920, hasUnits = VISOND.raster !== false, nTr = VISOND.tracks.length, chOf = (i) => (i < 9 ? i : i + 1), wantOn = [], wantOff = [], lanes = [];
+            rolls.forEach((rl, l) => {
+              if (!cfg.rollOn[l]) return;
+              const ch = chOf((hasUnits ? nTr + 1 : 0) + l);
+              let n = 0;
+              for (let k = 0; k < rl.times_s.length; k++) {
+                const t = rl.times_s[k], p = pitchOf[l][rl.rows[k]];
+                if (!(t >= lpM.a && t < lpM.b && p >= 0)) continue;
+                const on = Math.round((t - lpM.a) * TPS), off = Math.max(on + 1, Math.round((t - lpM.a + rl.dur_ms[k] / 1000) * TPS));
+                wantOn.push(`${ch}/${p}/${on}/${rl.velocity[k]}`); wantOff.push(`${ch}/${p}/${off}`); n++;
+              }
+              if (n) lanes.push({ name: rl.label, ch, program: cfg.rollProg[l], cc: { 7: cfg.rollVol ? cfg.rollVol[l] : rl.volume_cc, 10: rl.pan_cc, 72: cfg.ring } });
+            });
+            const gotOn = [], gotOff = [], tracks = mf.tracks.slice(1);
+            tracks.forEach((t) => t.events.forEach((e) => { if (e.kind === "on") gotOn.push(`${e.ch}/${e.a}/${e.tick}/${e.b}`); else if (e.kind === "off") gotOff.push(`${e.ch}/${e.a}/${e.tick}`); }));
+            const setupOk = lanes.length === tracks.length && lanes.every((ln, i) => tracks[i] && tracks[i].name === ln.name &&
+              tracks[i].events.some((e) => e.kind === "program" && e.ch === ln.ch && e.a === ln.program && e.tick === 0) &&
+              Object.entries(ln.cc).every(([c, v]) => tracks[i].events.some((e) => e.kind === "cc" && e.ch === ln.ch && e.a === +c && e.b === v && e.tick === 0)));
+            check(`with only MIDI ticked: one .mid file, format 1, 960 ticks a quarter note at 120 a minute, one track for each fish with its name, instrument, volume, pan and release, and every note the session's data give in the loop (${wantOn.length}): channel, pitch, velocity, start and end each to a tick`,
+                  files.length === 1 && files[0].name === fileName(lpM.a, lpM.b, 1, "midi") && mf.format === 1 && mf.ppq === 960 && mf.tempoUs === 500000 && wantOn.length > 0 && setupOk &&
+                  JSON.stringify(gotOn.sort()) === JSON.stringify(wantOn.sort()) && JSON.stringify(gotOff.sort()) === JSON.stringify(wantOff.sort()) && /MIDI file .* notes on \d+ track/.test(Sonify.status()),
+                  { name: files[0] && files[0].name, tracks: tracks.map((t) => t.name), wantTracks: lanes.map((l) => l.name), notes: [gotOn.length, wantOn.length], setupOk, status: Sonify.status() });
+          } else if (mf) {
+            check("with only MIDI ticked: one .mid file that reads back as format 1 with at least one track of notes", files.length === 1 && mf.format === 1 && mf.tracks.length >= 2 && mf.tracks.slice(1).some((t) => t.events.some((e) => e.kind === "on")),
+                  { tracks: mf.tracks.length, name: files[0] && files[0].name });
+          } else check("with only MIDI ticked: one .mid file is saved", false, { files: files.map((f) => f.name), status: Sonify.status() });
+          if (lpM !== lp0) { Sonify.setLoop(lp0.a, lp0.b); render(); }
+          // (e) all four at once: one rendering of the sound serves the clip and the sound file
+          const renders = [], realRender = Sonify.renderSound;
+          Sonify.renderSound = function (...args) { renders.push(args); return realRender.apply(this, args); };
+          try { tickOnly(["vis", "video", "sound", "midi"]); files = await press(); } finally { Sonify.renderSound = realRender; }
+          const ends = files.map((f) => f.name.replace(/^.*?s_x\d+(?:\.\d+)?/, "")).sort().join("|");
+          const wantEnds = silentLoop ? [".mp4", "_sound.wav", "_video.mp4"] : [".mid", ".mp4", "_sound.wav", "_video.mp4"];
+          check(`all four ticked: ${silentLoop ? "three files (no .mid: the loop sounds no note, and the status line says so)" : "four files"}, each ending as its kind (${wantEnds.join(", ")}), and the sound is rendered once for the clip and the sound file together`,
+                files.length === wantEnds.length && ends === wantEnds.join("|") && renders.length === 1 && /saved to the browser's downloads/.test(Sonify.status()) &&
+                (!silentLoop || /not saved: the MIDI file \(no note is sounded/.test(Sonify.status())), { ends, renders: renders.length, status: Sonify.status() });
+          // (f) each fish's volume slider: in the sound, in the MIDI file and in the address
+          if (VISOND.lane_volume && rolls.length) {
+            const sl = document.querySelector('#vsound [data-key="rollVol"][data-i="0"]'), was = cfg.rollVol[0], rollWas = cfg.rollOn.slice(), r0 = rolls[0];
+            let a2 = null;
+            for (let k = 0; k + 3 < r0.times_s.length && a2 === null; k++) if (r0.times_s[k + 3] - r0.times_s[k] < 0.45 && pitchOf[0][r0.rows[k]] >= 0) a2 = r0.times_s[k] - 0.01;
+            const rms = (ch) => Math.sqrt(ch.reduce((s, v) => s + v * v, 0) / ch.length);
+            const move = (v) => { sl.value = String(v); sl.dispatchEvent(new Event("input", { bubbles: true })); };
+            try {
+              cfg.rollOn = rolls.map((_, l) => l === 0);              // the first fish alone, 0.5 s of its own notes
+              move(127); const full = await Sonify.renderSound(a2, a2 + 0.5, 1, 0.5);
+              move(64); await sleep(700); const half = await Sonify.renderSound(a2, a2 + 0.5, 1, 0.5);
+              const dB = 20 * Math.log10(rms(half.channels[0]) / rms(full.channels[0]));
+              const inAddress = /vrollVol=64\./.test(location.hash), titled = /volume 64 of 127/.test(sl.title);
+              cfg.rollOn = rollWas; Sonify.setLoop(Math.max(0, a2 - 0.05), a2 + 0.6); tickOnly(["midi"]); files = await press();     // a loop with the first fish's own notes
+              const mm = files[0] ? SaveFiles.readMidi(files[0].bytes) : null, t0 = mm && mm.tracks.find((t) => t.name === r0.label);
+              check(`each fish has a volume slider (0 to 127, starting on its own level): set to 64 it is in cfg.rollVol, in the address and in the slider's title, it is the volume (controller 7) of that fish's track in the MIDI file, and the sound of that fish alone is ${dB.toFixed(1)} dB (40 log10(64 / 127) = -11.9)`,
+                    sl && sl.min === "0" && sl.max === "127" && cfg.rollVol[0] === 64 && inAddress && titled && !!t0 && t0.events.some((e) => e.kind === "cc" && e.a === 7 && e.b === 64) && dB < -10.4 && dB > -13.4,
+                    { min: sl && sl.min, max: sl && sl.max, value: cfg.rollVol[0], inAddress, titled, midiVolume: t0 && t0.events.filter((e) => e.kind === "cc" && e.a === 7).map((e) => e.b), dB: +dB.toFixed(2), a2 });
+            } finally { cfg.rollOn = rollWas; move(was); }
+          }
+        } finally { delete HTMLAnchorElement.prototype.click; Object.assign(Clip.choose, chooseWas); Clip.closeMenu(); }
       }
       // 8. the menu bar changing height while saving (Play's button changes its word), as the page's own watcher sees it
       {
@@ -925,6 +1243,31 @@ const Clip = (() => {
           Object.assign(cfg, cfgWere); VISOND.events.forEach((e, i) => { cfg[evOn(e)] = evWere[i]; });
         }
       }
+      if (mode === "long") {
+        // The longest clip a save may be (Matt, 2026-12-12: 5 min): 30 s of the recording at 1/10 speed, 9,000 frames, with its
+        // sound, made for real and read back. Minutes of work: only with ?cliptest=long.
+        cfg.speed = 0.1; show(mid - 20, mid + 20); Sonify.setLoop(mid - 15, mid + 15);
+        const heap = () => (performance.memory ? performance.memory.usedJSHeapSize : 0);
+        let peak = heap(), why = "", made = null, frames = 0, lastT = 0, sampleCount = 0;
+        const watch = setInterval(() => { peak = Math.max(peak, heap()); }, 500), t0 = performance.now();
+        try { made = await make(); } catch (err) { why = err.message; }
+        clearInterval(watch);
+        const took = (performance.now() - t0) / 1000;
+        let info = null, snd = null;
+        if (made) {
+          const input = new MB.Input({ formats: MB.ALL_FORMATS, source: new MB.BufferSource(made.buffer) });
+          const track = await input.getPrimaryVideoTrack();
+          for await (const s of new MB.VideoSampleSink(track).samples()) { frames++; lastT = s.timestamp; s.close(); }
+          info = { duration: await track.computeDuration(), codec: await track.getCodec(), width: await track.getDisplayWidth(), height: await track.getDisplayHeight() };
+          const at = await input.getPrimaryAudioTrack();
+          if (at) snd = { codec: await at.getCodec(), duration: await at.computeDuration(), rate: await at.getSampleRate() };
+          input.dispose();
+        }
+        const sounds = await wanted();
+        check(`the longest clip: 30 s of the recording at 1/10 speed makes a 300 s clip, 9,000 frames at 30 a second, H.264 in MP4, with its sound as long as the picture (made in ${took.toFixed(0)} s, ${made ? (made.buffer.byteLength / 1e6).toFixed(0) : "?"} MB file, JS heap peak ${(peak / 1e6).toFixed(0)} MB)`,
+              !!made && made.frames === 9000 && frames === 9000 && Math.abs(info.duration - 300) <= 1 / 30 + 1e-3 && info.codec === "avc" && Math.abs(lastT - 9000 / 30 + 1 / 30) < 1e-3 &&
+              (sounds ? !!snd && Math.abs(snd.duration - 300) < 0.1 : !snd), { why, tookS: +took.toFixed(1), bytes: made && made.buffer.byteLength, heapPeakMB: Math.round(peak / 1e6), frames, info, snd, size: made && [made.width, made.height] });
+      }
       check("the window kept its size while the test ran (if not, checks above that failed are to be run again)", sizeNow() === size0,
             { atStart: size0, atEnd: sizeNow() });
     } catch (err) {
@@ -937,5 +1280,6 @@ const Clip = (() => {
     return result();
   }
 
-  return { setup, save, make, plan, fileName, test, addLayer, get busy() { return busy; } };
+  return { setup, save: saveWays, saveWays, make, makeSound, makeMidi, withoutSound, plan, fileName, test, addLayer, openMenu, closeMenu, refreshMenu,
+           toHash, fromHash, get last() { return lastSave; }, get menu() { return menu; }, get menuOpen() { return !!menu && menu.style.display === "block"; }, choose, MAX_S, get busy() { return busy; } };
 })();
