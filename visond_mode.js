@@ -125,7 +125,11 @@ const VisondMode = {
   // The help text. Its lane paragraph names the lanes this session has (player.json: sniff, breathing, audio).
   // The help of a session of piano-roll lanes only (the electric fish).
   helpLanes() {
-    const r = VISOND.rolls, open = Object.hasOwn(VISOND.scale_maps || {}, VISOND.default_lane_scale) ? VISOND.default_lane_scale : "Chromatic (12-tone)";
+    const r = VISOND.rolls, open = Object.hasOwn(VISOND.scale_maps || {}, VISOND.default_lane_scale) ? VISOND.default_lane_scale : "Chromatic (12-tone)",
+      dotted = r.some((x) => x.color && x.dot_x);
+    let vLo = Infinity, vHi = -Infinity;       // the loudness range of this session's notes (MIDI velocity), read from its data
+    for (const x of r) for (const v of x.velocity) { if (v < vLo) vLo = v; if (v > vHi) vHi = v; }
+    const velRange = vLo <= vHi ? ` onto MIDI velocity ${vLo} to ${vHi}` : "";
     return `
   <b>Zoom time:</b> mouse wheel. On a trackpad: two-finger vertical scroll, or pinch.<br>
   <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
@@ -139,8 +143,14 @@ const VisondMode = {
   that row in that screen column. Point at it to read the rates of its row, the note it plays, its loudness and its time.
   Nothing is filtered: a pulse the table gives to the wrong fish is drawn in that fish's lane.
   ${VISOND.left_out ? `${VISOND.left_out} pulses before time 0, before the video starts, are left out. ` : ""}Right-click a lane to hide it; its room goes to the video, until the video fills the window's width.<br><br>
+  ${dotted ? `<b>Colors and dots:</b> each fish has one color. Its lane's marks are drawn in it, and each of its pulses that has a
+  place in the table puts a dot of it on the video, at the fish's head. The dot is opaque when its pulse plays and fades away
+  over the <b>Fade</b> of <b>Sound settings</b>, <b>Dots</b> (seconds of the recording, so a slower Speed keeps it longer),
+  staying where it was put. Playing, the dots are those of the playhead's time; otherwise those of the time the video shows (the
+  pointer's, else the middle of the view). <b>Show</b> turns the dots off and <b>Size</b> sets how big they are. The dots of a
+  lane you hide go with it. A saved clip has them while Show is on.<br><br>` : ""}
   <b>Play:</b> the picture scrolls under a line and each mark crossing it plays its note, with its own loudness (the
-  smaller of the pulse's two phases divided by the larger, ranked within that fish) and length (from the width of its waveform). <b>Speed</b>, next to Play,
+  smaller of the pulse's two phases divided by the larger, ranked within that fish${velRange}) and length (from the width of its waveform). <b>Speed</b>, next to Play,
   is how fast it goes compared with real time. In <b>Sound settings</b> each fish can be switched off or given another
   instrument.<br><br>
   <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) open on ${open} in C: each fish's rows are shifted up by

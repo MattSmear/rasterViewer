@@ -665,12 +665,12 @@ const Traces = (() => {
   }
 
   // One piano-roll lane (VISOND.rolls): the sniff lane's drawing with this lane's own rows and note lengths,
-  // black on white. Its rows are rates (edges_hz: the fish) or named pitches (row_names, row_tags: behavior
-  // marked by hand).
+  // on white, in the lane's own color (r.color: a color for each fish, 2026-12-11), else near-black. Its rows are rates (edges_hz:
+  // the fish) or named pitches (row_names, row_tags: behavior marked by hand).
   function makeRoll(r) {
     const durs = Float64Array.from(r.dur_ms, (ms) => ms / 1000);
     const tr = makeEvents({ times_s: r.times_s, bins: r.rows, n_bins: r.n_rows, bin_edges_hz: r.edges_hz, note_ms: 0 },
-                          { ...VisondMode.TRACE_STYLE, line: "#111827" });
+                          { ...VisondMode.TRACE_STYLE, line: r.color || "#111827" });      // (a lane's own color: Matt, 2026-12-11, one for each fish)
     return Object.assign(tr, { name: "roll_" + r.key, key: r.key, label: r.label, roll: true, noun: r.noun || "pulse",
                                names: r.row_names || null, tags: r.row_tags || null,
                                durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity,
@@ -2060,7 +2060,9 @@ const Traces = (() => {
   const pending = () => list.some((t) => (t.raw && t.raw.pending.size > 0) || (t.spec && t.pending.size > 0));
   const failed = () => list.map((t) => (t.raw && t.raw.failed) || (t.spec && t.failed)).find(Boolean) || null;
 
-  return { load, setup, panel, spare, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, imageTest, audio, grow, canvas, pending, failed, retry,
+  // whether the lane named `name` is hidden (right-click), for what is drawn over the video (roll_dots.js)
+  const laneHidden = (name) => { const t = list.find((x) => x.name === name); return !!(t && t.hidden); };
+  return { load, setup, panel, spare, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, imageTest, audio, grow, canvas, pending, failed, retry, laneHidden,
            get count() { return list.length; },
            get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt,
                                   drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout,

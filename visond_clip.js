@@ -785,7 +785,7 @@ const Clip = (() => {
           if (held) {
             check("held still: the margins are the page's from before saving, and no loop line is over the units", margins < 200 && loopLeft === 0, { pixelsOff: margins, loopLines: loopLeft });
           }
-          // strongly colored pixels keep their color in the file (on a page that has colors: the fish page has none)
+          // strongly colored pixels keep their color in the file (on a page that has colors: the fish page has, since 2026-12-11, one for each fish)
           if (held && pageColored > 100) {
             const input = new MB.Input({ formats: MB.ALL_FORMATS, source: new MB.BufferSource(made.buffer) });
             const s = await new MB.VideoSampleSink(await input.getPrimaryVideoTrack()).getSample(0);
