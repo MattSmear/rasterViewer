@@ -31,6 +31,9 @@ const VisondMode = {
     if (json.format !== "browser_visond-1") throw new Error("unknown player.json format " + json.format);
     VISOND = json;
     VISOND.events = [...(VISOND.events || []), { ...MARKS_LANE, times_s: [] }];
+    // the header names the session at once: a big one takes a while to load, under the original viewer's own name
+    document.title = VISOND.title;
+    document.getElementById("title").textContent = VISOND.title;
     THEME = THEMES.light;
     document.body.classList.add("visond");
     TOP = 12;      // no overview strip above the plot (viewer.js)
@@ -285,10 +288,14 @@ const VisondMode = {
   ${VisondMode.helpLoop()}<br><br>
   <b>Play:</b> the picture scrolls under a line, and each spike crossing the line plays one note.
   <b>Speed</b>, next to Play, is how fast it goes compared with real time, and does not change
-  with zoom. ${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
-  many notes the units are shared among${VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.
+  with zoom. ${VISOND.track_pitch ? `Each brain area is a track. The <b>Areas</b> menu gives each one its own
+  <b>Show</b> (its units in the picture), <b>Sound</b>, instrument, <b>Octave</b> (where its notes start) and <b>Notes</b> (how many
+  notes, up to ${VISOND.track_pitch.max_notes}, its units are shared among; units that fire alike share a note); its top row sets all areas
+  at once. <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) are shared by all areas. A notice over the picture warns when
+  there are more notes than the synth can hold. Hiding an area does not silence it.` : `${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
+  many notes the units are shared among${VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.`}
   Each track has its own instrument.${sn ? " Each inhalation plays one note, higher for faster sniffing: each step of sniffing rate is the next note of the units' <b>Scale</b> and <b>Key</b>, from the sniffs' own <b>Lowest note</b> up (<b>Sniffs</b> in <b>Sound settings</b>)." : ""}${evs.length ? " " +
-    evs.map((e) => `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}${evs.length && VISOND.drum_samples ? ` The <b>Drums</b> menus also offer the drum samples <b>${VISOND.drum_samples.name}</b>: a sample plays once, to its own end, at its own pitch.` : ""}${sn && VISOND.drum_samples && (VISOND.drum_samples.instruments || []).length ? ` The sniffs' <b>Instrument</b> menu also offers ${VISOND.drum_samples.instruments.map((q) => `<b>${q.name}</b>`).join(", ")}: each sniff plays the sample at its note's pitch (faster for a higher note), once, to its end.` : ""}
+    evs.map((e) => e.silent ? `Each ${e.noun} is marked on its lane (${e.label}), with no sound.<br>` : `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}${evs.length && VISOND.drum_samples ? ` The <b>Drums</b> menus also offer the drum samples <b>${VISOND.drum_samples.name}</b>: a sample plays once, to its own end, at its own pitch.` : ""}${sn && VISOND.drum_samples && (VISOND.drum_samples.instruments || []).length ? ` The sniffs' <b>Instrument</b> menu also offers ${VISOND.drum_samples.instruments.map((q) => `<b>${q.name}</b>`).join(", ")}: each sniff plays the sample at its note's pitch (faster for a higher note), once, to its end.` : ""}
   All spikes sound, whichever the picture shows.${audio ? ` In <b>Sound settings</b>, <b>Song</b> (off when the page opens) plays
   the recording's own sound along with the picture, at the Speed you chose, as a tape does: slower is also lower in pitch.
   <b>Spike notes</b> switches the notes of the spikes off, so that the song plays alone. The song and the spikes each have a volume.` : ""}<br><br>

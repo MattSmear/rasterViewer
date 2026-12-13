@@ -168,8 +168,14 @@ async function loadPacked(man) {
       if (k < n) rows[k] = b[q] << 8; else rows[k - n] |= b[q];
     }
   });
-  let st = 0, sr = 0, sx = 0;
-  for (let k = 0; k < n; k++) { st += ticks[k]; sr += rows[k]; sx += rows[k] * (k & 1023); }
+  // the spike times' sum passes 2^53 on a big session, where adding one by one drifts: kept in two exact parts, so it
+  // rounds once, as reading the number in manifest.json does
+  let lo = 0, hi = 0, sr = 0, sx = 0;
+  for (let k = 0; k < n; k++) {
+    lo += ticks[k]; if (lo >= 4294967296) { lo -= 4294967296; hi++; }
+    sr += rows[k]; sx += rows[k] * (k & 1023);
+  }
+  const st = hi * 4294967296 + lo;
   const c = man.checksums;
   if (st !== c.sum_ticks || sr !== c.sum_rows || sx !== c.sum_rows_x_index_mod_1024 ||
       ticks[0] !== c.first_tick || ticks[n - 1] !== c.last_tick)
@@ -240,6 +246,35 @@ function buildLayouts() {
   }
 }
 const lay = () => LAY[state.ymode];
+// Per-unit colors: (rate - 5th) x this, cut to 0..1. A unit whose 5th and 95th percentiles are equal (silent in more
+// than 95% of seconds: both 0) has no scale; a rate above them is above its 95th percentile, so it takes the top, and a
+// rate at them takes the bottom.
+const unitScale = (lo, hi) => (hi > lo ? 1 / (hi - lo) : 1e30);
+// A session with a track for each brain area (the Areas menu, visond_player.js): the "visond" layout holds the rows of
+// the shown areas only, in their order, less the units whose mean rate is over maxRate (0: none left out), and names
+// those areas beside it. The zoom keeps its place as a fraction; atLoad, the address's rows are already of this layout.
+function showTracks(show, maxRate = 0, atLoad = false) {
+  const L = LAY.visond;
+  if (!L || !VISOND || !VISOND.track_pitch) return;
+  const key = show.map(Number).join("") + "|" + maxRate;
+  if (L.shownKey === key) return;
+  if (L.shownKey === undefined && show.every(Boolean) && !maxRate) { L.shownKey = key; return; }
+  const order = [], areaSegs = [];
+  for (const sg of meta.segments) {
+    if (!show[sg.probe]) continue;
+    const start = order.length;
+    for (let r = sg.start; r < sg.end; r++) if (!maxRate || meta.rows.r0[r] <= maxRate) order.push(r);
+    if (order.length > start) areaSegs.push({ start, end: order.length, probe: sg.probe });
+  }
+  const f0 = state.n0 / L.Y, f1 = state.n1 / L.Y, H = Math.ceil(N / 1024), tex = new Float32Array(1024 * H);
+  tex.set(order);
+  Object.assign(L, { shownKey: key, order: Int32Array.from(order), Y: Math.max(1, order.length), areaSegs });
+  L.segs = [{ y0: 0, y1: L.Y, probe: null, shank: null, r0: 0, r1: order.length }];
+  gl.deleteTexture(L.orderTex);
+  L.orderTex = makeTex(1024, H, gl.R32F, gl.RED, gl.FLOAT, tex);
+  if (state.ymode === "visond") { if (!atLoad) { state.n0 = f0 * L.Y; state.n1 = f1 * L.Y; } clampView(); pinned = null; }
+  requestRender();
+}
 function segAt(L, y) {               // index of the segment containing y (clamped)
   let a = 0, b = L.segs.length - 1;
   while (a < b) { const m = (a + b + 1) >> 1; if (L.segs[m].y0 <= y) a = m; else b = m - 1; }
@@ -485,7 +520,7 @@ function initGL() {
     const sc = new Float32Array(1024 * H * 2);
     for (let i = 0; i < N; i++) {
       sc[2 * i] = meta.rows.rate_p05[i];
-      sc[2 * i + 1] = 1 / (meta.rows.rate_p95[i] - meta.rows.rate_p05[i]);
+      sc[2 * i + 1] = unitScale(meta.rows.rate_p05[i], meta.rows.rate_p95[i]);
     }
     res.rowscale = makeTex(1024, H, gl.RG32F, gl.RG, gl.FLOAT, sc);
   }
@@ -693,6 +728,7 @@ const COUNT_MODE = (() => {
 // fallback. On the M3 Max (Chrome/ANGLE Metal): about 2.6 ns per point and 0.75 ns per search
 // texel, so about 0.3. Both methods are fast near the break-even.
 const SEARCH_RATIO_DEFAULT = 0.3;
+const POINTS_PER_DRAW = 1 << 23;       // "points" counting draws at most this many spikes in one call
 
 function makeTex(w, h, ifmt, fmt, type, data) {
   const t = gl.createTexture();
@@ -776,7 +812,9 @@ function countSpikes(v, W, method, rlo, rhi, set = SETS.all, target = res.counts
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, res.bounds);
     gl.uniform1i(P.u.u_bounds, 0);
     gl.bindVertexArray(set.vao);
-    gl.drawArrays(gl.POINTS, i0, i1 - i0);
+    // in pieces: Firefox refuses one call of more than 30 million points and the picture came out blank (Matt,
+    // 2026-12-13: "the colormap is blank when it's all the way zoomed out"); the counts add up across calls
+    for (let i = i0; i < i1; i += POINTS_PER_DRAW) gl.drawArrays(gl.POINTS, i, Math.min(POINTS_PER_DRAW, i1 - i));
     gl.bindVertexArray(null);
     gl.disable(gl.BLEND);
   }
@@ -936,7 +974,7 @@ function cellCPU(v, W, H, j, k, norm, eps, L = lay(), spikes = state.spikes) {
     const a = cnt[SM.A][q], b = SM.B ? cnt[SM.B][q] : 0;
     const x1 = SM.c1[0] * a + SM.c1[1] * b, x2 = SM.c2[0] * a + SM.c2[1] * b;
     if (nm === 2 && nt > 0) {       // the row's rate between its own 5th and 95th percentile, cut to 0..1
-      const lo5 = meta.rows.rate_p05[row], sc = 1 / (meta.rows.rate_p95[row] - lo5);
+      const lo5 = meta.rows.rate_p05[row], sc = unitScale(lo5, meta.rows.rate_p95[row]);
       num[0] += ovs[q] * clamp01((x1 / dtS - lo5) * sc);
       num[1] += ovs[q] * clamp01((x2 / dtS - lo5) * sc);
     } else {
@@ -1129,7 +1167,7 @@ function drawOverlay() {
   ctx.save(); ctx.beginPath(); ctx.rect(0, py, px, ph); ctx.clip();
   if (L.name === "rastermap") {
     // probe of each neuron as a color strip, plus position ticks
-    const p0 = Math.max(0, Math.floor(state.n0)), p1 = Math.min(N, Math.ceil(state.n1));
+    const p0 = Math.max(0, Math.floor(state.n0)), p1 = Math.min(L.order.length, Math.ceil(state.n1));
     for (let p = p0; p < p1; p++) {
       const ya = yOf(p), yb = yOf(p + 1);
       ctx.fillStyle = meta.probe_hues[meta.rows.probe[L.order[p]]];
@@ -1139,7 +1177,7 @@ function drawOverlay() {
     ctx.fillStyle = ink2; ctx.textAlign = "right"; ctx.textBaseline = "middle";
     for (let q = Math.ceil(state.n0 / st) * st; q <= state.n1; q += st)
       ctx.fillText(q.toLocaleString("en-US"), px - 16, yOf(q));
-    if (VISOND) for (const sg of meta.segments) {      // name each track beside its band
+    if (VISOND) for (const sg of L.areaSegs || meta.segments) {      // name each track beside its band
       const ya = Math.max(py, yOf(sg.start)), yb = Math.min(py + ph, yOf(sg.end));
       if (yb - ya >= 14 && !compactView()) ctx.fillText(VISOND && VISOND.tracks && VISOND.tracks[sg.probe] && VISOND.tracks[sg.probe].name || `track ${sg.probe + 1}`, px - 46, (ya + yb) / 2);
     }
@@ -1179,6 +1217,16 @@ function drawOverlay() {
     : L.name === "depth" ? `Position along shank, to scale (${DEPTH_H} µm per neuron; shallow at top)`
     : VISOND && L.axis ? L.axis : "Neuron, " + (L.axis || "Rastermap order"), 0, 0);
   ctx.restore(); }
+
+  // an area session: a line across the picture where one area's rows end and the next's begin (Matt, 2026-12-13: "need
+  // a line across the track to demarcate the notes in different areas")
+  if (VISOND && VISOND.track_pitch) {
+    ctx.fillStyle = THEME.ink;
+    for (const sg of (L.areaSegs || meta.segments).slice(1)) {
+      const y = yOf(sg.start);
+      if (y > py && y < py + ph) ctx.fillRect(px - 12, Math.round(y * dpr) / dpr - 0.5, pw + 12, 1);
+    }
+  }
 
   // pinned tooltip: outline the cell it describes
   if (pinned) {
@@ -1288,8 +1336,8 @@ function showHover(m) {
   let neuronTxt;
   // the neuron line names a neuron from the segment the cell's value uses
   const yc = Math.min(Math.max(y, c.seg.y0), c.seg.y1 - 1e-9);
-  if (L.frac) {
-    const p = Math.min(N - 1, Math.floor(yc)), row = L.order[p];
+  if (L.frac && L.order.length) {
+    const p = Math.min(L.order.length - 1, Math.floor(yc)), row = L.order[p];
     neuronTxt = (L.name === "rastermap" ? `position ${p}, row ${row}, ` : `row ${row}, `) + desc(row);
   } else {
     // the units whose bands contain the pointer; name the one centered nearest
@@ -1311,9 +1359,9 @@ function showHover(m) {
     : `${SPIKE_MODES[state.spikes].label.toLowerCase()}: ${fmtV(c.value)}`;
   const burstTxt = c.burstSpikes === null ? "" :
     ` (${c.burstSpikes} in ${c.onsets} burst${c.onsets === 1 ? "" : "s"}, ${c.spikes - c.burstSpikes} tonic)`;
-  if (VISOND && L.frac) {     // unit number, track and average firing rate
-    const row = L.order[Math.min(N - 1, Math.floor(yc))];
-    neuronTxt = `${R.cluster[row]}, track ${R.probe[row] + 1}, average ${R.r0[row].toFixed(2)} spikes/s` +
+  if (VISOND && L.frac && L.order.length) {     // unit number, track (a named one by its name) and average firing rate
+    const row = L.order[Math.min(L.order.length - 1, Math.floor(yc))], tr = VISOND.tracks && VISOND.tracks[R.probe[row]];
+    neuronTxt = `${R.cluster[row]}, ${VISOND.track_pitch && tr ? tr.name : `track ${R.probe[row] + 1}`}, average ${R.r0[row].toFixed(2)} spikes/s` +
       (R.rate_p05 ? `, 5th to 95th percentile ${+R.rate_p05[row].toPrecision(3)} to ${+R.rate_p95[row].toPrecision(3)} spikes/s` : "");
   }
   el.innerHTML =
@@ -1759,13 +1807,14 @@ function runPctTest() {
   const nb = Math.floor(meta.rate_percentile_bins ? meta.rate_percentile_bins : TE);
   const binS = meta.rate_percentile_bin_s, per = Math.round(binS * FS);
   const counts = Array.from({ length: N }, () => new Float64Array(nb));
-  for (let s = 0; s < ticks.length; s++) { const b = Math.floor(ticks[s] / per); if (b < nb) counts[rows[s]][b] += 1 / binS; }
+  const b0 = meta.rate_percentile_first_bin || 0;        // (an area session counts from its first recorded second)
+  for (let s = 0; s < ticks.length; s++) { const b = Math.floor(ticks[s] / per) - b0; if (b >= 0 && b < nb) counts[rows[s]][b] += 1 / binS; }
   let worst = 0, bad = 0;
   for (let r = 0; r < N; r++) {
     const sorted = Float64Array.from(counts[r]).sort();
     const d = Math.max(Math.abs(pctile(sorted, 5) - R.rate_p05[r]), Math.abs(pctile(sorted, 95) - R.rate_p95[r]));
     worst = Math.max(worst, d); if (d > 2e-6) bad++;
-    if (!(R.rate_p95[r] > R.rate_p05[r])) bad++;
+    if (!(R.rate_p95[r] > R.rate_p05[r] || (VISOND && VISOND.track_pitch && R.rate_p95[r] === R.rate_p05[r]))) bad++;   // (an area session's quiet units: unitScale)
   }
   check(`percentiles: all ${N} rows' 5th and 95th percentile of rate in ${binS} s bins (${nb} bins) equal a recount from the spikes, and 95th > 5th`,
         bad === 0, { worstDifference: worst, bad });
@@ -1923,6 +1972,13 @@ function runPctTest() {
       document.getElementById("status").textContent = testNote = r.error ? "Percentile self-test: " + r.error :
         `Percentile self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") +
         "; details in console / window.__pctTest";
+    } else if (new URLSearchParams(location.search).has("areatest")) {
+      document.getElementById("status").textContent = "Running the area self-test";
+      const r = window.__areaTest = await Sonify.areaTest();
+      const bad = r.checks.filter((c) => !c.pass).map((c) => c.name);
+      document.getElementById("status").textContent = testNote = r.error ? "Area self-test: " + r.error :
+        `Area self-test: ${r.passed} of ${r.total} checks passed` + (bad.length ? `; FAILED: ${bad.join("; ")}` : "") + "; details in console / window.__areaTest";
+      requestRender();
     } else if (new URLSearchParams(location.search).has("sonifytest")) {
       document.getElementById("status").textContent = "Running the sonify self-test";
       const r = await Sonify.test();

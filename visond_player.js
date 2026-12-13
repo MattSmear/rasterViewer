@@ -87,8 +87,19 @@ const VisondPlayer = (() => {
   window.addEventListener("mouseup", () => { pressed = false; }, { capture: true });
 
   const nTracks = () => VISOND.tracks.length;
-  // MIDI channel 9 is the drum channel, so it is skipped
-  const channelOf = (i) => (i < 9 ? i : i + 1);
+  // MIDI channel 9 is the drum channel, so it is skipped; past 16 channels (a session with a track for each brain area),
+  // every 16th from 9 is skipped too (the library takes it for drums), and the synth is given more channels (addChannels)
+  const channelOf = (i) => (i < 9 ? i : 10 + (i - 9) + Math.floor((i - 9) / 15));
+  // A session with a track for each brain area (player.json "track_pitch"; Irene's psilocybin session, Matt 2026-12-13):
+  // each area its own octave and number of notes, shown or hidden, sounding or not; Scale and Key shared.
+  const areas = () => VISOND.track_pitch || null;
+  // the areas a session opens with, shown and sounding (track_pitch.default_shown; Matt, 2026-12-13: "make it default to
+  // only RT on, rest off"), else all
+  const shownAtOpening = () => VISOND.tracks.map((t) => !areas().default_shown || areas().default_shown.includes(t.name));
+  // a unit left out by the Areas menu's "Max mean rate" (Matt, 2026-12-13: "a cutoff for max mean firing rate"): its
+  // row is not drawn and its spikes play no note. meta.rows.r0: each row's mean rate over the recording.
+  const MAX_RATES = [50, 40, 30, 20, 15, 10, 5, 2, 1];
+  const overRate = (row) => !!cfg.maxRate && meta.rows.r0[row] > cfg.maxRate;
   const sniffChannel = () => channelOf(nTracks());
   // Events (VISOND.events) play drums on the General MIDI drum channel, program 0 (the standard kit).
   const DRUM_CHANNEL = 9;
@@ -141,6 +152,7 @@ const VisondPlayer = (() => {
   // has fewer pitches than notes asked for, fewer notes are used; if they do not fit above the
   // lowest note, the lowest note moves down. Both are reported.
   function pitchMap(c) {
+    if (areas()) return areaPitchMap(c);
     const ladder = VISOND.ladders[c.scale][c.root];
     const asked = Math.min(c.notes, VISOND.n_units);
     let k = asked, g = VISOND.groups[k], top = Math.max(...g) + 1;
@@ -150,6 +162,26 @@ const VisondPlayer = (() => {
     return { pitch: Int16Array.from(g, (i) => ladder[start + i]), notes: top, fewer: k < asked,
              moved, low: ladder[start], high: ladder[start + top - 1] };
   }
+  // An area session: each area's units (rows, top to bottom) are lumped into at most c.nmax[a] notes (the session's
+  // similarity groups for that number), and play that many steps of the Scale and Key, counted from the Key's note in
+  // the area's octave c.oct[a]; a range that does not fit moves down.
+  function areaPitchMap(c) {
+    const TP = areas(), ladder = VISOND.ladders[c.scale][c.root], pitch = new Int16Array(VISOND.n_units), per = [];
+    let row = 0;
+    for (let a = 0; a < nTracks(); a++) {
+      const sets = TP.notes[a];
+      let k = Math.min(c.nmax[a], sets.length), g = sets[k - 1], top = Math.max(...g) + 1;
+      while (top > ladder.length) { k--; g = sets[k - 1]; top = Math.max(...g) + 1; }
+      let start = lowerBound(ladder, 12 * (c.oct[a] + 1) + ROOTS.indexOf(c.root)), moved = false;
+      if (start + top > ladder.length) { start = ladder.length - top; moved = true; }
+      for (let j = 0; j < g.length; j++) pitch[row + j] = ladder[start + g[j]];
+      row += g.length;
+      per.push({ notes: top, low: ladder[start], high: ladder[start + top - 1], moved });
+    }
+    return { pitch, per, notes: Math.max(...per.map((x) => x.notes)), fewer: false, moved: per.some((x) => x.moved),
+             low: Math.min(...per.map((x) => x.low)), high: Math.max(...per.map((x) => x.high)) };
+  }
+
   // The pitch of every sniff-rate step under settings c: step b plays the b-th note of the units' Scale and Key, counted
   // from the first note of that scale at or above the sniffs' own lowest note (Matt, 2026-12-10: the sniffs follow the
   // spikes' tuning). If the steps do not all fit above it, the lowest note moves down, as the units' does. A session
@@ -325,7 +357,18 @@ const VisondPlayer = (() => {
     const drums = await loadDrumSamples();
     if (drums) await synth.soundBankManager.addSoundBank(drums, "samples");
     await synth.isReady;
+    await addChannels(synth);
     return synth;
+  }
+  // the synth starts with 16 channels; a session with more tracks gets more
+  async function addChannels(synth) {
+    const want = lastChannelUsed() + 1;
+    if (!synth.addNewChannel || want <= synth.midiChannels.length) return;
+    for (let i = synth.midiChannels.length; i < want; i++) synth.addNewChannel();
+    for (let tries = 0; synth.midiChannels.length < want; tries++) {
+      if (tries > 1000) throw new Error(`the instrument did not add its channels (${synth.midiChannels.length} of ${want})`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
   }
 
   // A lane's MIDI volume under settings c: the one on its slider (cfg.rollVol), else the session's own. (Matt, 2026-12-12:
@@ -531,12 +574,12 @@ const VisondPlayer = (() => {
     return {
       spike: (q, at) => {
         const row = rows[q], tr = VISOND.row_track[row];
-        if (spikePlays(cfg, tr)) note(synth, channelOf(tr), pitches.pitch[row], VISOND.velocity, at, seconds);
+        if (spikePlays(cfg, tr) && !overRate(row)) { handed++; note(synth, channelOf(tr), pitches.pitch[row], VISOND.velocity, at, seconds); }
       },
       roll: (l, pitch, velocity, at, secs) => note(synth, rollChannel(l), pitch, velocity, at, secs),
       event: (l, at) => {                 // blinks, gaze shifts, marks: one drum note each, at its time
         const e = VISOND.events[l];
-        if (!cfg[evOn(e)]) return;
+        if (e.silent || !cfg[evOn(e)]) return;
         const [ch, pitch, secs] = eventVoice(e, cfg, speed);
         note(synth, ch, pitch, e.velocity, at, secs);
       },
@@ -550,6 +593,27 @@ const VisondPlayer = (() => {
   }
   function schedule() {
     scheduleTo(A, loop, cur, S.ctx.currentTime, sessionLists(), voices(S.synth, A.speed, map));
+  }
+  // Too many notes (Matt, 2026-12-13: "Caution the user when too many notes are happening"; area sessions): while the
+  // synth is at its limit of sounds (at 95% of "Most sounds at once" or more, when it cuts notes to make room), a notice
+  // over the picture says so, with the spike notes a second being played. It stays 2 s after the last such moment.
+  let handed = 0, rateMark = 0, noteRate = 0, warnUntil = 0, caution = null;
+  function watchNotes(now = performance.now()) {
+    if (!areas()) return;
+    if (!playing || now - rateMark > 2000) { handed = 0; rateMark = now; }        // (a new start: count from here)
+    else if (now - rateMark >= 500) { noteRate = handed * 1000 / (now - rateMark); handed = 0; rateMark = now; }
+    if (playing && S.synth.voiceCount >= 0.95 * cfg.cap) warnUntil = now + 2000;
+    const show = playing && now < warnUntil && noteRate > 0;
+    if (!caution) {
+      if (!show) return;
+      caution = document.createElement("div"); caution.id = "vcaution";
+      caution.style.cssText = "position:absolute;left:50%;transform:translateX(-50%);top:6px;z-index:5;background:#fff3cd;" +
+        "border:1px solid #b98900;border-radius:6px;padding:6px 12px;font-size:13px;color:#5c4400;white-space:nowrap";
+      document.getElementById("stage").appendChild(caution);
+    }
+    caution.style.display = show ? "block" : "none";
+    if (show) caution.textContent = `Too many notes: the synth is at its limit of ${cfg.cap} sounds and is cutting some ` +
+      `(about ${Math.round(noteRate / 10) * 10} spike notes a second). Untick areas' Sound, or slow down.`;
   }
 
   // ------------------------------------------------------------ the sound of a saved clip (visond_clip.js)
@@ -678,6 +742,7 @@ const VisondPlayer = (() => {
     const drums = await loadDrumSamples();
     if (drums) engine.soundBankManager.addSoundBank(SoundBankLoader.fromArrayBuffer(drums), "samples");
     await engine.ready;
+    while (engine.midiChannels.length <= lastChannelUsed()) engine.createMIDIChannel();
     applySettings(engine, cfg);
     const events = [];                              // [time, 1 on or 0 off, channel, pitch, loudness]
     const give = passNotes(a, b, speed, { noteOn: (ch, p, v, o) => events.push([o.time, 1, ch, p, v]),
@@ -735,8 +800,37 @@ const VisondPlayer = (() => {
     rolls().forEach((r, l) => add(rollChannel(l), r.label, cfg.rollProg[l], { 7: laneVolume(cfg, l, r), 10: r.pan_cc, 72: cfg.ring }));
     if (VISOND.events) add(DRUM_CHANNEL, "Drums", 0, { 72: 64 });
     notes.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
-    return { notes, channels, seconds, skipped: { notes: notes.filter((n) => !channels.some((c) => c.ch === n[2])).length,
+    const unfit = areas() ? fitMidiChannels(notes, channels) : 0;
+    return { notes, channels, seconds, skipped: { notes: unfit + notes.filter((n) => !channels.some((c) => c.ch === n[2])).length,
                                                   sources: sources.filter((x) => x.copy).length, song: songWanted() } };
+  }
+
+  // A MIDI file holds 16 channels: an area session's tracks go to one channel for each instrument they play (channels 0
+  // to 8 and 10 to 14), sniffs to channel 15, drums stay on 9. Notes of instruments past those 14 are left out; returns
+  // how many.
+  function fitMidiChannels(notes, channels) {
+    const free = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14], byProgram = new Map(), to = new Map(), out = [];
+    for (let i = 0; i < nTracks(); i++) {
+      const program = cfg.prog[i];
+      if (!byProgram.has(program) && free.length) {
+        const ch = free.shift();
+        byProgram.set(program, ch);
+        out.push({ ch, name: `Areas on ${(VISOND.soundfont.presets.find((x) => x[0] === program) || [0, `program ${program}`])[1]}`,
+                   program, cc: { 72: cfg.ring } });
+      }
+      if (byProgram.has(program)) to.set(channelOf(i), byProgram.get(program));
+    }
+    if (VISOND.sniff && !instOf(cfg.sniffProg)) { to.set(sniffChannel(), 15); out.push({ ch: 15, name: "Sniffs", program: cfg.sniffProg, cc: { 72: cfg.ring } }); }
+    to.set(DRUM_CHANNEL, DRUM_CHANNEL);
+    const drums = channels.find((c) => c.ch === DRUM_CHANNEL);
+    if (drums) out.push(drums);
+    const total = notes.length;
+    let k = 0;
+    for (const n of notes) if (to.has(n[2])) notes[k++] = [n[0], n[1], to.get(n[2]), n[3], n[4]];
+    notes.length = k;
+    const used = new Set(notes.map((n) => n[2]));
+    channels.splice(0, channels.length, ...out.filter((c) => used.has(c.ch)));
+    return total - k;
   }
 
   function shiftCanvases() {
@@ -775,6 +869,7 @@ const VisondPlayer = (() => {
   // one animation frame of playing (the self-test calls it on a stand-in for the audio engine)
   function frame() {
     const ctx = S.ctx, still = stillNow();
+    watchNotes();
     if (!held && still !== wasStill) {
       if (still && wasStill === false) showLoop();      // zoomed out until the loop fits: all of it into view
       wasStill = still; shiftCss = 0; shiftCanvases(); render();
@@ -955,6 +1050,7 @@ const VisondPlayer = (() => {
     S.synth.stopAll(true);
     songEnd(S.ctx, song); song = null;
     for (const x of sources) x.end(S.ctx);
+    warnUntil = 0; if (caution) caution.style.display = "none";
     // notes already handed over start within LOOK_S: silence them too, then rest the audio
     flushTimer = setTimeout(() => { if (!playing) S.synth.stopAll(true); }, (LOOK_S + 0.1) * 1000);
     suspendTimer = setTimeout(() => { if (!playing) S.ctx.suspend(); }, 700);
@@ -994,6 +1090,13 @@ const VisondPlayer = (() => {
   function showNow() {
     const el = document.getElementById("vnow");
     if (!el) return;
+    if (areas()) {
+      el.textContent = "Each area's octave and number of notes: the Areas menu." +
+        (playing ? ` Sounds playing now: ${S.synth.voiceCount} of at most ${cfg.cap}.` : "");
+      const sn = document.getElementById("vsniffnow");
+      if (sn && VISOND.sniff) { const q = sniffMap(cfg); sn.textContent = `${q.n} notes, ${noteName(q.low)} to ${noteName(q.high)}, in the Scale and Key above`; }
+      return;
+    }
     const m = pitchMap(cfg);
     el.textContent = `${m.notes} notes, ${noteName(m.low)} to ${noteName(m.high)}` +
       (m.fewer ? " (this scale has no more pitches)" : "") +
@@ -1018,6 +1121,7 @@ const VisondPlayer = (() => {
     if (S && song) song.bus.gain.setTargetAtTime(cfg.songVol, S.ctx.currentTime, 0.02);
     map = pitchMap(cfg);
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
+    if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate);
     showNow(); scheduleHash();
   }
 
@@ -1025,14 +1129,87 @@ const VisondPlayer = (() => {
     const b = document.getElementById("sonify");
     if (!b) return;
     b.textContent = loading ? "Loading…" : playing ? "Stop" : "Play";
-    for (const el of document.querySelectorAll("#vsound [data-key], #bar [data-key]")) {
+    for (const el of document.querySelectorAll("#vsound [data-key], #vareas [data-key], #bar [data-key]")) {
       const key = el.dataset.key, i = el.dataset.i;
       const v = i === undefined ? cfg[key] : cfg[key][+i];
       if (key === "rollVol") el.title = `${rolls()[+i].label} volume ${v} of 127 (MIDI volume; 127 is full)`;
       if (el.type === "checkbox") el.checked = !!v;
       else el.value = key === "speed" ? String(SPEEDS.reduce((a, s) => Math.abs(s[0] - v) < Math.abs(a - v) ? s[0] : a, SPEEDS[0][0])) : String(v);
     }
+    if (areas()) syncAll();
     showNow();
+  }
+
+  // ------------------------------------------------------------ the Areas menu (area sessions)
+  // One row for each area: Show (its rows in the picture), Sound, its instrument, the octave its notes start at, and the
+  // most notes its units are lumped into (1 to 36, Matt: "I want the options to go up to 36"). The top row sets every
+  // area at once. Opened and closed by the Areas button.
+  const OCTAVES = [1, 2, 3, 4, 5, 6, 7];
+  function areasMenu(gear, instruments, select, box) {
+    const button = document.createElement("button"); button.id = "vareasbtn"; button.textContent = "Areas";
+    button.title = "Each brain area: shown or hidden, sound on or off, instrument, octave and number of notes";
+    gear.after(button);
+    const menu = document.createElement("div"); menu.id = "vareas";
+    menu.style.cssText = "position:absolute;left:12px;top:52px;max-height:calc(100% - 90px);overflow:auto;z-index:6;" +
+      "background:#fff;border:1px solid #c9ced6;border-radius:8px;padding:8px 10px;font-size:12px;color:var(--ink);" +
+      "box-shadow:0 4px 16px rgba(0,0,0,.12);display:none";
+    document.body.appendChild(menu);
+    button.addEventListener("click", () => { button.blur(); menu.style.display = menu.style.display === "none" ? "block" : "none"; });
+    const rateRow = document.createElement("label"); rateRow.style.cssText = "display:block;margin:0 0 6px";
+    const rate = select([[0, "none"], ...MAX_RATES.map((v) => [v, `${v}`])], "maxRate", undefined, (e) => +e.value);
+    rate.title = "Units whose mean rate over the recording is above this are not drawn and play no notes";
+    rateRow.append("Max mean firing rate (spikes/s) ", rate);
+    menu.appendChild(rateRow);
+    const table = document.createElement("table"); table.style.borderCollapse = "collapse"; menu.appendChild(table);
+    const tr = (cells, tag = "td") => {
+      const r = document.createElement("tr");
+      for (const c of cells) { const d = document.createElement(tag); d.style.cssText = "padding:1px 5px;text-align:left;white-space:nowrap"; if (typeof c === "string") d.textContent = c; else d.appendChild(c); r.appendChild(d); }
+      table.appendChild(r); return r;
+    };
+    tr(["Area", "Units", "Show", "Sound", "Instrument", "Octave", "Notes"], "th");
+    const nums = (list) => list.map((v) => [v, String(v)]);
+    const all = (key, el, read) => {
+      el.dataset.all = key;
+      el.addEventListener("change", () => {
+        const v = read(el); el.blur();
+        if (v !== null) cfg[key] = cfg[key].map(() => v);
+        changed(); syncUI();
+      });
+      return el;
+    };
+    const check = () => { const c = document.createElement("input"); c.type = "checkbox"; return c; };
+    const pick = (entries) => { const s = document.createElement("select"); for (const [v, t] of [["", "…"], ...entries]) { const o = document.createElement("option"); o.value = v; o.textContent = t; s.appendChild(o); } return s; };
+    tr(["All areas", String(VISOND.n_units), all("show", check(), (e) => e.checked), all("on", check(), (e) => e.checked),
+        all("prog", pick(instruments), (e) => (e.value === "" ? null : +e.value)),
+        all("oct", pick(nums(OCTAVES)), (e) => (e.value === "" ? null : +e.value)),
+        all("nmax", pick(nums(Array.from({ length: areas().max_notes }, (_, i) => i + 1))), (e) => (e.value === "" ? null : +e.value))])
+      .style.borderBottom = "1px solid #c9ced6";
+    const hues = (typeof meta !== "undefined" && meta.probe_hues) || [];
+    for (let i = 0; i < nTracks(); i++) {
+      const name = document.createElement("span");
+      const swatch = document.createElement("span");
+      swatch.style.cssText = `display:inline-block;width:8px;height:8px;margin-right:5px;background:${hues[i] || "#888"}`;
+      name.append(swatch, trackName(i));
+      const units = document.createElement("span"); units.dataset.units = i; units.textContent = String(VISOND.tracks[i].units);
+      tr([name, units, box("show", i), box("on", i), select(instruments, "prog", i, (e) => +e.value),
+          select(nums(OCTAVES), "oct", i, (e) => +e.value),
+          select(nums(Array.from({ length: areas().max_notes }, (_, k) => k + 1)), "nmax", i, (e) => +e.value)]);
+    }
+  }
+  // the top row's controls show the value every area shares, else blank (a checkbox: half marked); the Units column, how
+  // many of each area's units the Max mean rate leaves, over all of them
+  function syncAll() {
+    const left = VISOND.tracks.map(() => 0);
+    for (let r = 0; r < VISOND.n_units; r++) if (!overRate(r)) left[VISOND.row_track[r]]++;
+    for (const el of document.querySelectorAll("#vareas [data-units]")) {
+      const i = +el.dataset.units, all = VISOND.tracks[i].units;
+      el.textContent = left[i] === all ? String(all) : `${left[i]}/${all}`;
+    }
+    for (const el of document.querySelectorAll("#vareas [data-all]")) {
+      const list = cfg[el.dataset.all], same = list.every((v) => v === list[0]);
+      if (el.type === "checkbox") { el.checked = same && !!list[0]; el.indeterminate = !same; }
+      else el.value = same ? String(list[0]) : "";
+    }
   }
 
   function setup() {
@@ -1040,7 +1217,14 @@ const VisondPlayer = (() => {
     cfg.prog = Array.from({ length: nTracks() }, (_, i) => VISOND.tracks[i].program ?? 0);     // the session may open a track on another instrument
     cfg.notes = VISOND.default_notes;
     cfg.len = VISOND.note_ms;
-    for (const e of VISOND.events || []) { cfg[evOn(e)] = true; cfg[evNote(e)] = e.drum_note; }
+    if (areas()) {
+      cfg.show = shownAtOpening();
+      cfg.on = shownAtOpening();
+      cfg.maxRate = 0;
+      cfg.oct = Array(nTracks()).fill(areas().default_octave);
+      cfg.nmax = Array(nTracks()).fill(areas().default_notes);
+    }
+    for (const e of VISOND.events || []) { cfg[evOn(e)] = !e.silent; cfg[evNote(e)] = e.drum_note; }     // a silent lane is marks only
     cfg.rollOn = rolls().map(() => true);
     cfg.rollProg = rolls().map((r) => r.program);
     cfg.rollVol = rolls().map((r) => r.volume_cc);       // each lane's MIDI volume (the sliders of a session with lane_volume start on these)
@@ -1144,17 +1328,23 @@ const VisondPlayer = (() => {
     head2("Pitch");
     row("Scale", select(Object.keys(VISOND.ladders).map((s) => [s, s]), "scale", undefined, (e) => e.value));
     row("Key", select(ROOTS.map((r) => [r, r]), "root", undefined, (e) => e.value));
+    if (!areas()) {               // an area session sets these per area, in the Areas menu
     row("Notes", number("notes", 1, VISOND.n_units, 1));
     row("Lowest note", select(Array.from({ length: 85 }, (_, i) => [i + 12, noteName(i + 12)]), "low", undefined, (e) => +e.value));
     const now = document.createElement("div"); now.id = "vnow"; panel.appendChild(now);
     head2("Spikes");
     for (let i = 0; i < nTracks(); i++)
       row(`${trackName(i)} (${VISOND.tracks[i].units} units)`, box("on", i), select(instruments, "prog", i, (e) => +e.value));
+    } else {
+      const now = document.createElement("div"); now.id = "vnow"; panel.appendChild(now);
+      areasMenu(gear, instruments, select, box);
+    }
     }
     if (VISOND.events) {
       head2("Drums");
       const drums = Array.from({ length: 47 }, (_, i) => [i + 35, DRUMS[i]]);
       for (const e of VISOND.events) {
+        if (e.silent) continue;
         const s = select(drums, evNote(e), undefined, (x) => +x.value);
         if (samples().length) {     // the standard kit, then the drum samples, each under its own heading
           const kit = document.createElement("optgroup"), own = document.createElement("optgroup");
@@ -1192,6 +1382,7 @@ const VisondPlayer = (() => {
 
     document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
     map = pitchMap(cfg);
+    if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate, true);
     syncUI();
   }
 
@@ -1201,9 +1392,10 @@ const VisondPlayer = (() => {
   let pendingHash = null;
   function toHash(p) {
     for (const k of KEYS) p.set("v" + k, typeof cfg[k] === "boolean" ? +cfg[k] : cfg[k]);
-    for (const e of VISOND.events || []) { p.set("v" + evOn(e), +cfg[evOn(e)]); p.set("v" + evNote(e), cfg[evNote(e)]); }
+    for (const e of VISOND.events || []) if (!e.silent) { p.set("v" + evOn(e), +cfg[evOn(e)]); p.set("v" + evNote(e), cfg[evNote(e)]); }
     p.set("von", cfg.on.map((x) => +x).join(""));
     p.set("vprog", cfg.prog.join("."));
+    if (areas()) { p.set("vshow", cfg.show.map((x) => +x).join("")); p.set("voct", cfg.oct.join(".")); p.set("vnmax", cfg.nmax.join(".")); p.set("vmaxRate", cfg.maxRate); }
     if (rolls().length) {
       p.set("vrollOn", cfg.rollOn.map((x) => +x).join("")); p.set("vrollProg", cfg.rollProg.join("."));
       if (VISOND.lane_volume) p.set("vrollVol", cfg.rollVol.join("."));
@@ -1224,6 +1416,7 @@ const VisondPlayer = (() => {
     if (ROOTS.includes(p.get("vroot"))) cfg.root = p.get("vroot");
     for (const k of ["retrig", "reverb", "sniffOn", "songOn", "spikesOn"]) if (p.has("v" + k)) cfg[k] = p.get("v" + k) === "1";
     for (const e of VISOND.events || []) {
+      if (e.silent) continue;
       if (p.has("v" + evOn(e))) cfg[evOn(e)] = p.get("v" + evOn(e)) === "1";
       const x = parseFloat(p.get("v" + evNote(e))); if (Number.isInteger(x) && ((x >= 35 && x <= 81) || sampleOf(x))) cfg[evNote(e)] = x;
     }
@@ -1231,6 +1424,14 @@ const VisondPlayer = (() => {
     if (on.length === cfg.on.length) cfg.on = [...on].map((c) => c === "1");
     const pr = (p.get("vprog") || "").split(".").map(Number);
     if (pr.length === cfg.prog.length && pr.every((x) => x >= 0 && x < 128)) cfg.prog = pr;
+    if (areas()) {
+      const sh = p.get("vshow") || "";
+      if (sh.length === cfg.show.length) cfg.show = [...sh].map((c) => c === "1");
+      const list = (k, lo, hi) => { const a = (p.get(k) || "").split(".").map(Number); return a.length === nTracks() && a.every((x) => Number.isInteger(x) && x >= lo && x <= hi) ? a : null; };
+      cfg.oct = list("voct", OCTAVES[0], OCTAVES[OCTAVES.length - 1]) || cfg.oct;
+      cfg.nmax = list("vnmax", 1, areas().max_notes) || cfg.nmax;
+      const mr = parseFloat(p.get("vmaxRate")); if (mr === 0 || MAX_RATES.includes(mr)) cfg.maxRate = mr;
+    }
     if (rolls().length && Object.hasOwn(VISOND.scale_maps, p.get("vlaneScale") || "")) cfg.laneScale = p.get("vlaneScale");
     if (ROOTS.includes(p.get("vlaneRoot"))) cfg.laneRoot = p.get("vlaneRoot");
     const ron = p.get("vrollOn") || "";
@@ -2226,7 +2427,141 @@ const VisondPlayer = (() => {
     return pitch < 0 ? "no sound" : noteName(pitch);
   };
 
-  return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, sniffNote, eventNote, rollNote,
+  // ------------------------------------------------------------ self-test of an area session (?areatest=1)
+  // Plays nothing aloud; every setting it changes is put back.
+  async function areaTest() {
+    const checks = [], ok = (name, pass, detail = "") => checks.push({ name, pass: !!pass, detail: typeof detail === "string" ? detail : JSON.stringify(detail) });
+    const TP = areas();
+    if (!TP) return { passed: 0, total: 0, checks, error: "not an area session" };
+    const keep = JSON.parse(JSON.stringify(cfg)), n = VISOND.n_units, nA = nTracks();
+    const rowsOf = []; { let r = 0; for (let a = 0; a < nA; a++) { const m = TP.notes[a][0].length; rowsOf.push([r, r + m]); r += m; } }
+    const restore = () => { for (const k of Object.keys(cfg)) delete cfg[k]; Object.assign(cfg, JSON.parse(JSON.stringify(keep))); };
+    try {
+      {   // the page's pitches against visond.py's own rule, for the session's settings
+        const bad = [];
+        for (const q of TP.checks) {
+          cfg.scale = q.scale; cfg.root = q.root; cfg.nmax = cfg.nmax.map(() => q.notes); cfg.oct = cfg.oct.map(() => q.octave);
+          const m = areaPitchMap(cfg);
+          q.pitch_by_area.forEach((want, a) => { const [r0, r1] = rowsOf[a]; if (!want.every((p, j) => m.pitch[r0 + j] === p) || want.length !== r1 - r0) bad.push([a, q.scale]); });
+        }
+        ok(`pitches: every area's, for ${TP.checks.length} settings, those visond.py's rule gives`, !bad.length, { bad: bad.slice(0, 6) });
+        restore();
+      }
+      {   // one area's octave and notes move its pitches only; a unit higher in its area is never lower in pitch
+        const base = areaPitchMap(cfg).pitch, a = TP.notes.findIndex((x) => x[0].length > 5);
+        cfg.oct[a] = 5; cfg.nmax[a] = 4;
+        const moved = areaPitchMap(cfg), other = [], mine = [];
+        for (let i = 0; i < n; i++) (i >= rowsOf[a][0] && i < rowsOf[a][1] ? mine : other).push(i);
+        const up = rowsOf.every(([r0, r1]) => { for (let i = r0 + 1; i < r1; i++) if (moved.pitch[i] > moved.pitch[i - 1]) return false; return true; });
+        ok("changing an area's octave and notes moves only its own pitches; within each area a row higher up is never lower",
+           other.every((i) => moved.pitch[i] === base[i]) && mine.some((i) => moved.pitch[i] !== base[i]) && moved.per[a].notes === 4 && moved.per[a].low >= 72 && up,
+           { area: trackName(a), per: moved.per[a] });
+        restore();
+      }
+      const mid = ticks[ticks.length >> 1] / FS;        // where the spikes are (the middle one)
+      {   // hiding areas: their rows leave the picture, the rest stay in order; ticking brings them back
+        cfg.show = cfg.show.map(() => true); cfg.maxRate = 0;
+        cfg.show[0] = false; cfg.show[6] = false;
+        showTracks(cfg.show, 0);
+        const L = LAY.visond, want = [];
+        for (let a = 0; a < nA; a++) if (cfg.show[a]) for (let r = rowsOf[a][0]; r < rowsOf[a][1]; r++) want.push(r);
+        const hidden = L.order.length === want.length && want.every((r, k) => L.order[k] === r) && L.Y === want.length && L.areaSegs.length === nA - 2;
+        cfg.show = cfg.show.map(() => true); showTracks(cfg.show, 0);
+        ok("hiding two areas leaves their rows out of the picture, the others in order; ticking them brings every row back",
+           hidden && LAY.visond.order.length === n && LAY.visond.areaSegs.length === nA, { rowsHidden: n - want.length });
+        restore(); showTracks(cfg.show, cfg.maxRate);
+      }
+      {   // Max mean rate: units above it leave the picture and play no notes, the rest as before
+        cfg.show = cfg.show.map(() => true); cfg.on = cfg.on.map(() => true); cfg.sniffOn = false; for (const e of VISOND.events || []) cfg[evOn(e)] = false;
+        const limit = 10, a0 = mid - 0.5, b0 = mid + 0.5;
+        const count = () => { let k = 0; const give = passNotes(a0, b0, 1, { noteOn: () => k++, noteOff: () => {} }); for (let t = 0; t <= b0 - a0 + CLIP_STEP; t += CLIP_STEP) give(t); return k; };
+        const i0 = lowerBound(ticks, Math.ceil(a0 * FS)), i1 = lowerBound(ticks, Math.ceil(b0 * FS));
+        let want = 0; for (let q = i0; q < i1; q++) if (meta.rows.r0[rows[q]] <= limit) want++;
+        cfg.maxRate = 0; const all = count();
+        cfg.maxRate = limit; const got = count(); showTracks(cfg.show, limit);
+        const kept = meta.rows.r0.filter((r) => r <= limit).length;
+        ok(`Max mean rate ${limit}: only units at or under it are drawn and heard`,
+           all === i1 - i0 && got === want && got < all && LAY.visond.order.length === kept && LAY.visond.order.every((r) => meta.rows.r0[r] <= limit),
+           { notesAll: all, notesAtMost: got, unitsKept: kept });
+        restore(); showTracks(cfg.show, cfg.maxRate);
+      }
+      {   // the whole session at full zoom: the picture's counts add up to every spike (Firefox drew none of them when
+          // they went to the GPU in one call)
+        cfg.show = cfg.show.map(() => true); showTracks(cfg.show, 0);
+        const view = { T0: ticks[0], dT: (ticks[ticks.length - 1] + 1 - ticks[0]) / layout.W, n0: 0, n1: lay().Y };
+        const r = computeValues(view, layout.W, layout.H, state.mode, state.eps, "points");
+        const px = new Float32Array(4 * layout.W * r.R);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, res.counts.fbo); gl.readPixels(0, 0, layout.W, r.R, gl.RGBA, gl.FLOAT, px);
+        let counted = 0; for (let i = 0; i < px.length; i += 4) counted += px[i];
+        ok("at full zoom every spike of the session is counted in the picture", counted === ticks.length, { counted, spikes: ticks.length });
+        restore(); showTracks(cfg.show, cfg.maxRate); requestRender();
+      }
+      if (TP.default_shown) {
+        const open = shownAtOpening(), names = open.map((x, i) => (x ? trackName(i) : null)).filter(Boolean);
+        ok(`the page opens with only ${TP.default_shown.join(", ")} shown and sounding`, names.join() === TP.default_shown.join(), { names });
+      }
+      {   // sound: an area switched off gives no notes on its channel, the others the same
+        const a0 = mid - 0.5, b0 = mid + 0.5;
+        const count = () => { const c = new Map(); const give = passNotes(a0, b0, 1, { noteOn: (ch) => c.set(ch, (c.get(ch) || 0) + 1), noteOff: () => {} }); for (let t = 0; t <= b0 - a0 + CLIP_STEP; t += CLIP_STEP) give(t); return c; };
+        cfg.on = cfg.on.map(() => true);
+        const all = count(), busy = [...all.entries()].filter(([ch]) => ch !== DRUM_CHANNEL && ch !== sniffChannel()).sort((x, y) => y[1] - x[1])[0][0];
+        const a = Array.from({ length: nA }, (_, i) => i).find((i) => channelOf(i) === busy);
+        cfg.on[a] = false;
+        const off = count(), same = [...all.entries()].every(([ch, k]) => ch === busy || off.get(ch) === k);
+        ok("an area with Sound unticked plays no notes; every other area's notes stay the same", !off.get(busy) && same, { area: trackName(a), notesOff: all.get(busy) });
+        restore();
+      }
+      {   // channels past 16: an area on one of them is heard, from the synth the page builds
+        const late = Array.from({ length: nA }, (_, i) => i).filter((i) => channelOf(i) > 15).sort((x, y) => TP.notes[y][0].length - TP.notes[x][0].length)[0];
+        const channels = lastChannelUsed() + 1;
+        cfg.on = cfg.on.map((_, i) => i === late); cfg.sniffOn = false; for (const e of VISOND.events || []) cfg[evOn(e)] = false;
+        const r = await renderSound(mid, mid + 2, 1, 2), x = r.channels[0];
+        const rms = Math.sqrt(x.reduce((q, v) => q + v * v, 0) / x.length);
+        const off = new OfflineAudioContext(2, 4800, 48000), synth = await buildSynth(off), have = synth.midiChannels.length;
+        ok(`channels past 16: the synth has ${channels} channels, and an area on channel ${channelOf(late)} is heard alone`,
+           have >= channels && r.notes > 0 && rms > 1e-3, { area: trackName(late), channel: channelOf(late), synthChannels: have, notes: r.notes, rms: +rms.toFixed(4) });
+        restore();
+      }
+      {   // the address keeps Show, Octave and Notes
+        cfg.show[2] = false; cfg.oct[3] = 6; cfg.nmax[4] = 36;
+        const q = new URLSearchParams(); toHash(q); restore(); readSettings(q);
+        const got = [cfg.show[2], cfg.oct[3], cfg.nmax[4]];
+        restore();
+        ok("the address keeps each area's Show, Octave and Notes", got[0] === false && got[1] === 6 && got[2] === 36, { got });
+      }
+      {   // MIDI file: at most 16 channels, one per instrument, every note kept when they fit
+        cfg.on = cfg.on.map(() => true); cfg.maxRate = 0;
+        const one = midiOf(mid, mid + 1, 1, 1), count = one.notes.length;
+        cfg.prog[0] = 12;
+        const two = midiOf(mid, mid + 1, 1, 1);
+        const ok16 = [one, two].every((m) => m.channels.length <= 16 && m.channels.every((c) => c.ch >= 0 && c.ch < 16) && m.notes.every((x) => m.channels.some((c) => c.ch === x[2])));
+        ok("MIDI file: channels 0 to 15 only, one for each instrument the areas play, and every note on one of them",
+           ok16 && one.skipped.notes === 0 && two.channels.length === one.channels.length + 1 && two.notes.length === count,
+           { notes: count, channels: two.channels.map((c) => [c.ch, c.name]) });
+        restore();
+      }
+      {   // the warning shows while the synth is at its limit, and goes 2 s later
+        const real = S, wasPlaying = playing;
+        let voices = cfg.cap;
+        S = { synth: { get voiceCount() { return voices; } } }; playing = true; handed = 1000; rateMark = performance.now() - 1000;
+        const t = performance.now();
+        watchNotes(t);
+        const on = caution && caution.style.display === "block" && /Too many notes/.test(caution.textContent);
+        voices = 10; watchNotes(t + 2500);
+        const off = caution.style.display === "none";
+        S = real; playing = wasPlaying; warnUntil = 0; caution.style.display = "none";
+        ok("the warning shows while the synth is at its limit of sounds, with the notes a second, and goes once it has been under it for 2 s",
+           on && off && /about 1000 spike notes/.test(caution.textContent), { text: caution.textContent });
+      }
+    } catch (err) {
+      ok("the area self-test ran", false, String(err && err.stack || err));
+    } finally {
+      restore(); showTracks(cfg.show, cfg.maxRate); map = pitchMap(cfg); syncUI(); requestRender(); scheduleHash();     // (the address too)
+    }
+    return { passed: checks.filter((c) => c.pass).length, total: checks.length, checks };
+  }
+
+  return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, areaTest, sniffNote, eventNote, rollNote,
            setLoop, clearLoop, mark, holdView, say, setSaving, poseStart, pose, poseEnd, renderSound, midiOf, addSource,
            loadSoundFont,                                // the instrument file, checked (spiral_sound.js reads its samples)
            get loop() { return loop; },
