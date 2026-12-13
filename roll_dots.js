@@ -23,9 +23,10 @@ const RollDots = (() => {
   // Matt, 2026-12-11, of the first dots (radius 6.5 px, a black rim, a 1 s fade): "your dots on the fish suck. make them much
   // smaller, no black outline and they should fade much more quickly. don't follow the fish. appear where you appear, and then
   // fade". So: a small plain dot, and a fade of a tenth of a second of the recording.
-  const DEF = { on: true, fade: 0.1, size: 2.5 };      // fade: seconds of recording; size: the dot's radius, CSS px
+  // Matt, 2026-12-12: "default dot size should be 5, top of the range should be 8". So the dot opens at 5 px and the menu runs to 8.
+  const DEF = { on: true, fade: 0.1, size: 5 };        // fade: seconds of recording; size: the dot's radius, CSS px
   const FADES = [0.05, 0.1, 0.2, 0.5, 1, 2];
-  const SIZES = [1.5, 2, 2.5, 3, 4, 6];
+  const SIZES = [1.5, 2, 2.5, 3, 4, 5, 6, 8];
   const set = { ...DEF };
   let lanes = [], cv = null, g = null, drawnKey = "", ui = null, clipLayer = null;
 
@@ -202,7 +203,8 @@ const RollDots = (() => {
       const cx0 = R.x + top.x * R.scale, cy0 = R.y + top.y * R.scale, inside = px(cx0 + rad - 2.5, cy0), outside = px(cx0 + rad + 1.5, cy0);
       return inside[3] === 255 && Math.abs(inside[0] - 0xC9) <= 1 && Math.abs(inside[1] - 0x90) <= 1 && Math.abs(inside[2] - 0xD4) <= 1 && outside[3] === 0;
     })());
-    ok("the defaults are a small plain dot (radius 2.5 px) and a fade of 0.1 s of the recording, both in the menus", DEF.size === 2.5 && DEF.fade === 0.1 && SIZES.includes(DEF.size) && FADES.includes(DEF.fade));
+    ok("the defaults are a plain dot (radius 5 px) and a fade of 0.1 s of the recording, both in the menus, and the Size menu runs up to 8 px", DEF.size === 5 && DEF.fade === 0.1 && SIZES.includes(DEF.size) && FADES.includes(DEF.fade) &&
+       Math.max(...SIZES) === 8 && SIZES.every((z, k) => k === 0 || z > SIZES[k - 1]));
     // the session's own
     const own = lanes;
     if (own.length && VISOND && VISOND.rolls) {
@@ -243,11 +245,11 @@ const RollDots = (() => {
            set.fade === saved.fade && set.size === saved.size && set.on === saved.on, moved);
       }
       const keep = { ...set };
-      const q = new URLSearchParams(); set.on = false; set.fade = 2; set.size = 6; toHash(q); set.on = true; set.fade = 0.1; set.size = 2.5; fromHash(q);
+      const q = new URLSearchParams(); set.on = false; set.fade = 2; set.size = 8; toHash(q); set.on = true; set.fade = 0.1; set.size = 2.5; fromHash(q);
       const back = { ...set }; Object.assign(set, keep);
       const old = new URLSearchParams("vdots=1&vdotfade=1"), kept = { ...set }; fromHash(old);
-      ok("the settings go to the address and come back; an address of the first version's names (1 s fade) changes none", q.get("vdotsOn") === "0" && q.get("vdotsFade") === "2" && q.get("vdotsSize") === "6" &&
-         back.on === false && back.fade === 2 && back.size === 6 && set.fade === kept.fade && set.size === kept.size, [...q.entries()]);
+      ok("the settings go to the address and come back; an address of the first version's names (1 s fade) changes none", q.get("vdotsOn") === "0" && q.get("vdotsFade") === "2" && q.get("vdotsSize") === "8" &&
+         back.on === false && back.fade === 2 && back.size === 8 && set.fade === kept.fade && set.size === kept.size, [...q.entries()]);
       if (clipLayer) {
         const lay = clipLayer(T);
         ok("Save clip has the dots as a layer: a canvas the size of the video panel, drawn for the frame's time", !!lay && lay.canvas === cv && lay.w === layout.sw && lay.h === layout.videoH, lay && { x: lay.x, y: lay.y, w: lay.w, h: lay.h });
