@@ -95,7 +95,11 @@ const VisondPlayer = (() => {
   const areas = () => VISOND.track_pitch || null;
   // the areas a session opens with, shown and sounding (track_pitch.default_shown; Matt, 2026-12-13: "make it default to
   // only RT on, rest off"), else all
-  const shownAtOpening = () => VISOND.tracks.map((t) => !areas().default_shown || areas().default_shown.includes(t.name));
+  const atOpening = (names) => VISOND.tracks.map((t) => !names || names.includes(t.name));
+  const shownAtOpening = () => atOpening(areas().default_shown);
+  // and those with sound (track_pitch.default_on; Matt, 2026-12-13: "everything showing but only V2/3 playing"), else
+  // those shown
+  const soundingAtOpening = () => atOpening(areas().default_on || areas().default_shown);
   // a unit left out by the Areas menu's "Max mean rate" (Matt, 2026-12-13: "a cutoff for max mean firing rate"): its
   // row is not drawn and its spikes play no note. meta.rows.r0: each row's mean rate over the recording.
   const MAX_RATES = [50, 40, 30, 20, 15, 10, 5, 2, 1];
@@ -607,8 +611,9 @@ const VisondPlayer = (() => {
     if (!caution) {
       if (!show) return;
       caution = document.createElement("div"); caution.id = "vcaution";
-      caution.style.cssText = "position:absolute;left:50%;transform:translateX(-50%);top:6px;z-index:5;background:#fff3cd;" +
-        "border:1px solid #b98900;border-radius:6px;padding:6px 12px;font-size:13px;color:#5c4400;white-space:nowrap";
+      // at the bottom right (Matt, 2026-12-13: "put the too many notes notice at the bottom right instead of top middle")
+      caution.style.cssText = "position:absolute;right:8px;bottom:8px;max-width:340px;z-index:5;background:#fff3cd;" +
+        "border:1px solid #b98900;border-radius:6px;padding:6px 12px;font-size:13px;color:#5c4400";
       document.getElementById("stage").appendChild(caution);
     }
     caution.style.display = show ? "block" : "none";
@@ -1219,7 +1224,7 @@ const VisondPlayer = (() => {
     cfg.len = VISOND.note_ms;
     if (areas()) {
       cfg.show = shownAtOpening();
-      cfg.on = shownAtOpening();
+      cfg.on = soundingAtOpening();
       cfg.maxRate = 0;
       cfg.oct = Array(nTracks()).fill(areas().default_octave);
       cfg.nmax = Array(nTracks()).fill(areas().default_notes);
@@ -2496,9 +2501,13 @@ const VisondPlayer = (() => {
         ok("at full zoom every spike of the session is counted in the picture", counted === ticks.length, { counted, spikes: ticks.length });
         restore(); showTracks(cfg.show, cfg.maxRate); requestRender();
       }
-      if (TP.default_shown) {
-        const open = shownAtOpening(), names = open.map((x, i) => (x ? trackName(i) : null)).filter(Boolean);
-        ok(`the page opens with only ${TP.default_shown.join(", ")} shown and sounding`, names.join() === TP.default_shown.join(), { names });
+      if (TP.default_shown || TP.default_on) {
+        const names = (set) => set.map((x, i) => (x ? trackName(i) : null)).filter(Boolean);
+        const all = VISOND.tracks.map((t) => t.name), shown = TP.default_shown || all, on = TP.default_on || shown;
+        const same = (got, want) => got.length === want.length && want.every((n) => got.includes(n));
+        ok(`the page opens with ${TP.default_shown ? shown.join(", ") : "every area"} shown and ${on.join(", ")} sounding`,
+           same(names(shownAtOpening()), shown) && same(names(soundingAtOpening()), on),
+           { shown: names(shownAtOpening()).length, sounding: names(soundingAtOpening()) });
       }
       {   // sound: an area switched off gives no notes on its channel, the others the same
         const a0 = mid - 0.5, b0 = mid + 0.5;
@@ -2509,6 +2518,20 @@ const VisondPlayer = (() => {
         cfg.on[a] = false;
         const off = count(), same = [...all.entries()].every(([ch, k]) => ch === busy || off.get(ch) === k);
         ok("an area with Sound unticked plays no notes; every other area's notes stay the same", !off.get(busy) && same, { area: trackName(a), notesOff: all.get(busy) });
+        restore();
+      }
+      if (sampleInstruments().length && VISOND.sniff) {   // a sample instrument on the sniffs' channel (past 16 here): it
+        cfg.on = cfg.on.map(() => false); cfg.sniffOn = true; for (const e of VISOND.events || []) cfg[evOn(e)] = false;   // sounds, and is not the tom
+        const heard = async (prog) => { cfg.sniffProg = prog; const r = await renderSound(mid, mid + 2, 1, 2); return r.channels[0]; };
+        const rmsOf = (x) => Math.sqrt(x.reduce((q, v) => q + v * v, 0) / x.length);
+        const tom = await heard(117), kicks = [];
+        for (let i = 0; i < sampleInstruments().length; i++) {
+          const x = await heard(SAMPLE_BASE + i);
+          let diff = 0; for (let k = 0; k < x.length; k++) diff += Math.abs(x[k] - tom[k]);
+          kicks.push({ name: sampleInstruments()[i].name, rms: +rmsOf(x).toFixed(4), differsFromTom: diff > 1 });
+        }
+        ok(`sniffs on each ${VISOND.drum_samples.name} instrument are heard, on channel ${sniffChannel()}`,
+           sniffChannel() > 15 && kicks.every((k) => k.rms > 0.005 && k.differsFromTom), { kicks, tom: +rmsOf(tom).toFixed(4) });
         restore();
       }
       {   // channels past 16: an area on one of them is heard, from the synth the page builds

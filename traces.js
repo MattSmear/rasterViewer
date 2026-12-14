@@ -1124,10 +1124,18 @@ const Traces = (() => {
       return;
     }
     g.textAlign = "right"; g.textBaseline = "middle";
-    const two = withUnit && R.h >= 30 && tr.unit;
-    g.font = "12px Arial"; g.fillStyle = ink;
-    g.fillText(tr.label, px - 40, R.y + R.h / 2 - (two ? 7 : 0));
-    if (two) { g.font = "11px Arial"; g.fillStyle = ink2; g.fillText(`(${tr.unit})`, px - 40, R.y + R.h / 2 + 8); }
+    // the lane's name is its axis title (titlePx); the unit goes under it where the lane is tall enough, else beside it
+    const size = titlePx(), two = withUnit && R.h >= 2.4 * size && tr.unit;
+    g.font = `${size}px Arial`; g.fillStyle = ink;
+    g.fillText(!two && withUnit && R.h >= 30 && tr.unit ? `${tr.label} (${tr.unit})` : tr.label, px - 40, R.y + R.h / 2 - (two ? 0.55 * size : 0));
+    if (two) { g.font = `${size - 1}px Arial`; g.fillStyle = ink2; g.fillText(`(${tr.unit})`, px - 40, R.y + R.h / 2 + 0.6 * size); }
+  }
+  // how wide the shown lanes' names are at the axis titles' size: the left margin holds them (viewer.js computeLayout)
+  let ruler = null;
+  function titleWidth() {
+    ruler = ruler || document.createElement("canvas").getContext("2d");
+    ruler.font = `${titlePx()}px Arial`;
+    return visible().reduce((w, t) => Math.max(w, ruler.measureText(t.label + (t.unit ? ` (${t.unit})` : "")).width), 0);
   }
   // What is under the pointer: right of the lane (room is there when the window is wide), in a narrow
   // window inside the lane, at its right.
@@ -1249,7 +1257,7 @@ const Traces = (() => {
   function hideAt(m) {
     const y = m.y - layout.traceY;
     const L = lanes().find(({ R }) => y >= R.y - LANE_GAP / 2 && y <= R.y + R.h + LANE_GAP / 2);
-    if (!L || m.x < layout.x - 140 || m.x > layout.x + layout.w) return false;
+    if (!L || m.x < (VISOND ? 0 : layout.x - 140) || m.x > layout.x + layout.w) return false;
     L.tr.hidden = true; hoverX = null; relayout();
     return true;
   }
@@ -2062,7 +2070,7 @@ const Traces = (() => {
 
   // whether the lane named `name` is hidden (right-click), for what is drawn over the video (roll_dots.js)
   const laneHidden = (name) => { const t = list.find((x) => x.name === name); return !!(t && t.hidden); };
-  return { load, setup, panel, spare, place, draw, hit, hideAt, toHash, fromHash, test, audioTest, imageTest, audio, grow, canvas, pending, failed, retry, laneHidden,
+  return { load, setup, panel, spare, place, draw, titleWidth, hit, hideAt, toHash, fromHash, test, audioTest, imageTest, audio, grow, canvas, pending, failed, retry, laneHidden,
            get count() { return list.length; },
            get debug() { return { list, frac, lanes: lanes(), aggregate, lanePath, drawLane, valueAt,
                                   drawEvents, eventsNear, eventsText, rawWindow, makeBlocksTrace, specColumns, specPiece, specReadout,

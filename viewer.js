@@ -13,7 +13,8 @@
 
 const DATA = "data/";
 let TOP = 52;                                 // (a ViSoND session, which has no overview strip, makes it smaller)
-const L = 150, RM = 118, BOT = 50;            // stage margins (CSS px) around the raster
+const L = 150, RM = 118;                      // stage margins (CSS px) around the raster
+let BOT = 50;                                 // below it; a ViSoND page, with its larger axis titles, has more (computeLayout)
 // A ViSoND page in a narrow window (a phone held upright; Matt, 2026-12-06: "the text takes too much space")
 // has smaller margins, the axis titles and track names left out, the lanes' names inside the lanes, the
 // colour bar narrow with no title, and a menu of fewer controls (visond_mode.js, index.html).
@@ -23,6 +24,19 @@ function compactView() { return typeof VISOND !== "undefined" && !!VISOND && win
 // lanes take the height under the video (traces.js).
 function noUnits() { return typeof VISOND !== "undefined" && !!VISOND && VISOND.raster === false; }
 const OV_Y = 8, OV_H = 30;                      // overview strip (CSS px from stage top)
+// The size of an axis title. ViSoND pages: 1.5 times the original 12 px (Matt, 2026-12-13: "doubled is too big,
+// multiply previous size by 1.5"); a narrow window and the original viewer's own pages keep theirs.
+function titlePx() { return typeof VISOND !== "undefined" && !!VISOND && !compactView() ? 18 : 12; }
+// An axis title as lines no longer than `room` px in the context's font (a long one at the larger size does not fit its
+// axis on one line).
+function titleLines(g, text, room) {
+  const words = text.split(" "), lines = [words[0]];
+  for (const w of words.slice(1)) {
+    const longer = `${lines[lines.length - 1]} ${w}`;
+    if (g.measureText(longer).width <= room) lines[lines.length - 1] = longer; else lines.push(w);
+  }
+  return lines;
+}
 const IS_MAC = /Mac/.test(navigator.platform || navigator.userAgent);
 
 const DEPTH_H = 15;   // um: height of a unit's band when plotted by depth (NP2.0 site pitch)
@@ -990,18 +1004,38 @@ function cellCPU(v, W, H, j, k, norm, eps, L = lay(), spikes = state.spikes) {
 }
 
 // ---------------------------------------------------------------- layout and view
+const unitAxisTitle = (L) => (L.name === "rows" ? "Neuron (probe, shank, depth: shallow at top)"
+  : L.name === "depth" ? `Position along shank, to scale (${DEPTH_H} µm per neuron; shallow at top)`
+  : VISOND && L.axis ? L.axis : "Neuron, " + (L.axis || "Rastermap order"));
+const bandName = (i) => (VISOND && VISOND.tracks && VISOND.tracks[i] && VISOND.tracks[i].name) || `track ${i + 1}`;
+// CSS px of left margin that hold the units' turned title, at its lines for a raster `ph` tall, then the names beside
+// the bands (12 px, their right edge 56 px from the raster)
+function unitAxisRoom(ph) {
+  if (noUnits() || !LAY[state.ymode]) return 0;
+  const g = document.createElement("canvas").getContext("2d");
+  g.font = `${titlePx()}px Arial`;
+  const lines = titleLines(g, unitAxisTitle(lay()), ph - 8).length;
+  g.font = "12px Arial";
+  const names = Math.max(0, ...meta.segments.map((s) => g.measureText(bandName(s.probe)).width));
+  return lines * 1.15 * titlePx() + 10 + names + 56;
+}
 function computeLayout() {
   const stage = document.getElementById("stage");
   const dpr = window.devicePixelRatio || 1;
   const sw = stage.clientWidth, sh = stage.clientHeight;
-  const cp = compactView(), mL = cp ? L_COMPACT : L, mR = cp ? RM_COMPACT : RM;
-  const pw = Math.max(50, sw - mL - mR), phAll = Math.max(50, sh - TOP - BOT);
+  const cp = compactView(), mR = cp ? RM_COMPACT : RM;
+  // a ViSoND page's axis titles are larger (titlePx): the bottom margin holds the time axis title, and the left one
+  // (below) the longest lane title and the units' title with the names beside their bands
+  BOT = VISOND && !cp ? 56 : 50;
+  const phAll = Math.max(50, sh - TOP - BOT);
   // height for the video above the lanes (a ViSoND session; 0 without one): its own, grown into the room that hidden
   // lanes leave (Matt, 2026-12-10)
   const vOwn = VideoPanel.panel(phAll, sw), spare = Traces.spare(phAll, phAll - vOwn.gap - vOwn.h);
   const vp = VideoPanel.panel(phAll, sw, spare);
   const tp = Traces.panel(phAll, phAll - vp.gap - vp.h, vp.grow);   // height for the behavioral traces under the raster
   const ph = noUnits() ? 0 : phAll - vp.gap - vp.h - tp.gap - tp.h;
+  const mL = cp ? L_COMPACT : VISOND ? Math.max(L, Math.ceil(Traces.titleWidth()) + 46, Math.ceil(unitAxisRoom(ph))) : L;
+  const pw = Math.max(50, sw - mL - mR);
   const b = state.block;
   const W = Math.max(4, Math.floor(pw * dpr / b)), H = Math.max(4, Math.floor(ph * dpr / b));
   const x0 = Math.round(mL * dpr) / dpr, y0 = Math.round(TOP * dpr) / dpr;  // whole device px
@@ -1156,7 +1190,8 @@ function drawOverlay() {
     ctx.beginPath(); ctx.moveTo(xx, ay); ctx.lineTo(xx, ay + 5); ctx.stroke();
     ctx.fillText(fmtNum(t, step), xx, ay + 8);
   }
-  ctx.fillStyle = ink; ctx.fillText("Time (s)", px + pw / 2, ay + 28);
+  ctx.fillStyle = ink; ctx.font = `${titlePx()}px Arial`; ctx.fillText("Time (s)", px + pw / 2, ay + 28);
+  ctx.font = "12px Arial";
   drawLoop(ctx);
   if (noUnits()) { Sonify.drawHead(ctx); return; }     // no unit axis and no color bar
 
@@ -1179,7 +1214,7 @@ function drawOverlay() {
       ctx.fillText(q.toLocaleString("en-US"), px - 16, yOf(q));
     if (VISOND) for (const sg of L.areaSegs || meta.segments) {      // name each track beside its band
       const ya = Math.max(py, yOf(sg.start)), yb = Math.min(py + ph, yOf(sg.end));
-      if (yb - ya >= 14 && !compactView()) ctx.fillText(VISOND && VISOND.tracks && VISOND.tracks[sg.probe] && VISOND.tracks[sg.probe].name || `track ${sg.probe + 1}`, px - 46, (ya + yb) / 2);
+      if (yb - ya >= 14 && !compactView()) ctx.fillText(bandName(sg.probe), px - 56, (ya + yb) / 2);
     }
   } else {
     // probe and shank bands with labels; clicking a label (or band) zooms to it
@@ -1211,11 +1246,11 @@ function drawOverlay() {
     }
   }
   ctx.restore();
-  if (!compactView()) { ctx.save(); ctx.translate(16, py + ph / 2); ctx.rotate(-Math.PI / 2);
-  ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = "12px Arial";
-  ctx.fillText(L.name === "rows" ? "Neuron (probe, shank, depth: shallow at top)"
-    : L.name === "depth" ? `Position along shank, to scale (${DEPTH_H} µm per neuron; shallow at top)`
-    : VISOND && L.axis ? L.axis : "Neuron, " + (L.axis || "Rastermap order"), 0, 0);
+  if (!compactView()) { ctx.save();
+  ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.font = `${titlePx()}px Arial`;
+  const lines = titleLines(ctx, unitAxisTitle(L), ph - 8), lh = 1.15 * titlePx();
+  ctx.translate(Math.max(16, lines.length * lh / 2 + 4), py + ph / 2); ctx.rotate(-Math.PI / 2);    // read upward
+  lines.forEach((s, i) => ctx.fillText(s, 0, (i - (lines.length - 1) / 2) * lh));
   ctx.restore(); }
 
   // an area session: a line across the picture where one area's rows end and the next's begin (Matt, 2026-12-13: "need
@@ -1275,13 +1310,14 @@ function drawOverlay() {
   // "rotate the label 180 degrees so that its bottom faces the color bar"); the original reads upward.
   if (cp) { ctx.fillStyle = ink2; ctx.textAlign = "center"; ctx.textBaseline = "bottom"; ctx.fillText("rate", cx + cw / 2 + 4, py - 3); Sonify.drawHead(ctx); return; }   // (the title is in Help)
   ctx.save(); ctx.translate(cx + cw + 62, py + ph / 2); ctx.rotate(VISOND ? Math.PI / 2 : -Math.PI / 2);
-  ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.font = "12px Arial";
+  ctx.fillStyle = ink; ctx.textAlign = "center"; ctx.font = `${titlePx()}px Arial`;
   const what = { all: "firing rate", tonic: "tonic firing rate", burst: "burst-spike rate",
                  onset: "burst rate", overlay: "burst (B) and tonic (T) rates" }[state.spikes];
   const unit = state.spikes === "onset" ? "bursts/s" : "spikes/s";
-  ctx.fillText(state.mode === "pct" ? "Spikes per s (normalized)"
-               : state.mode === "abs" ? `Mean ${what} (${unit})`
-               : `${what[0].toUpperCase() + what.slice(1)} / (session mean + ${state.eps} spikes/s)`, 0, 0);
+  const bar = titleLines(ctx, state.mode === "pct" ? "Spikes per s (normalized)"
+    : state.mode === "abs" ? `Mean ${what} (${unit})`
+    : `${what[0].toUpperCase() + what.slice(1)} / (session mean + ${state.eps} spikes/s)`, ph);
+  bar.forEach((s, i) => ctx.fillText(s, 0, (i - (bar.length - 1) / 2) * 1.15 * titlePx()));
   ctx.restore();
   Sonify.drawHead(ctx);
 }
