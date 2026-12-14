@@ -1227,7 +1227,11 @@ const VisondPlayer = (() => {
       cfg.on = soundingAtOpening();
       cfg.maxRate = 0;
       cfg.oct = Array(nTracks()).fill(areas().default_octave);
-      cfg.nmax = Array(nTracks()).fill(areas().default_notes);
+      cfg.nmax = VISOND.tracks.map((t) => t.notes ?? areas().default_notes);     // (an area may open with its own number)
+    }
+    if (VISOND.sniff && VISOND.sniff.opening_instrument != null) {   // the sniffs' instrument the session opens on:
+      const o = VISOND.sniff.opening_instrument, j = sampleInstruments().findIndex((x) => x.name === o);   // a sample's name
+      if (j >= 0) cfg.sniffProg = SAMPLE_BASE + j; else if (Number.isInteger(o)) cfg.sniffProg = o;       // or a program
     }
     for (const e of VISOND.events || []) { cfg[evOn(e)] = !e.silent; cfg[evNote(e)] = e.drum_note; }     // a silent lane is marks only
     cfg.rollOn = rolls().map(() => true);
@@ -2509,6 +2513,15 @@ const VisondPlayer = (() => {
            same(names(shownAtOpening()), shown) && same(names(soundingAtOpening()), on),
            { shown: names(shownAtOpening()).length, sounding: names(soundingAtOpening()) });
       }
+      if (VISOND.tracks.some((t) => t.program || t.notes) || (VISOND.sniff && VISOND.sniff.opening_instrument != null)) {
+        const want = VISOND.sniff && VISOND.sniff.opening_instrument, inst = instOf(keep.sniffProg);
+        const own = VISOND.tracks.map((t, i) => [t, i]).filter(([t]) => t.program || t.notes);
+        ok(`the page opens with ${own.map(([t]) => `${t.name} on program ${t.program} with ${t.notes ?? TP.default_notes} notes`).join(", ")}` +
+           `${want != null ? `, sniffs on ${want}` : ""}`,
+           own.every(([t, i]) => keep.prog[i] === t.program && keep.nmax[i] === (t.notes ?? TP.default_notes)) &&
+           (want == null || (inst ? inst.name === want : keep.sniffProg === want)),
+           { prog: own.map(([, i]) => keep.prog[i]), notes: own.map(([, i]) => keep.nmax[i]), sniff: inst ? inst.name : keep.sniffProg });
+      }
       {   // sound: an area switched off gives no notes on its channel, the others the same
         const a0 = mid - 0.5, b0 = mid + 0.5;
         const count = () => { const c = new Map(); const give = passNotes(a0, b0, 1, { noteOn: (ch) => c.set(ch, (c.get(ch) || 0) + 1), noteOff: () => {} }); for (let t = 0; t <= b0 - a0 + CLIP_STEP; t += CLIP_STEP) give(t); return c; };
@@ -2553,7 +2566,7 @@ const VisondPlayer = (() => {
         ok("the address keeps each area's Show, Octave and Notes", got[0] === false && got[1] === 6 && got[2] === 36, { got });
       }
       {   // MIDI file: at most 16 channels, one per instrument, every note kept when they fit
-        cfg.on = cfg.on.map(() => true); cfg.maxRate = 0;
+        cfg.on = cfg.on.map(() => true); cfg.maxRate = 0; cfg.sniffProg = 117;
         const one = midiOf(mid, mid + 1, 1, 1), count = one.notes.length;
         cfg.prog[0] = 12;
         const two = midiOf(mid, mid + 1, 1, 1);
