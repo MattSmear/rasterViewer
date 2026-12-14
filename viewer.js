@@ -11,7 +11,10 @@
 // An image lane (traces.js, kind "image": the rotating waves) has its own self-test, ?imagetest=1.
 "use strict";
 
-const DATA = "data/";
+// a session may carry a copy of itself cut into windows in data/bouts/ (the cowbird's song bouts, 4131/3's inhalations),
+// asked for by ?bouts=1, and the same windows in other orders in data/bouts_<name>/, asked for by ?bouts=<name>
+const BOUTS = new URLSearchParams(location.search).get("bouts") || "";
+const DATA = BOUTS === "1" ? "data/bouts/" : /^[a-z]+$/.test(BOUTS) ? `data/bouts_${BOUTS}/` : "data/";
 let TOP = 52;                                 // (a ViSoND session, which has no overview strip, makes it smaller)
 const L = 150, RM = 118;                      // stage margins (CSS px) around the raster
 let BOT = 50;                                 // below it; a ViSoND page, with its larger axis titles, has more (computeLayout)
@@ -224,6 +227,16 @@ function buildLayouts() {
     LAY[o.key] = { name: "rastermap", key: o.key, label: o.label, axis: o.axis, Y: N, unit: 1,
                    order: Int32Array.from(o.isort), lo: idx,
                    segs: [{ y0: 0, y1: N, probe: null, shank: null, r0: 0, r1: N }], frac: true };
+    // browser_visond: an order that mixes the tracks names each track once, beside its longest run
+    if (VISOND && o.isort.some((r, i) => r !== i)) {
+      const best = [], probeAt = (i) => meta.rows.probe[o.isort[i]];
+      for (let i = 1, start = 0; i <= N; i++) if (i === N || probeAt(i) !== probeAt(start)) {
+        const probe = probeAt(start);
+        if (!best[probe] || i - start > best[probe].end - best[probe].start) best[probe] = { start, end: i, probe, once: true };
+        start = i;
+      }
+      LAY[o.key].areaSegs = best.filter(Boolean).sort((a, b) => a.start - b.start);
+    }
   }
   // depth, in integer units of 0.1 um (y_um is stored to 0.1 um), so positions are exact
   const h10 = Math.round(DEPTH_H * 10), y10 = meta.rows.y_um.map((y) => Math.round(y * 10));
@@ -1128,6 +1141,135 @@ function fmtDur(s) {
 }
 function fmtCbar(x) { return x >= 1 ? x.toLocaleString("en-US") : String(+x.toPrecision(2)); }
 
+// browser_visond: a session cut into windows of the recording (player.json "cuts": one [start here, start in the
+// recording, length] in s for each window; "cut_zero_s": the time within a window that counts as 0): the window at a
+// time here (-1 between windows), the time within it, and the recording's time
+function windowAt(t) {                  // the last window that starts at or before t (the first one, before it)
+  const c = VISOND.cuts;
+  let lo = 0, hi = c.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (c[m][0] <= t) lo = m; else hi = m - 1; }
+  return lo;
+}
+function boutAt(t) {
+  const k = windowAt(t), c = VISOND.cuts[k];
+  return t >= c[0] && t < c[0] + c[2] ? k : -1;
+}
+function recordingAt(t) {               // the recording's time at t here; between windows, the end of the one before
+  const c = VISOND.cuts[windowAt(t)];
+  return c[1] + Math.min(c[2], Math.max(0, t - c[0]));
+}
+const cutNoun = () => VISOND.cut_noun || "bout";
+const boutTime = (t, k) => t - VISOND.cuts[k][0] - (VISOND.cut_zero_s || 0);
+const recordingTime = (t, k) => VISOND.cuts[k][1] + (t - VISOND.cuts[k][0]);
+// The empty stretches between windows, painted white over the lanes and the units (Matt, 2026-12-14: "a little white
+// gap between each window"): [x, width] in CSS px of each one on screen, at least 1 px wide. Windows narrower than 4 px
+// have no gap painted (their gaps would whiten the picture), but the gap between two groups of windows is painted at
+// every zoom, at least 3 px wide
+function gapSpans() {
+  if (!VISOND || !VISOND.cuts) return [];
+  const { x: px, w: pw } = layout, span = state.t1 - state.t0, xOf = (t) => px + (t - state.t0) / span * pw - Sonify.shiftCss;
+  const out = [], c = VISOND.cuts;
+  const apart = new Set((VISOND.window_blocks || []).slice(1).map((g) => g[1] - 1));    // the last window of a group
+  const add = (k, min) => {
+    const a = xOf(c[k][0] + c[k][2]), b = xOf(c[k + 1][0]), w = Math.max(min, b - a);
+    const x = Math.max(px, (a + b - w) / 2), end = Math.min(px + pw, (a + b + w) / 2);
+    if (end > x) out.push([x, end - x]);
+  };
+  if (c.length > 1 && (c[1][0] - c[0][0]) / span * pw >= 4)
+    for (let k = Math.max(0, windowAt(state.t0) - 1), last = windowAt(state.t1) + 1; k + 1 < c.length && k <= last; k++) add(k, apart.has(k) ? 3 : 1);
+  else for (const k of apart) add(k, 3);
+  return out;
+}
+// windows held in groups (player.json "window_blocks": [name, first window, how many]): the group of window k, the
+// window's number there (from 0) and the group's size
+function blockOf(k) {
+  const g = (VISOND.window_blocks || []).filter((b) => b[1] <= k).pop();
+  return g ? { name: g[0], i: k - g[1], n: g[2] } : { name: "", i: k, n: VISOND.cuts.length };
+}
+function drawGaps(ctx) {
+  ctx.fillStyle = "#fff";
+  for (const [x, w] of gapSpans()) ctx.fillRect(x, layout.y, w, layout.h);
+}
+// The time axis of such a session: the time within each window, 0 at its mark (Matt: "label the time as the time within
+// each bout. each bout goes from -2 to 2"). Where a window is wide enough, the round times inside it; else its 0, at
+// every window or every k-th, so that the labels do not run together.
+function boutAxis(ctx, ay) {
+  const { x: px, w: pw } = layout, span = state.t1 - state.t0, cuts = VISOND.cuts, zero = VISOND.cut_zero_s || 0;
+  const len = cuts[0][2], wpx = len / span * pw, per = (cuts.length > 1 ? cuts[1][0] - cuts[0][0] : len) / span * pw;
+  const step = Math.min(niceStep(span, Math.max(2, pw / 110)), zero || len);
+  const marks = [];
+  if (wpx >= 90) for (let i = Math.ceil(-zero / step - 1e-9); i * step <= len - zero + 1e-9; i++) marks.push(i * step);
+  else marks.push(0);
+  const every = marks.length === 1 ? Math.max(1, Math.ceil(40 / per)) : 1;
+  for (let k = Math.floor(windowAt(state.t0) / every) * every, last = windowAt(state.t1); k <= last; k += every) for (const m of marks) {
+    if (cuts[k][0] >= state.t1 - 1e-6 || cuts[k][0] + len <= state.t0 + 1e-6) continue;       // a window not in view
+    const xx = px + (cuts[k][0] + zero + m - state.t0) / span * pw - Sonify.shiftCss;
+    if (xx < px - 0.5 || xx > px + pw + 0.5) continue;
+    ctx.beginPath(); ctx.moveTo(xx, ay); ctx.lineTo(xx, ay + 5); ctx.stroke();
+    // a label at a window's end is written inward, so that neighbors' labels do not run into each other
+    const inward = Math.abs(m + zero) < step / 2 ? 1 : Math.abs(m + zero - len) < step / 2 ? -1 : 0;
+    ctx.textAlign = inward > 0 ? "left" : inward < 0 ? "right" : "center";
+    ctx.fillText(m === 0 ? "0" : fmtNum(m, step), xx + 3 * inward, ay + 8);
+  }
+  ctx.textAlign = "center";
+}
+// Windows sorted by a value (player.json "cut_values", one for each window, high to low within each group of
+// "window_blocks"): the x axis gives that value (Matt, 2026-12-14: "put sniff rate on the x-axis of the raster"). The
+// windows stand side by side, so the axis is not linear in the value: a tick is where that value begins. Windows wide
+// enough are labeled each with its own.
+function valueAxis(ctx, ay) {
+  const { x: px, w: pw } = layout, span = state.t1 - state.t0, c = VISOND.cuts, v = VISOND.cut_values;
+  const len = c[0][2], zero = VISOND.cut_zero_s || 0, xOf = (t) => px + (t - state.t0) / span * pw - Sonify.shiftCss;
+  const tick = (xx, text) => { ctx.beginPath(); ctx.moveTo(xx, ay); ctx.lineTo(xx, ay + 5); ctx.stroke(); ctx.fillText(text, xx, ay + 8); };
+  const k0 = windowAt(state.t0), k1 = windowAt(state.t1);
+  if (len / span * pw >= 40) {
+    for (let k = k0; k <= k1; k++) {
+      const xx = xOf(c[k][0] + zero);
+      if (xx >= px && xx <= px + pw) tick(xx, v[k].toFixed(1));
+    }
+    return;
+  }
+  let right = -Infinity;                                      // where the last label was put
+  for (const [, first, n] of VISOND.window_blocks || [["", 0, c.length]]) {
+    const a = Math.max(first, k0), b = Math.min(first + n - 1, k1);
+    if (b <= a) continue;
+    const step = niceStep(v[a] - v[b] || 1, Math.max(2, (xOf(c[b][0] + len) - xOf(c[a][0])) / 45));
+    for (let m = Math.floor(v[a] / step + 1e-9); m * step >= v[b] - 1e-9; m--) {
+      let i = a, j = b;                                       // the first window in view at or below this value
+      while (i < j) { const mid = (i + j) >> 1; if (v[mid] <= m * step) j = mid; else i = mid + 1; }
+      const xx = xOf(c[i][0] + zero);
+      if (xx < px || xx > px + pw || xx - right < 26) continue;
+      tick(xx, fmtNum(m * step, step));
+      right = xx;
+    }
+  }
+}
+// Windows held in groups and named on the x axis (player.json "block_axis"; Matt, 2026-12-14: "sort by HMM state
+// instead of sniff rate"): each group's name under the middle of its part in view, a tick at each end
+function blockAxis(ctx, ay) {
+  const { x: px, w: pw } = layout, span = state.t1 - state.t0, c = VISOND.cuts;
+  const xOf = (t) => px + (t - state.t0) / span * pw - Sonify.shiftCss;
+  for (const [name, first, n] of VISOND.window_blocks) {
+    const a = Math.max(px, xOf(c[first][0])), b = Math.min(px + pw, xOf(c[first + n - 1][0] + c[first + n - 1][2]));
+    if (b - a < 2) continue;
+    ctx.beginPath(); ctx.moveTo(a, ay); ctx.lineTo(a, ay + 5); ctx.moveTo(b, ay); ctx.lineTo(b, ay + 5); ctx.stroke();
+    const word = name.toLowerCase();
+    if (ctx.measureText(word).width <= b - a) ctx.fillText(word, (a + b) / 2, ay + 8);
+  }
+}
+// the status line's words for the time in view
+function viewWords() {
+  if (!(VISOND && VISOND.cuts)) return `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)})`;
+  const c = VISOND.cuts;
+  let a = 0, b = c.length - 1;
+  while (a < c.length - 1 && c[a][0] + c[a][2] <= state.t0) a++;
+  while (b > a && c[b][0] >= state.t1) b--;
+  const num = (i) => (i + 1).toLocaleString("en-US"), A = blockOf(a), B = blockOf(b), dur = ` (${fmtDur(state.t1 - state.t0)})`;
+  if (A.name !== B.name) return `${A.name.toLowerCase()} and ${B.name.toLowerCase()} ${cutNoun()}s${dur}`;
+  return `${A.name ? `${A.name.toLowerCase()}, ` : ""}${a === b ? `${cutNoun()} ${num(A.i)}` : `${cutNoun()}s ${num(A.i)} to ${num(B.i)}`}` +
+    ` of ${A.n.toLocaleString("en-US")}${dur}`;
+}
+
 // browser_visond: the stretch Play repeats (visond_player.js): a line at each end through the lanes and the units
 // (traces.js draws them on the lanes), and a bar on the time axis. The data are not tinted.
 function drawLoop(ctx) {
@@ -1184,14 +1326,18 @@ function drawOverlay() {
   const ay = layout.axisY;             // below the raster, or below the traces under it
   ctx.moveTo(px, ay + 0.5); ctx.lineTo(px + pw, ay + 0.5); ctx.stroke();
   ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillStyle = ink2;
-  for (let t = Math.ceil(state.t0 / step) * step; t <= state.t1 + 1e-12; t += step) {
+  if (VISOND && VISOND.block_axis) blockAxis(ctx, ay);       // windows in named groups: the names
+  else if (VISOND && VISOND.cut_values) valueAxis(ctx, ay);  // windows sorted by a value: that value
+  else if (VISOND && VISOND.cuts) boutAxis(ctx, ay);  // a session cut into windows counts within each one
+  else for (let t = Math.ceil(state.t0 / step) * step; t <= state.t1 + 1e-12; t += step) {
     const xx = px + (t - state.t0) / span * pw - Sonify.shiftCss;   // moves with the raster while playing
     if (xx < px - 0.5) continue;
     ctx.beginPath(); ctx.moveTo(xx, ay); ctx.lineTo(xx, ay + 5); ctx.stroke();
     ctx.fillText(fmtNum(t, step), xx, ay + 8);
   }
-  ctx.fillStyle = ink; ctx.font = `${titlePx()}px Arial`; ctx.fillText("Time (s)", px + pw / 2, ay + 28);
+  ctx.fillStyle = ink; ctx.font = `${titlePx()}px Arial`; ctx.fillText((VISOND && VISOND.time_axis) || "Time (s)", px + pw / 2, ay + 28);
   ctx.font = "12px Arial";
+  if (!noUnits()) drawGaps(ctx);
   drawLoop(ctx);
   if (noUnits()) { Sonify.drawHead(ctx); return; }     // no unit axis and no color bar
 
@@ -1214,7 +1360,7 @@ function drawOverlay() {
       ctx.fillText(q.toLocaleString("en-US"), px - 16, yOf(q));
     if (VISOND) for (const sg of L.areaSegs || meta.segments) {      // name each track beside its band
       const ya = Math.max(py, yOf(sg.start)), yb = Math.min(py + ph, yOf(sg.end));
-      if (yb - ya >= 14 && !compactView()) ctx.fillText(bandName(sg.probe), px - 56, (ya + yb) / 2);
+      if (yb - ya >= (sg.once ? 6 : 14) && !compactView()) ctx.fillText(bandName(sg.probe), px - 56, (ya + yb) / 2);
     }
   } else {
     // probe and shank bands with labels; clicking a label (or band) zooms to it
@@ -1333,12 +1479,12 @@ function updateStatus() {
   const sound = VISOND ? Sonify.status().replace(/^ · /, "") : "";
   if (noUnits()) {
     document.getElementById("status").textContent = (sound ? sound + " · " : "") +
-      `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)}) · ` +
+      `${viewWords()} · ` +
       `${nsp.toLocaleString("en-US")} ${(VISOND.rolls && VISOND.rolls[0].noun) || "pulse"}s in window`;
     return;
   }
   document.getElementById("status").textContent = (sound ? sound + " · " : "") + words(
-    `${state.t0.toFixed(3)} to ${state.t1.toFixed(3)} s (${fmtDur(state.t1 - state.t0)}) · ` +
+    `${viewWords()} · ` +
     (state.ymode === "depth"
       ? `${state.n0.toFixed(0)} to ${state.n1.toFixed(0)} µm of stacked shanks · ` +
         `1 cell = ${b}×${b} px = ${dn.toPrecision(3)} µm × ${fmtDur(dt)} · `
@@ -1401,7 +1547,11 @@ function showHover(m) {
       (R.rate_p05 ? `, 5th to 95th percentile ${+R.rate_p05[row].toPrecision(3)} to ${+R.rate_p95[row].toPrecision(3)} spikes/s` : "");
   }
   el.innerHTML =
-    `<span class="k">Time</span> ${t.toFixed(4)} s<br>` +
+    (VISOND && VISOND.cuts
+      ? (boutAt(t) < 0 ? `<span class="k">Time</span> between ${cutNoun()}s<br>`
+         : `<span class="k">${cutNoun()[0].toUpperCase() + cutNoun().slice(1)}</span> ${blockOf(boutAt(t)).i + 1}${blockOf(boutAt(t)).name ? ` (${blockOf(boutAt(t)).name.toLowerCase()})` : ""}, ${boutTime(t, boutAt(t)).toFixed(4)} s<br>` +
+           `<span class="k">Recording</span> ${recordingTime(t, boutAt(t)).toFixed(4)} s<br>`)
+      : `<span class="k">Time</span> ${t.toFixed(4)} s<br>`) +
     `<span class="k">${VISOND ? "Unit" : "Neuron"}</span> ${neuronTxt}<br>` +
     `<span class="k">Cell</span> ${c.spikes} spikes${burstTxt} over ${c.neurons.toPrecision(3)} ${VISOND ? "units" : "neurons"} × ${fmtDur(c.dtSec)}<br>` +
     `<span class="k">Value</span> ${valTxt}`;

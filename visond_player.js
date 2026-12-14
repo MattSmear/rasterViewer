@@ -61,7 +61,7 @@ const VisondPlayer = (() => {
   // (the most a MIDI controller can say; he asked for 128); "a new note cuts the same note" off.
   const DEF = { speed: 0.2, vol: 0.7, scale: "Pentatonic Major", root: "C", notes: 15, low: 48,
                 len: 10, ring: 127, retrig: false, cap: 350, reverb: false, sniffOn: true,
-                sniffProg: 117, sniffLow: 36, songOn: false, spikesOn: true, songVol: 0.7,
+                sniffProg: 117, sniffLow: 36, sniffVol: 0.7, songOn: false, spikesOn: true, songVol: 0.7,
                 laneScale: "", laneRoot: "C" };       // piano-roll lanes of rates: setup() opens them on the session's default_lane_scale; "" is no Scale control (lanes of named pitches)
   const cfg = { ...DEF, on: [], prog: [] };
 
@@ -105,6 +105,13 @@ const VisondPlayer = (() => {
   const MAX_RATES = [50, 40, 30, 20, 15, 10, 5, 2, 1];
   const overRate = (row) => !!cfg.maxRate && meta.rows.r0[row] > cfg.maxRate;
   const sniffChannel = () => channelOf(nTracks());
+  // The sniffs' own volume (Matt, 2026-12-14: "give me an independent volume control for the sniff"): where a session has
+  // sniffs, "Spike volume" is every other note's and "Sniff volume" the sniffs'. All notes leave the synth together, so
+  // the gain after it is the louder of the two, and the quieter side is turned down on its channels by MIDI expression
+  // (controller 11, amplitude going as its square; 127 = as it is). With the sniffs switched off, as without sniffs.
+  const hasSniffs = () => hasUnits() && !!VISOND.sniff;
+  const outGain = (c) => (hasSniffs() && c.sniffOn ? Math.max(c.vol, c.sniffVol) : c.vol);
+  const expression = (v, c) => (outGain(c) > 0 ? Math.min(127, Math.round(127 * Math.sqrt(v / outGain(c)))) : 127);
   // Events (VISOND.events) play drums on the General MIDI drum channel, program 0 (the standard kit).
   const DRUM_CHANNEL = 9;
   const DRUMS = ["Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap", "Electric Snare",
@@ -409,6 +416,8 @@ const VisondPlayer = (() => {
       synth.programChange(SAMPLE_CHANNEL, VISOND.drum_samples.program);
       synth.controllerChange(SAMPLE_CHANNEL, 72, 64);
     }
+    if (hasSniffs()) for (let ch = 0; ch <= Math.max(lastChannelUsed(), SAMPLE_CHANNEL); ch++)     // the two volumes
+      synth.controllerChange(ch, 11, expression(ch === sniffChannel() ? c.sniffVol : c.vol, c));
   }
 
   function note(synth, ch, pitch, velocity, at, seconds) {
@@ -429,7 +438,7 @@ const VisondPlayer = (() => {
   // out) lead to a limiter that catches peaks when many notes coincide; the song joins at master.
   function buildMix(ctx) {
     const master = ctx.createGain(), spikes = ctx.createGain(), lim = ctx.createDynamicsCompressor();
-    master.gain.value = 0; spikes.gain.value = cfg.vol;
+    master.gain.value = 0; spikes.gain.value = outGain(cfg);
     lim.threshold.value = -6; lim.knee.value = 6; lim.ratio.value = 20;
     lim.attack.value = 0.002; lim.release.value = 0.1;
     spikes.connect(master); master.connect(lim); lim.connect(ctx.destination);
@@ -791,6 +800,8 @@ const VisondPlayer = (() => {
   // the instrument: volume 7, pan 10, release 72). What is not a MIDI note is left out and counted: the drum samples and
   // the sniffs' sample instruments (they play on a channel of their own that has no General MIDI instrument), the
   // rotating waves' own sound (addSource), and the recording's own sound (Song).
+  // a channel's controller 11 for a MIDI file: only where Sniff volume and Spike volume differ
+  const volumeCc = (v) => (hasSniffs() && expression(v, cfg) < 127 ? { 11: expression(v, cfg) } : {});
   function midiOf(a, b, speed, seconds) {
     const open = new Map(), notes = [];
     const give = passNotes(a, b, speed, {
@@ -800,8 +811,8 @@ const VisondPlayer = (() => {
     for (let k = 0; ; k++) { give(k * CLIP_STEP); if (k * CLIP_STEP >= seconds) break; }
     const used = new Set(notes.map((n) => n[2])), channels = [];
     const add = (ch, name, program, cc) => { if (used.has(ch) && !channels.some((c) => c.ch === ch)) channels.push({ ch, name, program, cc }); };
-    if (hasUnits()) for (let i = 0; i < nTracks(); i++) add(channelOf(i), trackName(i), cfg.prog[i], { 72: cfg.ring });
-    if (hasUnits() && VISOND.sniff && !instOf(cfg.sniffProg)) add(sniffChannel(), "Sniffs", cfg.sniffProg, { 72: cfg.ring });
+    if (hasUnits()) for (let i = 0; i < nTracks(); i++) add(channelOf(i), trackName(i), cfg.prog[i], { 72: cfg.ring, ...volumeCc(cfg.vol) });
+    if (hasUnits() && VISOND.sniff && !instOf(cfg.sniffProg)) add(sniffChannel(), "Sniffs", cfg.sniffProg, { 72: cfg.ring, ...volumeCc(cfg.sniffVol) });
     rolls().forEach((r, l) => add(rollChannel(l), r.label, cfg.rollProg[l], { 7: laneVolume(cfg, l, r), 10: r.pan_cc, 72: cfg.ring }));
     if (VISOND.events) add(DRUM_CHANNEL, "Drums", 0, { 72: 64 });
     notes.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
@@ -821,11 +832,11 @@ const VisondPlayer = (() => {
         const ch = free.shift();
         byProgram.set(program, ch);
         out.push({ ch, name: `Areas on ${(VISOND.soundfont.presets.find((x) => x[0] === program) || [0, `program ${program}`])[1]}`,
-                   program, cc: { 72: cfg.ring } });
+                   program, cc: { 72: cfg.ring, ...volumeCc(cfg.vol) } });
       }
       if (byProgram.has(program)) to.set(channelOf(i), byProgram.get(program));
     }
-    if (VISOND.sniff && !instOf(cfg.sniffProg)) { to.set(sniffChannel(), 15); out.push({ ch: 15, name: "Sniffs", program: cfg.sniffProg, cc: { 72: cfg.ring } }); }
+    if (VISOND.sniff && !instOf(cfg.sniffProg)) { to.set(sniffChannel(), 15); out.push({ ch: 15, name: "Sniffs", program: cfg.sniffProg, cc: { 72: cfg.ring, ...volumeCc(cfg.sniffVol) } }); }
     to.set(DRUM_CHANNEL, DRUM_CHANNEL);
     const drums = channels.find((c) => c.ch === DRUM_CHANNEL);
     if (drums) out.push(drums);
@@ -921,14 +932,15 @@ const VisondPlayer = (() => {
   // ------------------------------------------------------------ a saved clip's pictures (visond_clip.js)
   // No sound and no clock. setSaving(true) stops Play and keeps it stopped. poseStart() brings the loop into view
   // and lays the columns out as Play does; pose(t) draws the page with the line at recording time t, holding still or
-  // scrolling by Play's own rule; poseEnd() puts the view back.
+  // scrolling by Play's own rule; poseView() draws a given view with no line (a clip's zoom in, before its playback);
+  // poseEnd() puts the view back.
   function setSaving(on) {
     saving = !!on;
     if (saving) { saveToken = ++startToken; stop(); held = false; }
   }
   function poseStart() {
     if (!loop || playing || posing) return false;
-    posing = { view: [state.t0, state.t1] };
+    posing = { view: [state.t0, state.t1, state.n0, state.n1] };
     pinned = null; held = false; wasStill = null; shiftCss = 0; head = null;
     showLoop();                    // as start() does
     A = makeAnchor(state.t0, state.t1, layout.W, loop.a, 0, cfg.speed, TE * FS);
@@ -945,9 +957,14 @@ const VisondPlayer = (() => {
   }
   function poseEnd() {
     if (!posing) return;
-    const [t0, t1] = posing.view;
+    const [t0, t1, n0, n1] = posing.view;
     posing = null; A = null; head = null; shiftCss = 0; shiftCanvases();
-    state.t0 = t0; state.t1 = t1; clampView(); render();
+    state.t0 = t0; state.t1 = t1; state.n0 = n0; state.n1 = n1; clampView(); render();
+  }
+  function poseView([t0, t1, n0, n1]) {
+    if (!posing) return;
+    head = null; shiftCss = 0; shiftCanvases();
+    state.t0 = t0; state.t1 = t1; state.n0 = n0; state.n1 = n1; clampView(); render();
   }
 
   // ------------------------------------------------------------ the loop and the marks, from the page
@@ -1042,7 +1059,7 @@ const VisondPlayer = (() => {
     anchor(tStart);
     S.master.gain.cancelScheduledValues(S.ctx.currentTime);
     S.master.gain.setTargetAtTime(1, S.ctx.currentTime, 0.02);
-    S.spikes.gain.value = cfg.vol;
+    S.spikes.gain.value = outGain(cfg);
     syncUI();
     raf = requestAnimationFrame(tick);
   }
@@ -1122,7 +1139,7 @@ const VisondPlayer = (() => {
       songRestart(wrapT(loop, u), loop ? passOf(loop, u) : 0);
     }
     if (S) applySettings(S.synth, cfg);
-    if (S) S.spikes.gain.setTargetAtTime(cfg.vol, S.ctx.currentTime, 0.02);
+    if (S) S.spikes.gain.setTargetAtTime(outGain(cfg), S.ctx.currentTime, 0.02);
     if (S && song) song.bus.gain.setTargetAtTime(cfg.songVol, S.ctx.currentTime, 0.02);
     map = pitchMap(cfg);
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
@@ -1310,7 +1327,7 @@ const VisondPlayer = (() => {
       row("Spike notes", box("spikesOn"));
       row("Spike volume", range("vol", 0, 1.5, 0.05));
     } else {
-      row("Volume", range("vol", 0, 1.5, 0.05));
+      row(hasSniffs() ? "Spike volume" : "Volume", range("vol", 0, 1.5, 0.05));
     }
     if (rolls().length) {
       if (scaled()) {
@@ -1376,6 +1393,7 @@ const VisondPlayer = (() => {
         s.append(main, own);
       }
       row("Instrument", box("sniffOn"), s);
+      if (hasSniffs()) row("Sniff volume", range("sniffVol", 0, 1.5, 0.05));
       row("Lowest note", select(Array.from({ length: 85 }, (_, i) => [i + 12, noteName(i + 12)]), "sniffLow", undefined, (e) => +e.value));
       if (hasUnits()) {           // (styled as #vnow, here: index.html is left as it is)
         const now = document.createElement("div"); now.id = "vsniffnow"; now.style.cssText = "margin-top:4px;font-size:12px";
@@ -1397,7 +1415,7 @@ const VisondPlayer = (() => {
 
   // ------------------------------------------------------------ the address
   const KEYS = ["speed", "vol", "scale", "root", "notes", "low", "len", "ring", "retrig", "cap",
-                "reverb", "sniffOn", "sniffProg", "sniffLow", "songOn", "spikesOn", "songVol"];
+                "reverb", "sniffOn", "sniffProg", "sniffLow", "songOn", "spikesOn", "songVol", "sniffVol"];
   let pendingHash = null;
   function toHash(p) {
     for (const k of KEYS) p.set("v" + k, typeof cfg[k] === "boolean" ? +cfg[k] : cfg[k]);
@@ -1417,6 +1435,7 @@ const VisondPlayer = (() => {
     if (!p) return;
     const num = (k, lo, hi) => { const x = parseFloat(p.get("v" + k)); if (x >= lo && x <= hi) cfg[k] = x; };
     num("speed", 0.01, 10); num("vol", 0, 1.5); num("songVol", 0, 1.5); num("notes", 1, VISOND.n_units); num("low", 12, 96);
+    num("sniffVol", 0, 1.5); if (!p.has("vsniffVol")) cfg.sniffVol = cfg.vol;     // an older address had one volume for both
     num("len", 1, 2000); num("ring", 0, 127); num("cap", 16, 2000);
     num("sniffLow", 12, 96);
     const sp = parseFloat(p.get("vsniffProg"));
@@ -2598,7 +2617,7 @@ const VisondPlayer = (() => {
   }
 
   return { setup, toggle, start, stop, afterRender, grid, drawHead, status, toHash, fromHash, test, areaTest, sniffNote, eventNote, rollNote,
-           setLoop, clearLoop, mark, holdView, say, setSaving, poseStart, pose, poseEnd, renderSound, midiOf, addSource,
+           setLoop, clearLoop, mark, holdView, say, setSaving, poseStart, pose, poseView, poseEnd, renderSound, midiOf, addSource,
            loadSoundFont,                                // the instrument file, checked (spiral_sound.js reads its samples)
            get loop() { return loop; },
            get loopShown() { return posing ? null : loop; },      // the loop's lines: not in a saved clip

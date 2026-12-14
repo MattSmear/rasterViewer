@@ -16,6 +16,11 @@
 // page takes no clicks or keys while saving. ?cliptest=1 checks it; ?cliptest=coded also reads the coded frame numbers
 // of the made-up test video.
 //
+// Zoom in first (Matt, 2026-12-14: "before playback starts you are all the way zoomed out, and then zoom in to the
+// specified window over a user selectable duration"): ticked in the menu, the video starts with 1 s on the whole
+// recording and all units, zooms in over the chosen seconds to the view the loop's playback opens with, then plays. No
+// line and no sound until it plays; the sound and MIDI files saved with it start with the same silence.
+//
 // Other drawing over the picture (addLayer; spiral_sound.js, the rotating waves' dot, wheel and key, Matt, 2026-12-11:
 // "it's saving out without the lookup table & the dot"): each layer is given the frame's recording time, draws itself for
 // it on a canvas of its own and says where that canvas goes ({ canvas, x, y, w, h }, stage CSS px); it is put over the
@@ -24,6 +29,16 @@
 
 const Clip = (() => {
   const FPS = 30, MAX_S = 300, MAX_MIDI_S = 4 * 3600, SOUND_BITRATE = 192000;
+  const HOLD_S = 1, MAX_ZOOM_S = 30;       // a zoom in: HOLD_S on the whole recording, then the zoom (at most MAX_ZOOM_S)
+  const zoomLead = (zoom) => (zoom > 0 ? HOLD_S + Math.min(MAX_ZOOM_S, zoom) : 0);        // s before the loop plays
+  // the stretch shown at share u (0 to 1) of the way from stretch a to stretch b inside it: the span shrinks by the same
+  // factor each moment, so the zoom looks even, about the one point that stays where it is on screen
+  function between([a0, a1], [b0, b1], u) {
+    const sa = a1 - a0, sb = b1 - b0;
+    if (sa - sb < 1e-9 * sa) return [a0 + (b0 - a0) * u, a1 + (b1 - a1) * u];
+    const s = sa * (sb / sa) ** u, x = a0 + (b0 - a0) * (sa - s) / (sa - sb);
+    return [x, x + s];
+  }
   const LIB = "./vendor/mediabunny/mediabunny.min.mjs";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let busy = false, button = null, cover = null, library = null;
@@ -97,6 +112,14 @@ const Clip = (() => {
     for (let again = 0; await laneData(); again++) {
       if (again >= 20) throw new Error("a lane's data kept being asked for again");
       Sonify.pose(t);          // draw what arrived (which may ask for more)
+    }
+  }
+
+  async function drawView(view) {       // a frame of the zoom in: that view, once its lanes' data has arrived
+    Sonify.poseView(view);
+    for (let again = 0; await laneData(); again++) {
+      if (again >= 20) throw new Error("a lane's data kept being asked for again");
+      Sonify.poseView(view);
     }
   }
 
@@ -190,14 +213,15 @@ const Clip = (() => {
     const lp = Sonify.loop;
     if (!lp) throw new Error("make a loop first (Shift + drag): the Save menu saves the loop");
     const speed = Sonify.speed, P = plan(lp.a, lp.b, speed), withSound = opts.sound !== false;
-    if (P.n > MAX_S * FPS) throw new Error(`a clip is at most ${MAX_S} s long: this loop at this speed would be ${P.seconds.toFixed(P.seconds < MAX_S + 1 ? 2 : 1)} s`);
+    const intro = Math.round(zoomLead(+opts.zoom) * FPS), total = P.n + intro;      // frames before the loop plays, and in all
+    if (total > MAX_S * FPS) throw new Error(`a clip is at most ${MAX_S} s long: this loop at this speed${intro ? ", with its zoom in," : ""} would be ${(total / FPS).toFixed(total < (MAX_S + 1) * FPS ? 2 : 1)} s`);
     if (typeof VideoEncoder === "undefined") throw new Error("this browser cannot encode video");
     busy = true;
     holdSize(true);                  // before Play stops: its button's new word can move the menu bar
     Sonify.setSaving(true);
     block(true);
     Traces.retry();                  // what could not be loaded before is asked for again
-    Sonify.say(`saving a clip of ${P.n} frames…`, 3600000);
+    Sonify.say(`saving a clip of ${total} frames…`, 3600000);
     let video = null, output = null, done = false;
     try {
       const MB = await lib();
@@ -214,13 +238,19 @@ const Clip = (() => {
       if (withSound && (codec || opts.keepSound)) {
         Sonify.say("saving a clip: making its sound…", 3600000);
         rendered = await Sonify.renderSound(lp.a, lp.b, speed, P.seconds);
+        if (intro) rendered = { ...rendered, channels: rendered.channels.map((x) => {       // silent until the loop plays
+          const y = new Float32Array(Math.round(intro / FPS * rendered.rate) + x.length); y.set(x, y.length - x.length); return y; }) };
         if (codec) sound = { ...rendered, codec };
-        Sonify.say(`saving a clip of ${P.n} frames…`, 3600000);
+        Sonify.say(`saving a clip of ${total} frames…`, 3600000);
       }
       const file = await writer(MB, W, H, sound), { canvas, g } = file;
       output = file.output;
       const rect = video && layout.videoH ? videoRect(video.el.videoWidth, video.el.videoHeight) : null;
-      const times = Array.from({ length: P.n }, (_, k) => P.time(k));
+      // the zoom in goes from the whole recording and all units to the view the loop's playback opens with
+      let to = null;
+      if (intro) { await drawAt(P.time(0)); to = [state.t0, state.t1, state.n0, state.n1]; }
+      const times = Array.from({ length: total }, (_, k) => P.time(Math.max(0, k - intro)));      // (the video waits on the loop's start)
+      const hold = intro ? Math.round(HOLD_S * FPS) : 0;
       // the video's frames for the clip's frames, in order (before the file's first picture, that one, as the page
       // shows); without a video, nothing under the page
       const frames = video ? video.sink.samplesAtTimestamps(times.map((t) => Math.max(video.first, VideoPanel.videoTime(t)))) : times.map(() => null);
@@ -228,7 +258,13 @@ const Clip = (() => {
       for await (const sample of frames) {
         try {
           if (video && !sample) throw new Error(`the video file has no frame for ${times[k].toFixed(3)} s`);
-          await drawAt(times[k]);
+          if (k < intro) {
+            const r = k < hold ? 0 : (k - hold) / (intro - hold), u = r * r * (3 - 2 * r);       // starts and ends gently
+            await drawView([...between([TS, TE], [to[0], to[1]], u), ...between([0, lay().Y], [to[2], to[3]], u)]);
+          } else {
+            if (intro && k === intro) { Sonify.poseEnd(); if (!Sonify.poseStart()) throw new Error("the loop could not be drawn"); }
+            await drawAt(times[k]);
+          }
           if (layoutKey() !== key) throw new Error("the page's layout changed while saving (zoom, or another display)");
           composite(g, sample, rect, times[k]);
           if (look) await look(k, times[k], canvas, rect);
@@ -236,9 +272,9 @@ const Clip = (() => {
         await file.add(k);
         k++;
         await file.addSound(k / FPS);
-        if (k % 60 === 0) Sonify.say(`saving a clip: ${Math.round(100 * k / P.n)}% (${k} of ${P.n} frames)…`, 3600000);
+        if (k % 60 === 0) Sonify.say(`saving a clip: ${Math.round(100 * k / total)}% (${k} of ${total} frames)…`, 3600000);
       }
-      if (k !== P.n) throw new Error(`${k} frames were drawn, ${P.n} were wanted`);
+      if (k !== total) throw new Error(`${k} frames were drawn, ${total} were wanted`);
       await file.addSound(Infinity);
       await output.finalize();
       done = true;
@@ -279,17 +315,18 @@ const Clip = (() => {
   // The notes of the loop as a MIDI file, for the MIDI file box: { bytes, name, notes, tracks, seconds, skipped }. The notes are the
   // ones the sound is made of (Sonify.midiOf), at the Speed chosen, one track for each instrument with notes. Nothing is
   // drawn or played, so it needs no cover; it has no 300 s limit (a MIDI file of the notes is small), only MAX_MIDI_S.
-  function makeMidi() {
+  function makeMidi(lead = 0) {       // lead: s of silence before the notes (the zoom in of a video saved with it)
     const lp = Sonify.loop;
     if (!lp) throw new Error("make a loop first (Shift + drag): the Save menu saves the loop");
     const speed = Sonify.speed, seconds = (lp.b - lp.a) / speed;
     if (seconds > MAX_MIDI_S) throw new Error(`a MIDI file is at most ${MAX_MIDI_S / 3600} hours long: this loop at this speed would be ${(seconds / 3600).toFixed(1)}`);
     const m = Sonify.midiOf(lp.a, lp.b, speed, seconds);
     if (!m.notes.length) throw new Error("no note is sounded in this loop with these settings, so there is no MIDI file");
+    if (lead) m.notes = m.notes.map(([from, to, ch, pitch, velocity]) => [from + lead, to + lead, ch, pitch, velocity]);
     const f = SaveFiles.midi({ name: `${sessionName()} ${lp.a.toFixed(3)}-${lp.b.toFixed(3)} s at ${+speed.toFixed(3)} x real time`,
       text: `browser_visond: recording time ${lp.a.toFixed(3)} to ${lp.b.toFixed(3)} s, played ${+speed.toFixed(3)} x real time, as the page sounds it; 1920 ticks a second`,
       channels: m.channels, notes: m.notes });
-    return { bytes: f.bytes, name: fileName(lp.a, lp.b, speed, "midi"), notes: f.notes, tracks: f.tracks - 1, seconds, skipped: m.skipped };
+    return { bytes: f.bytes, name: fileName(lp.a, lp.b, speed, "midi"), notes: f.notes, tracks: f.tracks - 1, seconds: seconds + lead, skipped: m.skipped };
   }
   // The file of a clip without its sound track, made from the file itself: the picture's packets are copied, not encoded again.
   async function withoutSound(buffer) {
@@ -321,9 +358,10 @@ const Clip = (() => {
     if (busy) return { saved: [], failed: [] };
     const saved = [], failed = [], said = [];
     const fail = (kind, err) => { console.error("save:", kind, err); failed.push([kind, err.message]); };
+    const zoom = want.vis || want.video ? +want.zoom || 0 : 0;         // a zoom in only where a video is saved
     if (want.midi) {
       try {
-        const m = makeMidi();
+        const m = makeMidi(zoomLead(zoom));
         download(m.bytes, m.name, "midi"); saved.push([m.name, "midi"]);
         const left = [m.skipped.notes ? `${m.skipped.notes} drum-sample notes left out (a sample is not a MIDI note)` : "",
                       m.skipped.sources ? "the rotating waves' own sound is not in it" : "", m.skipped.song ? "the recording's own sound is not in it" : ""].filter(Boolean);
@@ -333,7 +371,7 @@ const Clip = (() => {
     const picture = want.vis || want.video, soundRender = want.vis || want.sound;
     let c = null;
     if (picture) {
-      try { c = await make(null, { sound: soundRender, keepSound: want.sound }); } catch (err) { if (want.vis) fail("vis", err); if (want.video) fail("video", err); }
+      try { c = await make(null, { sound: soundRender, keepSound: want.sound, zoom }); } catch (err) { if (want.vis) fail("vis", err); if (want.video) fail("video", err); }
     }
     if (c) {
       if (want.vis) {
@@ -375,6 +413,7 @@ const Clip = (() => {
                 ["midi", "MIDI file", "The notes as a MIDI file, one track for each instrument, at the Speed chosen."]];
   const choose = { vis: true, video: false, sound: false, midi: false };       // what is ticked (it opens on the clip Save clip made)
   let menu = null, menuNote = null, menuGo = null;
+  let zoomOn = false, zoomS = 5;                   // Zoom in first: ticked, and over how many seconds
   const speedWords = () => { const s = document.querySelector('#bar [data-key="speed"]'); return s && s.selectedOptions[0] ? s.selectedOptions[0].textContent : `${+Sonify.speed.toFixed(3)} × real time`; };
   function refreshMenu() {
     if (!menu) return;
@@ -388,9 +427,13 @@ const Clip = (() => {
       el.parentElement.title = (off ? "This browser cannot encode video. " : "") + WAYS.find((w) => w[0] === key)[2];
       el.parentElement.style.opacity = off ? "0.5" : "";
     }
-    const tooLong = lp && s > MAX_S, pictureTicked = choose.vis || choose.video || choose.sound;
+    const zoomed = zoomOn && (choose.vis || choose.video) ? zoomLead(zoomS) : 0;
+    menu.querySelector("[data-zoom]").checked = zoomOn;
+    menu.querySelector("[data-zooms]").value = zoomS;
+    const tooLong = lp && s + zoomed > MAX_S, pictureTicked = choose.vis || choose.video || choose.sound;
     menuNote.textContent = !lp ? "Shift + drag across the lanes to choose the loop to save."
       : `Loop ${lp.a.toFixed(3)} to ${lp.b.toFixed(3)} s at ${speedWords()}: ${s.toFixed(1)} s long.` +
+        (zoomed ? ` With the zoom in: ${(s + zoomed).toFixed(1)} s, silent until the loop plays.` : "") +
         (tooLong && pictureTicked ? ` Video and sound are at most ${MAX_S} s: shorten the loop or raise the Speed.` : "") +
         (WAYS.filter(([k]) => choose[k]).length > 1 ? " Several files: the browser may ask once to allow several downloads; choose Allow." : "");
     menuNote.style.color = !lp || (tooLong && pictureTicked) ? "#b45309" : "";
@@ -429,12 +472,27 @@ const Clip = (() => {
       box.addEventListener("change", () => { choose[key] = box.checked; refreshMenu(); scheduleHash(); });
       label.append(box, document.createTextNode(text)); menu.appendChild(label);
     }
+    const zoom = document.createElement("label"), tick = document.createElement("input"), secs = document.createElement("input");
+    tick.type = "checkbox"; tick.dataset.zoom = "1";
+    secs.type = "number"; secs.dataset.zooms = "1"; secs.min = 0.5; secs.max = MAX_ZOOM_S; secs.step = 0.5; secs.style.width = "52px";
+    zoom.title = `The video starts with ${HOLD_S} s on the whole recording, then zooms in to the view you have over these seconds, then plays the loop.`;
+    tick.addEventListener("change", () => { zoomOn = tick.checked; refreshMenu(); scheduleHash(); });
+    secs.addEventListener("change", () => {
+      const x = parseFloat(secs.value);
+      if (x > 0) { zoomS = Math.min(MAX_ZOOM_S, x); zoomOn = true; }
+      refreshMenu(); scheduleHash();
+    });
+    zoom.append(tick, document.createTextNode("Zoom in first, over"), secs, document.createTextNode("s"));
+    zoom.style.marginTop = "9px";
+    menu.appendChild(zoom);
     menuNote = document.createElement("div"); menuNote.className = "vsnote"; menu.appendChild(menuNote);
     menuGo = document.createElement("button"); menuGo.type = "button"; menuGo.className = "vsgo"; menuGo.textContent = "Save";
     menuGo.addEventListener("click", () => {
       if (busy) return;
       if (!WAYS.some(([k]) => choose[k])) { Sonify.say("the Save menu: tick what to save", 6000); return; }
-      closeMenu(); saveWays({ ...choose });
+      const x = parseFloat(menu.querySelector("[data-zooms]").value);      // (a number typed and not yet left)
+      if (x > 0) zoomS = Math.min(MAX_ZOOM_S, x);
+      closeMenu(); saveWays({ ...choose, zoom: zoomOn ? zoomS : 0 });
     });
     menu.appendChild(menuGo);
     document.body.appendChild(menu);
@@ -442,10 +500,12 @@ const Clip = (() => {
   const toggleMenu = () => (menu && menu.style.display === "block" ? closeMenu() : openMenu());
   // what is ticked is in the address (vsaveOn: ViSoND, Video, Sound, MIDI)
   const ORDER = WAYS.map((w) => w[0]);
-  function toHash(p) { p.set("vsaveOn", ORDER.map((k) => +choose[k]).join("")); }
+  function toHash(p) { p.set("vsaveOn", ORDER.map((k) => +choose[k]).join("")); p.set("vsaveZoom", zoomOn ? zoomS : 0); }
   function fromHash(p) {
     const on = p.get("vsaveOn") || "";
     if (/^[01]{4}$/.test(on)) ORDER.forEach((k, i) => { choose[k] = on[i] === "1"; });
+    const x = parseFloat(p.get("vsaveZoom"));
+    if (x > 0 && x <= MAX_ZOOM_S) { zoomOn = true; zoomS = x; } else if (x === 0) zoomOn = false;
   }
 
   function setup() {
@@ -591,7 +651,7 @@ const Clip = (() => {
     try {
       const videoAt = (t) => {                  // the video time of the frame for recording time t (the panel's rule)
         const f = VISOND.video.fps, d = VideoPanel.element.duration;
-        return Math.min(Math.max(0, (Math.floor((t - (VISOND.video.offset_s || 0)) * f + 1e-6) + 0.5) / f), (Number.isFinite(d) ? d : Infinity) - 0.5 / f);
+        return Math.min(Math.max(0, (Math.floor((VideoPanel.recT(t) - (VISOND.video.offset_s || 0)) * f + 1e-6) + 0.5) / f), (Number.isFinite(d) ? d : Infinity) - 0.5 / f);
       };
       // 0. the button can be reached in this window: shown, or behind a View button that is shown
       {
@@ -637,7 +697,16 @@ const Clip = (() => {
       // a stretch to save: around a blink where the session has blinks, in the video's own span when there is one
       const end = Math.min(TE, VISOND.video && VISOND.video.duration_s ? VISOND.video.duration_s : TE);
       const blinks = ((VISOND.events || []).find((e) => e.key === "blink") || {}).times_s || [];
-      const mid = blinks.find((t) => t > Math.min(600, TS + 0.3 * (end - TS)) && t < end - 2) ?? TS + 0.3 * (end - TS);
+      let mid = blinks.find((t) => t > Math.min(600, TS + 0.3 * (end - TS)) && t < end - 2) ?? TS + 0.3 * (end - TS);
+      // a session cut into windows (in any order): the window nearest that moment of the recording, so that the video
+      // there is the one the whole recording's test sees, kept away from the view's ends for the long loops
+      if (VISOND.cuts && VISOND.video) {
+        const room = Math.min(600, 0.2 * (TE - TS));
+        let best = null;
+        for (const c of VISOND.cuts)
+          if (c[0] >= TS + room && c[0] <= TE - room && (!best || Math.abs(c[1] - mid) < Math.abs(best[1] - mid))) best = c;
+        if (best) mid = best[0] + (VISOND.cut_zero_s || 0);
+      }
       // 2. refusals change nothing
       {
         Sonify.clearLoop(); show(mid - 1, mid + 1);
@@ -739,7 +808,7 @@ const Clip = (() => {
         const fps = VISOND.video.fps, circ = (a, b) => { const d = Math.abs(a - b) % 50; return Math.min(d, 50 - d); };
         let bad = 0, worst = 0, first = null;
         E.frames.forEach((f, k) => {
-          const want = Math.floor((P.time(k) - (VISOND.video.offset_s || 0)) * fps + 1e-6) % 50, d = circ(E.codes[k], want);
+          const want = Math.floor((VideoPanel.recT(P.time(k)) - (VISOND.video.offset_s || 0)) * fps + 1e-6) % 50, d = circ(E.codes[k], want);
           worst = Math.max(worst, d); if (!(d <= 0.6)) { bad++; if (!first) first = { k, t: f.t, want, got: +E.codes[k].toFixed(2) }; }
         });
         check(`the made-up video's coded strip: all ${E.frames.length} saved frames hold the video frame the panel's rule gives for their time`,
@@ -834,10 +903,11 @@ const Clip = (() => {
           // (a) the menu: its place and boxes, how it closes, and the address
           Clip.closeMenu(); tickOnly(["vis"]); button.click();
           const m = Clip.menu, r = m.getBoundingClientRect(), bar = document.getElementById("bar").getBoundingClientRect();
-          const labels = [...m.querySelectorAll("label")].map((l) => l.textContent), ticks = [...m.querySelectorAll("input[data-way]")].map((b) => b.checked);
-          check("the Save menu opens at the upper left of the window, under the menu bar (8 px from the left, 8 px under the bar, all inside the window), with four boxes in order, ViSoND (video + sound), Video only, Sound only, MIDI file, and Save; only ViSoND ticked",
+          const labels = [...m.querySelectorAll("label")].filter((l) => l.querySelector("[data-way]")).map((l) => l.textContent), ticks = [...m.querySelectorAll("input[data-way]")].map((b) => b.checked);
+          check("the Save menu opens at the upper left of the window, under the menu bar (8 px from the left, 8 px under the bar, all inside the window), with four boxes in order, ViSoND (video + sound), Video only, Sound only, MIDI file, Zoom in first under them (unticked, 5 s), and Save; only ViSoND ticked",
                 Clip.menuOpen && Math.abs(r.left - 8) <= 1 && Math.abs(r.top - (bar.bottom + 8)) <= 3 && r.right <= innerWidth && r.bottom <= innerHeight &&
-                JSON.stringify(labels) === JSON.stringify(["ViSoND (video + sound)", "Video only", "Sound only", "MIDI file"]) && JSON.stringify(ticks) === "[true,false,false,false]" && !!m.querySelector(".vsgo"),
+                JSON.stringify(labels) === JSON.stringify(["ViSoND (video + sound)", "Video only", "Sound only", "MIDI file"]) && JSON.stringify(ticks) === "[true,false,false,false]" && !!m.querySelector(".vsgo") &&
+                !m.querySelector("[data-zoom]").checked && m.querySelector("[data-zooms]").value === "5",
                 { left: r.left, top: r.top, barBottom: bar.bottom, right: r.right, windowWidth: innerWidth, labels, ticks });
           m.querySelector(".vsclose").click(); const byX = !Clip.menuOpen;
           button.click(); window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); const byEscape = !Clip.menuOpen;
@@ -1267,6 +1337,21 @@ const Clip = (() => {
         check(`the longest clip: 30 s of the recording at 1/10 speed makes a 300 s clip, 9,000 frames at 30 a second, H.264 in MP4, with its sound as long as the picture (made in ${took.toFixed(0)} s, ${made ? (made.buffer.byteLength / 1e6).toFixed(0) : "?"} MB file, JS heap peak ${(peak / 1e6).toFixed(0)} MB)`,
               !!made && made.frames === 9000 && frames === 9000 && Math.abs(info.duration - 300) <= 1 / 30 + 1e-3 && info.codec === "avc" && Math.abs(lastT - 9000 / 30 + 1 / 30) < 1e-3 &&
               (sounds ? !!snd && Math.abs(snd.duration - 300) < 0.1 : !snd), { why, tookS: +took.toFixed(1), bytes: made && made.buffer.byteLength, heapPeakMB: Math.round(peak / 1e6), frames, info, snd, size: made && [made.width, made.height] });
+      }
+      // Zoom in first: a 1 s zoom before a short loop. The picture's frames are told by the view each was drawn with.
+      {
+        cfg.speed = 1; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.3, mid + 0.3);
+        const seen = (into) => () => { into.push([state.t0, state.t1, state.n0, state.n1]); };
+        const before = [state.t0, state.t1, state.n0, state.n1].join(), plain = [], zoomed = [];
+        const a = await make(seen(plain), { sound: false }), z = await make(seen(zoomed), { zoom: 1, keepSound: true });
+        const n = Math.round(zoomLead(1) * FPS), hold = Math.round(HOLD_S * FPS), spans = zoomed.slice(0, n).map((v) => v[1] - v[0]);
+        const whole = [TS, TE, 0, lay().Y], same = (u, v, tol) => u.every((x, i) => Math.abs(x - v[i]) <= tol);
+        const quiet = z.rendered ? z.rendered.channels.every((x) => x.subarray(0, Math.round(zoomLead(1) * z.rendered.rate)).every((v) => v === 0)) : true;
+        check("zoom in first: 2 s more, 1 s on the whole recording and all units, then ever closer to the view the loop opens with, silent until it plays; the view is as before after",
+              z.frames === a.frames + n && zoomed.slice(0, hold).every((v) => same(v, whole, 1e-6)) &&
+              spans.every((s, i) => i === 0 || s <= spans[i - 1] + 1e-9) && spans[n - 1] < 1.2 * (plain[0][1] - plain[0][0]) &&
+              same(zoomed[n], plain[0], 1e-6) && quiet && [state.t0, state.t1, state.n0, state.n1].join() === before,
+              { frames: [a.frames, z.frames], first: zoomed[0], lastOfZoom: zoomed[n - 1], opens: plain[0], quiet });
       }
       check("the window kept its size while the test ran (if not, checks above that failed are to be run again)", sizeNow() === size0,
             { atStart: size0, atEnd: sizeNow() });

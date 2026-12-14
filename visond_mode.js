@@ -41,7 +41,7 @@ const VisondMode = {
 
   // the view the page opens on, unless the address says otherwise
   defaults(state) {
-    state.ymode = "visond";
+    state.ymode = VISOND.default_order || "visond";      // a windows view may offer several orders of the units
     // The color map: Matt's "peacock" (2026-12-02: "use attached colormap instead of grayscale"),
     // white at the lowest value to black at the highest. A session exported before it was added
     // has the earlier "grayscale", or "ropa".
@@ -75,7 +75,11 @@ const VisondMode = {
       o.value = "pct"; o.textContent = "Per unit, 5th to 95th percentile";
       sel.insertBefore(o, sel.firstChild);
     }
-    for (const o of [...document.querySelectorAll("#ymode option")]) if (o.value !== "visond") o.remove();
+    for (const o of [...document.querySelectorAll("#ymode option")]) if (!o.value.startsWith("visond")) o.remove();
+    // (the menu's name, where a session gives one: "Units" on the windows views with the orders by HF, FM and both)
+    if (VISOND.ymode_label) document.getElementById("ymode").closest("label").firstChild.textContent = `${VISOND.ymode_label} `;
+    if (VISOND.song_bouts) VisondMode.viewMenu();
+    if (VISOND.cuts) VisondMode.recordingReadout();
     const all = document.getElementById("allN");
     all.textContent = "All units"; all.title = "Show all units, keep time window (A)";
     document.getElementById("reset").title = "Whole session, all units (R)";
@@ -179,7 +183,9 @@ const VisondMode = {
   (Firefox). <b>Video only</b> is the same picture without the sound. <b>Sound only</b> is the sound alone, a WAV file (16 bits,
   48 kHz, stereo). <b>MIDI file</b> is the notes, one track for each instrument with its volume, pan and release, in a Standard
   MIDI File; what is not a MIDI note (a drum sample${VISOND.audio ? `, the recording's own sound` : ""}, the rotating waves' sound) is not in it.
-  Tick what you want, then press <b>Save</b>. With several things ticked the browser may ask once to allow several downloads:
+  <b>Zoom in first</b> starts the video with 1 s on the whole recording and all units, zooms in over the seconds you
+  give to the view you have, then plays the loop; there is no sound until it plays, and a sound or MIDI file saved with
+  the video starts with the same silence. Tick what you want, then press <b>Save</b>. With several things ticked the browser may ask once to allow several downloads:
   choose Allow.`;
   },
 
@@ -269,6 +275,72 @@ const VisondMode = {
   The view is saved in the address, so it can be bookmarked.`;
   },
 
+  // "Show": the whole recording, or only its song bouts (Matt, 2026-12-13: "a dropdown that lets you truncate down to
+  // only the song bouts +/- 2 s"). The other view is another session (data/bouts/, ViSoND/tools/make_song_bouts.py), so
+  // the page loads again: the settings and the units in view go along, the time window does not (other seconds).
+  viewMenu() {
+    const label = document.createElement("label"), sel = document.createElement("select");
+    sel.id = "vbouts";
+    for (const [v, t] of [["", VISOND.song_bouts.full], ["1", VISOND.song_bouts.label]]) {
+      const o = document.createElement("option"); o.value = v; o.textContent = t; sel.appendChild(o);
+    }
+    sel.value = VISOND.cuts ? "1" : "";
+    sel.addEventListener("change", () => {
+      const q = new URLSearchParams(location.search), p = new URLSearchParams(location.hash.slice(1));
+      if (sel.value) q.set("bouts", "1"); else q.delete("bouts");
+      p.delete("t0"); p.delete("t1");
+      location.href = `${location.pathname}${q.toString() ? `?${q}` : ""}#${p}`;
+    });
+    label.append("Show ", sel);
+    document.getElementById("sonify").before(label);
+    // the windows in another order (Matt, 2026-12-14: "make an option to sort the sniffs by instantaneous rate, high to
+    // low"): each order is a session of its own (data/bouts_<name>/), so the page loads again
+    if (!VISOND.cuts || !VISOND.window_sorts) return;
+    const l2 = document.createElement("label"), by = document.createElement("select");
+    by.id = "vsort";
+    for (const [v, t] of VISOND.window_sorts) {
+      const o = document.createElement("option"); o.value = v; o.textContent = t; by.appendChild(o);
+    }
+    by.value = BOUTS;
+    by.addEventListener("change", () => {
+      const q = new URLSearchParams(location.search), p = new URLSearchParams(location.hash.slice(1));
+      q.set("bouts", by.value); p.delete("t0"); p.delete("t1");
+      location.href = `${location.pathname}?${q}#${p}`;
+    });
+    l2.append("Sort sniffs ", by);
+    document.getElementById("sonify").before(l2);
+    // windows in groups (Matt, 2026-12-14: "keep head fixed and freely moving separated when sorted this way"): a button
+    // for each goes to its first windows
+    for (const [name, first] of VISOND.window_blocks || []) {
+      const b = document.createElement("button");
+      b.className = "vblock"; b.textContent = name; b.title = `Go to the start of the ${name.toLowerCase()} ${cutNoun()}s`;
+      b.addEventListener("click", () => {
+        b.blur(); state.t0 = VISOND.cuts[first][0]; state.t1 = state.t0 + (VISOND.view_s || 10); clampView(); requestRender();
+      });
+      document.getElementById("sonify").before(b);
+    }
+  },
+
+  // the recording's own time under the pointer, in the corner (a cut-down session counts its own seconds)
+  recordingReadout() {
+    const stage = document.getElementById("stage"), box = document.createElement("div");
+    box.id = "vrectime";
+    box.style.cssText = "position:absolute;right:8px;bottom:4px;z-index:5;pointer-events:none;font-size:13px;display:none;" +
+      "background:rgba(255,255,255,0.92);border:1px solid #c4cad1;border-radius:4px;padding:2px 8px";
+    stage.appendChild(box);
+    stage.addEventListener("mousemove", (e) => {
+      const x = e.clientX - stage.getBoundingClientRect().left;
+      const inside = x >= layout.x && x <= layout.x + layout.w;
+      const t = state.t0 + (x - layout.x + Sonify.shiftCss) / layout.w * (state.t1 - state.t0), k = inside ? boutAt(t) : -1;
+      const g = k >= 0 ? blockOf(k) : null;
+      if (k >= 0) box.textContent = `Under the pointer: ${g.name ? `${g.name.toLowerCase()}, ` : ""}${cutNoun()} ` +
+        `${(g.i + 1).toLocaleString("en-US")} of ${g.n.toLocaleString("en-US")}, ${boutTime(t, k).toFixed(3)} s · ` +
+        `${recordingTime(t, k).toFixed(3)} s in the recording`;
+      box.style.display = k >= 0 ? "block" : "none";
+    });
+    stage.addEventListener("mouseleave", () => { box.style.display = "none"; });
+  },
+
   help() {
     if (VISOND.raster === false && VISOND.image_lanes) return VisondMode.helpImages();
     if (VISOND.raster === false) return VISOND.rolls && VISOND.rolls[0].row_names ? VisondMode.helpMarked() : VisondMode.helpLanes();
@@ -285,6 +357,7 @@ const VisondMode = {
   <b>Click a spot</b> to see the time, the unit's number, its track, its average firing rate and
   its 5th and 95th percentile rates (Esc clears), or hold Option to have it follow the pointer.<br>
   <b>Keys:</b> R reset, A all units, W whole session, + / − zoom time, S or space play and stop, M mark.<br><br>
+  ${VISOND.song_bouts ? `<b>Show</b>, in the bar: ${VISOND.song_bouts.help}<br><br>` : ""}
   ${VisondMode.helpLoop()}<br><br>
   <b>Play:</b> the picture scrolls under a line, and each spike crossing the line plays one note.
   <b>Speed</b>, next to Play, is how fast it goes compared with real time, and does not change
@@ -293,7 +366,7 @@ const VisondMode = {
   notes, up to ${VISOND.track_pitch.max_notes}, its units are shared among; units that fire alike share a note); its top row sets all areas
   at once. <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) are shared by all areas. A notice over the picture warns when
   there are more notes than the synth can hold. Hiding an area does not silence it.` : `${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
-  many notes the units are shared among${VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.`}
+  many notes the units are shared among${VISOND.cuts ? "; in this view the units' order can come from its windows alone while their notes come from the whole recording, so a unit higher up can be lower in pitch" : VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.`}
   Each track has its own instrument.${sn ? " Each inhalation plays one note, higher for faster sniffing: each step of sniffing rate is the next note of the units' <b>Scale</b> and <b>Key</b>, from the sniffs' own <b>Lowest note</b> up (<b>Sniffs</b> in <b>Sound settings</b>)." : ""}${evs.length ? " " +
     evs.map((e) => e.silent ? `Each ${e.noun} is marked on its lane (${e.label}), with no sound.<br>` : `Each ${e.noun} plays one drum note (${e.label}: note ${e.drum_note} of the standard drum kit; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}${evs.length && VISOND.drum_samples ? ` The <b>Drums</b> menus also offer the drum samples <b>${VISOND.drum_samples.name}</b>: a sample plays once, to its own end, at its own pitch.` : ""}${sn && VISOND.drum_samples && (VISOND.drum_samples.instruments || []).length ? ` The sniffs' <b>Instrument</b> menu also offers ${VISOND.drum_samples.instruments.map((q) => `<b>${q.name}</b>`).join(", ")}: each sniff plays the sample at its note's pitch (faster for a higher note), once, to its end.` : ""}
   All spikes sound, whichever the picture shows.${audio ? ` In <b>Sound settings</b>, <b>Song</b> (off when the page opens) plays

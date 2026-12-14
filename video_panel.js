@@ -171,9 +171,11 @@ const VideoPanel = (() => {
     const w = wantT; wantT = null; seeking = true; seekSince = performance.now();
     vid.currentTime = w;
   }
-  function show(t) {                         // the frame at recording time t, when not playing
+  // a session cut into windows of the recording (viewer.js recordingAt) counts its own seconds: the recording's time there
+  const recT = (t) => (VISOND && VISOND.cuts ? recordingAt(t) : t);
+  function show(t) {                         // the frame at time t, when not playing
     if (!vid) return;
-    wantT = frameTime(t - offset());
+    wantT = frameTime(recT(t) - offset());
     if (!vid.paused && !waking) vid.pause();  // not while the first play is on its way
     pump();
   }
@@ -182,14 +184,19 @@ const VideoPanel = (() => {
   // While a clip is saved the panel does not seek (the clip reads the video file itself). The pointer's time is
   // forgotten, so the next sync after shows the view's own middle.
   const hold = (on) => { onHold = !!on; hoverT = null; if (on) wantT = null; };
-  const videoTime = (t) => frameTime(t - offset());     // the video time of the frame shown for recording time t
+  const videoTime = (t) => frameTime(recT(t) - offset());     // the video time of the frame shown for time t
 
   // the playback rate r, or false if the browser refuses it (then the video is stepped, as below MIN_RATE)
   const rate = (r) => { try { vid.playbackRate = r; return true; } catch (e) { return false; } };
   // While playing: t is the playhead (recording time), speed the Speed menu's value.
   function follow(t, speed) {
     if (!vid || vid.readyState === 0) return;
-    const want = frameTime(t - offset());
+    if (VISOND && VISOND.cuts && boutAt(t) < 0) {      // between two windows: the video waits on its last frame
+      following = true; wantT = null;
+      if (!vid.paused && !waking) vid.pause();
+      return;
+    }
+    const want = frameTime(recT(t) - offset());
     if (speed >= MIN_RATE && speed !== refused && !following && !rate(speed)) refused = speed;
     if (speed < MIN_RATE || speed === refused) {                // too slow to play: paused, put on each frame
       following = true; wantT = null; stepping = true;
@@ -220,7 +227,7 @@ const VideoPanel = (() => {
   function jump(t, speed) {
     if (!vid || !following || vid.readyState === 0) return;
     if (speed >= MIN_RATE && speed !== refused && !rate(speed)) refused = speed;
-    vid.currentTime = frameTime(t - offset());
+    vid.currentTime = frameTime(recT(t) - offset());
   }
   function unfollow() {
     if (!vid) return;
@@ -423,7 +430,7 @@ const VideoPanel = (() => {
     const bw = layout.sw, bh = layout.videoH, scale = Math.min(bw / W, bh / H);
     return { x: (bw - W * scale) / 2, y: layout.videoY + (bh - H * scale) / 2, w: W * scale, h: H * scale, scale };
   }
-  return { load, setup, panel, place, hit, sync, hover, follow, jump, unfollow, toHash, fromHash, test, hold, videoTime, pictureRect,
+  return { load, setup, panel, place, hit, sync, hover, follow, jump, unfollow, toHash, fromHash, test, hold, videoTime, recT, pictureRect,
            get active() { return !!cfg; }, get element() { return vid; },
            // the recording time of the frame shown when not playing (the pointer's, else the view's middle); null while playing
            get shownT() { return following ? null : (hoverT === null ? viewT : hoverT); },

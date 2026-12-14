@@ -1238,6 +1238,11 @@ const Traces = (() => {
       g.strokeStyle = style; g.lineWidth = 1;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
     };
+    if (VISOND && VISOND.cuts) {              // the white gaps between a cut session's windows (viewer.js gapSpans)
+      g.fillStyle = "#fff";
+      const inLanes = lanes();
+      for (const [x, w] of gapSpans()) for (const { R } of inLanes) g.fillRect(x, R.y, w, R.h);
+    }
     if (VISOND && Sonify.loopShown) {         // the loop's ends (viewer.js drawLoop draws them over the units)
       g.fillStyle = THEME.loop;
       for (const t of [Sonify.loopShown.a, Sonify.loopShown.b]) {
