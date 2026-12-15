@@ -19,7 +19,9 @@
 // Zoom in first (Matt, 2026-12-14: "before playback starts you are all the way zoomed out, and then zoom in to the
 // specified window over a user selectable duration"): ticked in the menu, the video starts with 1 s on the whole
 // recording and all units, zooms in over the chosen seconds to the view the loop's playback opens with, then plays. No
-// line and no sound until it plays; the sound and MIDI files saved with it start with the same silence.
+// line and no sound until it plays; the sound and MIDI files saved with it start with the same silence. The first frame,
+// zoomed all the way out, is also stored as the file's cover picture, so that it is the still shown before the video
+// plays (Matt, 2026-12-14: "I want the thumbnail image to be the all-the-way-zoomed-out frame").
 //
 // Other drawing over the picture (addLayer; spiral_sound.js, the rotating waves' dot, wheel and key, Matt, 2026-12-11:
 // "it's saving out without the lookup table & the dot"): each layer is given the frame's recording time, draws itself for
@@ -140,8 +142,22 @@ const Clip = (() => {
     output.addVideoTrack(source, { frameRate: FPS });
     let audio = null, sent = 0;
     if (sound) { audio = new MB.AudioBufferSource({ codec: sound.codec, bitrate: SOUND_BITRATE }); output.addAudioTrack(audio); }
-    await output.start();
+    // The file is started by its first frame, so that a cover picture can be made from that frame first (the library
+    // takes a cover only before it starts). cover: the canvas as it is now, kept in the file as its cover picture, which
+    // a file browser shows before the video plays; without one, macOS shows a picture from some seconds in.
+    let started = false;
+    const start = async (cover = false) => {
+      if (started) return;
+      started = true;
+      if (cover) {
+        const png = await new Promise((r) => canvas.toBlob(r, "image/png"));       // without loss: it is looked at and talked over
+        if (!png) throw new Error("the video's cover picture could not be made");
+        output.setMetadataTags({ images: [{ data: new Uint8Array(await png.arrayBuffer()), mimeType: "image/png", kind: "coverFront" }] });
+      }
+      await output.start();
+    };
     const add = async (k) => {
+      await start();
       const s = new MB.VideoSample(g.getImageData(0, 0, W, H).data,
         { format: "RGBA", codedWidth: W, codedHeight: H, timestamp: k / FPS, duration: 1 / FPS });
       try { await source.add(s); } finally { s.close(); }
@@ -156,7 +172,7 @@ const Clip = (() => {
         sent += m;
       }
     };
-    return { canvas, g, output, add, addSound };
+    return { canvas, g, output, start, add, addSound };
   }
   // The clip's sound format here: AAC where the browser can make it (Chrome, Edge), else Opus (Firefox), else null.
   async function soundCodec(MB) {
@@ -269,6 +285,7 @@ const Clip = (() => {
           composite(g, sample, rect, times[k]);
           if (look) await look(k, times[k], canvas, rect);
         } finally { if (sample) sample.close(); }
+        if (k === 0 && intro) await file.start(true);      // zoomed all the way out: the file's picture before it plays
         await file.add(k);
         k++;
         await file.addSound(k / FPS);
@@ -1343,7 +1360,11 @@ const Clip = (() => {
         cfg.speed = 1; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.3, mid + 0.3);
         const seen = (into) => () => { into.push([state.t0, state.t1, state.n0, state.n1]); };
         const before = [state.t0, state.t1, state.n0, state.n1].join(), plain = [], zoomed = [];
-        const a = await make(seen(plain), { sound: false }), z = await make(seen(zoomed), { zoom: 1, keepSound: true });
+        let drawn0 = null;          // the zoomed video's first frame as drawn
+        const a = await make(seen(plain), { sound: false }), z = await make((k, t, canvas) => {
+          seen(zoomed)();
+          if (k === 0) drawn0 = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+        }, { zoom: 1, keepSound: true });
         const n = Math.round(zoomLead(1) * FPS), hold = Math.round(HOLD_S * FPS), spans = zoomed.slice(0, n).map((v) => v[1] - v[0]);
         const whole = [TS, TE, 0, lay().Y], same = (u, v, tol) => u.every((x, i) => Math.abs(x - v[i]) <= tol);
         const quiet = z.rendered ? z.rendered.channels.every((x) => x.subarray(0, Math.round(zoomLead(1) * z.rendered.rate)).every((v) => v === 0)) : true;
@@ -1352,6 +1373,24 @@ const Clip = (() => {
               spans.every((s, i) => i === 0 || s <= spans[i - 1] + 1e-9) && spans[n - 1] < 1.2 * (plain[0][1] - plain[0][0]) &&
               same(zoomed[n], plain[0], 1e-6) && quiet && [state.t0, state.t1, state.n0, state.n1].join() === before,
               { frames: [a.frames, z.frames], first: zoomed[0], lastOfZoom: zoomed[n - 1], opens: plain[0], quiet });
+        // the cover pictures a file holds
+        const covers = async (buffer) => {
+          const input = new MB.Input({ formats: MB.ALL_FORMATS, source: new MB.BufferSource(buffer) });
+          const tags = await input.getMetadataTags(); input.dispose();
+          return (tags.images || []).filter((i) => i.kind === "coverFront");
+        };
+        const mine = await covers(z.buffer), alone = await covers(await withoutSound(z.buffer)), unzoomed = await covers(a.buffer);
+        let diff = Infinity, size = null;
+        if (mine.length === 1) {
+          const picture = await createImageBitmap(new Blob([mine[0].data], { type: mine[0].mimeType }));
+          const c = document.createElement("canvas"); c.width = picture.width; c.height = picture.height;
+          const cg = c.getContext("2d", { willReadFrequently: true }); cg.drawImage(picture, 0, 0);
+          size = [picture.width, picture.height];
+          if (picture.width === z.width && picture.height === z.height) diff = +meanDiff(drawn0, cg.getImageData(0, 0, c.width, c.height).data).toFixed(2);
+        }
+        check("zoom in first: the file's cover picture, shown before the video plays, is its first frame, on the whole recording; the video without sound keeps it, and a video saved without the zoom has none",
+              mine.length === 1 && diff === 0 && alone.length === 1 && unzoomed.length === 0,
+              { covers: mine.length, size, meanDifference: diff, withoutSound: alone.length, withoutZoom: unzoomed.length });
       }
       check("the window kept its size while the test ran (if not, checks above that failed are to be run again)", sizeNow() === size0,
             { atStart: size0, atEnd: sizeNow() });
