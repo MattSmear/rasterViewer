@@ -13,6 +13,12 @@ const THEMES = {
   light: { ink: "#16191d", ink2: "#3f4650", ink3: "#7a828b", pop: "#c9d2da", strong: "#000000",
            hoverLine: "rgba(0,0,0,0.35)", head: "rgba(0,0,0,0.85)",
            burst: "#b000a0", tonic: "#00802a", chip: "#c4cad1", loop: "#1f6fd0" },
+  // a ViSoND page switched to a black background (VisondMode.blackSwitch): paper and frame replace a lane's own white
+  // and its edge, veil the white behind a lane's name in a narrow window
+  black: { ink: "#e6e9ed", ink2: "#b8c0c8", ink3: "#8a939c", pop: "#2f3842", strong: "#ffffff",
+           hoverLine: "rgba(255,255,255,0.45)", head: "rgba(255,255,255,0.9)",
+           burst: "#e05ad0", tonic: "#5ad05a", chip: "#3a424b", loop: "#4ea8ff",
+           paper: "#000000", frame: "#3a424b", veil: "rgba(0,0,0,0.78)" },
 };
 let THEME = THEMES.dark;
 
@@ -95,12 +101,28 @@ const VisondMode = {
     more.addEventListener("click", () => { more.blur(); document.body.classList.toggle("vopen"); });
     document.getElementById("reset").before(more);
     if (VISOND.raster === false) VisondMode.applyLanesOnly();
+    if (VISOND.black_switch) VisondMode.blackSwitch();
     // The menu bar wraps (see index.html): whenever its height changes, the plot area starts under it.
     const bar = document.getElementById("bar");
     new ResizeObserver(() => {
       document.documentElement.style.setProperty("--barh", bar.offsetHeight + "px");
       computeLayout(); requestRender();
     }).observe(bar);
+  },
+
+  // "Black background" in the menu bar, for a session whose player.json says "black_switch": true (Matt, 2026-12-14:
+  // "a toggle that can change the gnathonemus page between black and white background"). The page opens white unless
+  // the address says vblack=1; a saved video has the background that is on screen.
+  blackSwitch() {
+    const label = document.createElement("label"), box = document.createElement("input");
+    box.type = "checkbox"; box.id = "vblack"; box.style.margin = "0";
+    label.title = "Show the page, and the videos saved from it, on black instead of white";
+    label.append(box, document.createTextNode("Black background"));
+    document.getElementById("helpBtn").before(label);
+    const set = (on) => { box.checked = on; document.body.classList.toggle("vblack", on); THEME = on ? THEMES.black : THEMES.light; };
+    set(new URLSearchParams(location.hash.slice(1)).get("vblack") === "1");
+    box.addEventListener("change", () => { box.blur(); set(box.checked); requestRender(); });
+    Sonify.addSource({ reset() {}, schedule() {}, end() {}, toHash: (p) => p.set("vblack", box.checked ? 1 : 0) });
   },
 
   // The help of a session of lanes whose rows are named pitches (behavior marked by hand in Ableton Live,

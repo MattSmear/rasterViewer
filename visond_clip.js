@@ -69,7 +69,7 @@ const Clip = (() => {
   // The page's canvases put together as they are stacked on screen, over the video's frame, on white.
   function composite(g, sample, rect, t) {
     const { dpr } = layout, px = (v) => Math.round(v * dpr);
-    g.fillStyle = "#ffffff"; g.fillRect(0, 0, g.canvas.width, g.canvas.height);
+    g.fillStyle = THEME.paper || "#ffffff"; g.fillRect(0, 0, g.canvas.width, g.canvas.height);
     if (sample && rect) { g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high"; sample.draw(g, rect.x, rect.y, rect.w, rect.h); }
     if (!noUnits()) {            // the units: one cell is state.block screen pixels, shifted and cut as on screen
       const x = px(layout.x), y = px(layout.y), w = layout.W * state.block, h = layout.H * state.block, shift = px(Sonify.shiftCss);
@@ -470,7 +470,7 @@ const Clip = (() => {
   }
   function buildMenu() {
     const style = document.createElement("style");
-    style.textContent = "#vsavemenu{position:fixed;left:8px;top:calc(var(--barh,44px) + 8px);width:292px;z-index:50;background:#fff;color:var(--ink,#111827);" +
+    style.textContent = "#vsavemenu{position:fixed;left:8px;top:calc(var(--barh,44px) + 8px);width:292px;z-index:50;background:var(--bg,#fff);color:var(--ink,#111827);" +
       "border:1px solid var(--line,#d1d5db);border-radius:8px;box-shadow:0 4px 18px rgba(0,0,0,.18);padding:10px 14px 12px;font-size:13px;display:none}" +
       "#vsavemenu .vshead{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}" +
       "#vsavemenu label{display:flex;align-items:center;gap:8px;margin:5px 0;cursor:pointer}#vsavemenu .vsnote{margin:8px 0 8px;line-height:1.35;color:var(--ink2,#4b5563)}" +

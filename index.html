@@ -61,6 +61,14 @@
   body.visond #bar .sep { display: none; }
   body.visond #stage { top: var(--barh, 44px); }
   body.visond #help, body.visond #vsound { top: calc(var(--barh, 44px) + 8px); }
+  /* switched to a black background (visond_mode.js blackSwitch) */
+  body.visond.vblack { --bg: #000000; --panel: #141619; --ink: #e6e9ed; --ink2: #b8c0c8; --ink3: #8a939c;
+    --line: #33393f; --accent: #4ea8ff; }
+  body.visond.vblack #bar input, body.visond.vblack #bar select, body.visond.vblack #bar button { background: #0f1216; }
+  body.visond.vblack #hover { background: rgba(22,26,31,0.94); }
+  body.visond.vblack #box { background: rgba(255,255,255,0.08); }
+  body.visond.vblack #vid { background: #000000; }
+  body.visond.vblack #vsound select, body.visond.vblack #vsound input[type=number] { background: #0f1216; }
   /* the video above the lanes (video_panel.js): the panel is the window's width, the video keeps its
      shape inside it and the rest is the page's white */
   #vid { position: absolute; left: 0; top: 0; object-fit: contain; background: #ffffff; display: none;

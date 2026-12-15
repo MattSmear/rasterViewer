@@ -916,7 +916,7 @@ const Traces = (() => {
     const tL = vw.t0 + vw.shift / R.w * vw.span, tR = tL + vw.span;      // the lane's time range
     ctx.save();
     ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
-    ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
+    ctx.fillStyle = THEME.paper || st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
     ctx.fillStyle = st.line;
     // (a piano-roll lane's marks are at least 2 x 2 CSS px, so that single pulses are seen as dots)
     const least = tr.roll ? 2 : 1 / dpr, w = Math.max(least, tr.dur / vw.span * R.w), gap = rh >= 4 ? 1 : 0, mh = Math.max(least, rh - gap);
@@ -929,7 +929,7 @@ const Traces = (() => {
       ctx.fillRect(x, R.y + (n - 1 - b) * rh + gap / 2, tr.durs ? Math.max(least, tr.durs[i] / vw.span * R.w) : w, mh);
       drawn++;
     }
-    if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
+    if (st.border) { ctx.strokeStyle = THEME.frame || st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
     ctx.restore();
     return { drawn, w, mh, rh };
   }
@@ -1118,7 +1118,7 @@ const Traces = (() => {
       const text = withUnit && tr.unit ? `${tr.label} (${tr.unit})` : tr.label;
       g.font = "10px Arial"; g.textAlign = "left"; g.textBaseline = "top";
       const w = g.measureText(text).width;
-      g.fillStyle = "rgba(255,255,255,0.78)"; g.fillRect(R.x + 2, R.y + 2, w + 6, 13);
+      g.fillStyle = THEME.veil || "rgba(255,255,255,0.78)"; g.fillRect(R.x + 2, R.y + 2, w + 6, 13);
       g.fillStyle = ink2; g.fillText(text, R.x + 5, R.y + 4);
       g.textAlign = "right"; g.textBaseline = "middle";    // the state the lane's tick labels expect
       return;
@@ -1144,7 +1144,7 @@ const Traces = (() => {
     if (compactView()) {
       g.font = "10px Arial"; g.textAlign = "right";
       const w = g.measureText(text).width;
-      g.fillStyle = "rgba(255,255,255,0.85)"; g.fillRect(px + pw - w - 8, R.y + R.h - 15, w + 6, 13);
+      g.fillStyle = THEME.veil || "rgba(255,255,255,0.85)"; g.fillRect(px + pw - w - 8, R.y + R.h - 15, w + 6, 13);
       g.fillStyle = ink; g.textBaseline = "top"; g.fillText(text, px + pw - 5, R.y + R.h - 13);
       return;
     }
