@@ -378,11 +378,12 @@ const VisondMode = {
   Drag the bar under it to change its height (double-click: back).<br><br>
   <b>Colors:</b> <b>Color by</b> chooses how a cell is colored. <i>Per unit, 5th to 95th
   percentile</i> (the opening choice) scales each unit's own firing rate, so that its 5th
-  percentile is 0 (the lightest color) and its 95th is 1 (the darkest), cut to 0 and 1; the
-  percentiles are taken over the whole session in 1 s bins, empty bins included. A cell that
-  covers several units shows the mean of their scaled rates. Cells wider than 1 s average the
-  rate, so they rarely reach 0 or 1; cells narrower than 1 s often pass the 95th percentile and
-  show 1. The other choices show the firing rate itself (the mean of the units and the time the
+  percentile is 0 (the lightest color) and its 95th is 1 (the darkest); the percentiles are
+  taken over the whole session in 1 s bins, empty bins included. A cell that covers several units
+  shows the mean of their scaled rates, none counted below 0, and that mean is cut at 1. Cells
+  wider than 1 s average the rate, so they rarely reach 0 or 1; in narrow cells a single spike is
+  far above the 95th percentile, so zoomed in far enough in time it has the darkest color even
+  where several units share a cell. The other choices show the firing rate itself (the mean of the units and the time the
   cell covers, on a log scale). The color range changes the picture only, and the <b>Map</b> menu
   has other colors. <b>Spikes</b> chooses all spikes, tonic or burst
   spikes, burst onsets, or burst and tonic together; a burst is a run of at least K spikes of one

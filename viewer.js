@@ -273,7 +273,7 @@ function buildLayouts() {
   }
 }
 const lay = () => LAY[state.ymode];
-// Per-unit colors: (rate - 5th) x this, cut to 0..1. A unit whose 5th and 95th percentiles are equal (silent in more
+// Per-unit colors: (rate - 5th) x this, cut at 0, a cell's mean of them at 1 (FS_AGG). A unit whose 5th and 95th percentiles are equal (silent in more
 // than 95% of seconds: both 0) has no scale; a rate above them is above its 95th percentile, so it takes the top, and a
 // rate at them takes the bottom.
 const unitScale = (lo, hi) => (hi > lo ? 1 / (hi - lo) : 1e30);
@@ -409,11 +409,15 @@ int orderAt(int p) { return int(texelFetch(u_order, ivec2(p % 1024, p / 1024), 0
 float weight(int row) { return (u_norm == 1) ? 1.0 / (rowinfo(row).z + u_eps) : 1.0; }
 // What one row adds to a cell, before the overlap weight. Normally its count times its weight. In
 // percentile mode (u_norm == 2, a ViSoND session) its firing rate over the column, scaled so that the
-// row's 5th percentile rate is 0 and its 95th is 1, and cut to 0..1; the cell then averages those.
+// row's 5th percentile rate is 0 and its 95th is 1, cut at 0; the cell then averages those, and the
+// average is cut at 1. Cut at 1 after the average, not before, so that a spike zoomed in on in time
+// keeps the darkest color where several rows share a cell (Matt, 2026-12-14: "Once it's all the way
+// zoomed in they should look black"). A row with no scale (its two percentiles equal) is cut at 1 here.
 vec2 contrib(int row, vec2 c, float dtSec) {
   if (u_norm != 2) return weight(row) * c;
   vec2 ls = texelFetch(u_rowscale, ivec2(row % 1024, row / 1024), 0).rg;
-  return clamp((c / dtSec - ls.x) * ls.y, 0.0, 1.0);
+  vec2 x = max((c / dtSec - ls.x) * ls.y, 0.0);
+  return ls.y > 1e29 ? min(x, 1.0) : x;
 }
 void main() {
   int j = int(gl_FragCoord.x);
@@ -455,7 +459,7 @@ void main() {
     // calling the cell empty.
     if (den <= 0.0) { num = numEq / float(iend - ia); den = 1.0; }
   }
-  vec2 v = den > 0.0 ? (u_norm == 2 ? num / den : num / (den * dtSec)) : vec2(-2.0);
+  vec2 v = den > 0.0 ? (u_norm == 2 ? min(num / den, 1.0) : num / (den * dtSec)) : vec2(-2.0);
   o = vec4(v.x, den, v.y, 1.0);
 }`;
 const FS_CMAP = `#version 300 es
@@ -850,7 +854,7 @@ function countSpikes(v, W, method, rlo, rhi, set = SETS.all, target = res.counts
 
 // How a cell's value is made: 0 the rate in spikes/s; 1 rate / (session mean + eps), the original
 // "norm"; 2 percentile mode (a ViSoND session): each row's rate scaled between its 5th and 95th
-// percentile and cut to 0..1, then averaged over the rows in the cell. Accepts the old booleans.
+// percentile and cut at 0, then averaged over the rows in the cell, and the average cut at 1. Accepts the old booleans.
 const modeCode = (m) => (m === "pct" || m === 2 ? 2 : m === true || m === "norm" || m === 1 ? 1 : 0);
 
 // v = {T0, dT (ticks), n0, n1 (Y of layout L)}, grid W x H, norm (mode, see modeCode), eps. Leaves
@@ -995,22 +999,22 @@ function cellCPU(v, W, H, j, k, norm, eps, L = lay(), spikes = state.spikes) {
   }
   const num = [0, 0], tot = { all: 0, burst: 0, onset: 0 };
   const nt = Math.ceil(c1) - Math.ceil(c0), nm = modeCode(norm), dtS = nt / FS;
-  const clamp01 = (x) => Math.min(1, Math.max(0, x));
   for (let p = pa; p < pb; p++) {
     const q = p - pa, row = L.order[p], w = nm === 1 ? 1 / (meta.rows.r0[row] + eps) : 1;
     const a = cnt[SM.A][q], b = SM.B ? cnt[SM.B][q] : 0;
     const x1 = SM.c1[0] * a + SM.c1[1] * b, x2 = SM.c2[0] * a + SM.c2[1] * b;
-    if (nm === 2 && nt > 0) {       // the row's rate between its own 5th and 95th percentile, cut to 0..1
+    if (nm === 2 && nt > 0) {       // the row's rate between its own 5th and 95th percentile, cut at 0 (as FS_AGG)
       const lo5 = meta.rows.rate_p05[row], sc = unitScale(lo5, meta.rows.rate_p95[row]);
-      num[0] += ovs[q] * clamp01((x1 / dtS - lo5) * sc);
-      num[1] += ovs[q] * clamp01((x2 / dtS - lo5) * sc);
+      const scaled = (x) => { const u = Math.max(0, (x / dtS - lo5) * sc); return sc > 1e29 ? Math.min(1, u) : u; };
+      num[0] += ovs[q] * scaled(x1);
+      num[1] += ovs[q] * scaled(x2);
     } else {
       num[0] += ovs[q] * w * x1;
       num[1] += ovs[q] * w * x2;
     }
     if (ovs[q] > 0) for (const key in tot) tot[key] += cnt[key][q];
   }
-  const val = (x) => nt <= 0 ? -1 : den > 0 ? (nm === 2 ? x / den : x / (den * nt / FS)) : -2;
+  const val = (x) => nt <= 0 ? -1 : den > 0 ? (nm === 2 ? Math.min(1, x / den) : x / (den * nt / FS)) : -2;
   return { value: val(num[0]), value2: val(num[1]), neurons: den, spikes: tot.all,
            burstSpikes: fl ? tot.burst : null, onsets: fl ? tot.onset : null,
            a: sp.a, b: sp.b, seg: sp.seg, dtSec: nt / FS };
@@ -2046,6 +2050,24 @@ function runPctTest() {
     }
     check(`one row (position ${p}, 5th to 95th percentile ${lo5} to ${hi95} spikes/s) in ${W} columns of 1 s: every cell is (count - 5th) / (95th - 5th), cut to 0..1`,
           bad3 === 0 && nonzero > 0, { maxDiff: maxd, bad: bad3, columnsAboveZero: nonzero, columnsBetween0And1: inRange });
+  }
+
+  // 4. the shortest window, one sample to a column: the cell at the middle of a spike's row is full color,
+  // however many rows share it
+  if (Lx.frac) {
+    const T0 = ticks[ticks.length >> 1] - (W >> 1), v = { T0, dT: 1, n0: 0, n1: Lx.Y };
+    computeValues(v, W, H, "pct", state.eps, "points", Lx, "all");
+    const g = readValues(W, H, 0), pos = new Int32Array(N).fill(-1);
+    Lx.order.forEach((r, p) => { pos[r] = p; });
+    let seen = 0, pale = 0;
+    for (let s = lowerBound(ticks, T0); s < lowerBound(ticks, T0 + W); s++) {
+      const p = pos[rows[s]];
+      if (p < 0) continue;                                              // a row this layout does not show
+      seen++;
+      if (!(g[Math.floor((p + 0.5) / Lx.Y * H) * W + (ticks[s] - T0)] === 1)) pale++;
+    }
+    check(`columns of one sample, ${(Lx.Y / H).toFixed(2)} rows to a cell: each of the ${seen} spikes' cells is full color`,
+          seen > 0 && pale === 0, { spikes: seen, paler: pale });
   }
   const passed = checks.filter((c) => c.pass).length;
   return { passed, total: checks.length, checks };
