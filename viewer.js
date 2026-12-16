@@ -67,8 +67,33 @@ let hitboxes = [];      // clickable probe / shank labels on the neuron axis
 let altHeld = false;    // Alt / Option held: the tooltip follows the pointer
 
 // ---------------------------------------------------------------- loading
+// One request for a file, used for every data file of the page (here, traces.js, visond_player.js, spiral_sound.js).
+// Returns the answer when the file came, or when the server says there is no such file (404: some files are optional, and
+// the caller decides). Any other answer is the server failing, not a missing file: GitHub Pages sent 503 for
+// data/player.json once (2026-12-16), and the page opened as the plain viewer, with the wrong title and labels. A failure
+// that can pass (no answer, 5xx, 408, 429) is asked for again after each of these waits; then it is an error that says so.
+const RETRY_WAITS_MS = [500, 1000, 2000, 4000];
+async function getFile(url, init) {
+  for (let k = 0; ; k++) {
+    let why, passing = true;
+    try {
+      const resp = await fetch(url, init);
+      if (resp.ok || resp.status === 404) return resp;
+      why = `HTTP ${resp.status}`;
+      passing = resp.status >= 500 || resp.status === 408 || resp.status === 429;
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;      // (a browser's fetch that gets no answer fails with a TypeError)
+      why = "no answer";
+    }
+    if (!passing || k === RETRY_WAITS_MS.length)
+      throw new Error(`the web server did not send ${url} (${why}). Reload the page to try again.`);
+    console.warn(`${url}: ${why}; asking again in ${RETRY_WAITS_MS[k]} ms`);
+    await new Promise((r) => setTimeout(r, RETRY_WAITS_MS[k]));
+  }
+}
+
 async function fetchBinary(url, label) {
-  const resp = await fetch(url);
+  const resp = await getFile(url);
   if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
   // Content-Length is the number of bytes sent. A host that compresses the file (Content-Encoding,
   // as GitHub Pages does) sends fewer bytes than arrive once decoded, and a host that streams
@@ -103,14 +128,16 @@ async function fetchBinary(url, label) {
 
 async function load() {
   // browser_visond: a session written by ViSoND/webview.py brings its own look and player
-  const vis = await fetch(DATA + "player.json");
+  const vis = await getFile(DATA + "player.json");      // (404: not a ViSoND session; the server failing is an error)
   if (vis.ok) { VisondMode.enter(await vis.json()); RawUnderlay.disable(); Sonify = VisondPlayer; }
   const raw = VISOND ? null : RawUnderlay.load();   // optional: raw voltage (raw_underlay.js), found meanwhile
   VideoPanel.load();                     // optional: a video of the recording, ViSoND sessions only (video_panel.js)
   const beh = Traces.load();             // optional: behavioral traces (traces.js)
-  meta = await (await fetch(DATA + "meta.json")).json();
+  const mt = await getFile(DATA + "meta.json");
+  if (!mt.ok) throw new Error(`${DATA}meta.json: HTTP ${mt.status}`);
+  meta = await mt.json();
   N = meta.n_rows; FS = meta.fs; TS = meta.t_start;
-  const mr = await fetch(DATA + "manifest.json");
+  const mr = await getFile(DATA + "manifest.json");
   if (mr.ok) await loadPacked(await mr.json());       // compressed (pack_data.py)
   else {                                               // raw files (prep_data.py)
     ticks = new Uint32Array(await fetchBinary(DATA + "ticks.u32", "spike times"));
@@ -119,9 +146,9 @@ async function load() {
   TE = Math.max(meta.t_end, (ticks[ticks.length - 1] + 1) / FS);  // view end is exclusive
   if (ticks.length !== meta.n_spikes || rows.length !== meta.n_spikes)
     throw new Error("spike file lengths do not match meta.json");
-  const rr = await fetch(DATA + "rastermap.json");       // optional (prep_rastermap.py)
+  const rr = await getFile(DATA + "rastermap.json");       // optional (prep_rastermap.py)
   if (rr.ok) rastermap = await rr.json();
-  const ro = await fetch(DATA + "orderings.json");       // optional: further orderings of the neurons
+  const ro = await getFile(DATA + "orderings.json");       // optional: further orderings of the neurons
   if (ro.ok) orderings = await ro.json();
   await raw; await beh;
 }
@@ -147,7 +174,7 @@ async function loadPacked(man) {
     const pump = (async () => {
       try {
         for (const p of stream.parts) {
-          const resp = await fetch(DATA + p.file);
+          const resp = await getFile(DATA + p.file);
           if (!resp.ok) throw new Error(`${p.file}: HTTP ${resp.status}`);
           const rd = resp.body.getReader();
           for (;;) {

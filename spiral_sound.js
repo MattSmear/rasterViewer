@@ -795,7 +795,7 @@ const SpiralSound = (() => {
   }
 
   async function setup() {
-    const r = await fetch(DATA + VISOND.spiral_sound.file);
+    const r = await getFile(DATA + VISOND.spiral_sound.file);
     if (!r.ok) throw new Error(`${VISOND.spiral_sound.file}: HTTP ${r.status}`);
     raw = await r.json();
     W = prepare(raw);

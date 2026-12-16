@@ -259,7 +259,7 @@ const Traces = (() => {
       const a = c * R.C * 2, b = Math.min(tr.n, (c + 1) * R.C) * 2 - 1;
       const url = R.pieces ? pieceUrl(R.pieces, c, R.pad) : R.url;
       // a file of its own for each piece, or one file and a byte range of it
-      const resp = R.pieces ? await fetch(url) : await fetch(url, { headers: { Range: `bytes=${a}-${b}` } });
+      const resp = R.pieces ? await getFile(url) : await getFile(url, { headers: { Range: `bytes=${a}-${b}` } });
       if (resp.status !== 206 && resp.status !== 200) throw new Error(`${url}: HTTP ${resp.status}`);
       let buf = await resp.arrayBuffer();
       if (R.codec === "flac") {
@@ -319,7 +319,7 @@ const Traces = (() => {
     try {
       const L = tr.levels[k], a = p * tr.piece * tr.nb, b = Math.min(L.frames, (p + 1) * tr.piece) * tr.nb - 1;
       const url = L.pieces ? pieceUrl(L.pieces, p, L.pad) : DATA + L.file;
-      const resp = L.pieces ? await fetch(url) : await fetch(url, { headers: { Range: `bytes=${a}-${b}` } });
+      const resp = L.pieces ? await getFile(url) : await getFile(url, { headers: { Range: `bytes=${a}-${b}` } });
       if (resp.status !== 206 && resp.status !== 200) throw new Error(`${url}: HTTP ${resp.status}`);
       let buf = await resp.arrayBuffer();
       if (resp.status === 200 && !L.pieces) buf = buf.slice(a, b + 1);          // a server that ignores ranges sent it all
@@ -699,7 +699,7 @@ const Traces = (() => {
   // The files of a list fetched whole (at once) and joined in order.
   async function fetchParts(files) {
     const bufs = await Promise.all(files.map(async (f) => {
-      const r = await fetch(DATA + f);
+      const r = await getFile(DATA + f);
       if (!r.ok) throw new Error(`${f}: HTTP ${r.status}`);
       return r.arrayBuffer();
     }));
@@ -717,7 +717,7 @@ const Traces = (() => {
 
   async function loadFile() {
     try {
-      const resp = await fetch(DATA + FILE);
+      const resp = await getFile(DATA + FILE);                // (the server failing is an error, said on the page)
       if (!resp.ok) return;                                   // no traces for this data set
       const man = await resp.json();
       if (man.format !== FORMAT) throw new Error("unknown format " + man.format);

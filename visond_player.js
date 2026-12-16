@@ -331,7 +331,7 @@ const VisondPlayer = (() => {
   async function loadSoundFont(sf = VISOND.soundfont) {
     const urls = sf.parts || [sf.url];
     const bufs = await Promise.all(urls.map(async (u) => {
-      const r = await fetch(u);
+      const r = await getFile(u);
       if (!r.ok) throw new Error(`${u}: HTTP ${r.status}`);
       return r.arrayBuffer();
     }));
@@ -357,7 +357,7 @@ const VisondPlayer = (() => {
   async function loadDrumSamples() {
     if (!samples().length && !sampleInstruments().length) return null;
     if (!samplesFile) samplesFile = (async () => {
-      const r = await fetch(DATA + VISOND.drum_samples.file);
+      const r = await getFile(DATA + VISOND.drum_samples.file);
       if (!r.ok) throw new Error(`${VISOND.drum_samples.file}: HTTP ${r.status}`);
       return r.arrayBuffer();
     })().catch((err) => { samplesFile = null; throw err; });
