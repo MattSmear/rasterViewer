@@ -113,6 +113,12 @@ const VisondMode = {
   // "Black background" in the menu bar, for a session whose player.json says "black_switch": true (Matt, 2026-12-14:
   // "a toggle that can change the gnathonemus page between black and white background"). The page opens white unless
   // the address says vblack=1; a saved video has the background that is on screen.
+  // Whether the page opens on black: what the address says (vblack=1 black, vblack=0 white), else what the session says
+  // (player.json "black_default", Matt, 2026-12-16: "make the page default to the black background"), else white.
+  initialBlack(params, json) {
+    const v = params.get("vblack");
+    return v === null ? !!json.black_default : v === "1";
+  },
   blackSwitch() {
     const label = document.createElement("label"), box = document.createElement("input");
     box.type = "checkbox"; box.id = "vblack"; box.style.margin = "0";
@@ -120,7 +126,7 @@ const VisondMode = {
     label.append(box, document.createTextNode("Black background"));
     document.getElementById("helpBtn").before(label);
     const set = (on) => { box.checked = on; document.body.classList.toggle("vblack", on); THEME = on ? THEMES.black : THEMES.light; };
-    set(new URLSearchParams(location.hash.slice(1)).get("vblack") === "1");
+    set(VisondMode.initialBlack(new URLSearchParams(location.hash.slice(1)), VISOND));
     box.addEventListener("change", () => { box.blur(); set(box.checked); requestRender(); });
     Sonify.addSource({ reset() {}, schedule() {}, end() {}, toHash: (p) => p.set("vblack", box.checked ? 1 : 0) });
   },
@@ -363,7 +369,34 @@ const VisondMode = {
     stage.addEventListener("mouseleave", () => { box.style.display = "none"; });
   },
 
+  // The help of a session of lanes whose words the builder wrote (player.json "about": "help_paragraphs", a list of
+  // [bold words, text] pairs, shown between the controls and the paragraphs on Play and Scale; the Datta lab session,
+  // ViSoND/tools/make_datta_page.py): the lanes are as that builder says, the controls are the same as on every page.
+  helpCustom() {
+    const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const paras = (VISOND.about.help_paragraphs || []).map(([b, t]) => `<b>${esc(b)}</b> ${esc(t)}`).join("<br><br>");
+    const open = Object.hasOwn(VISOND.scale_maps || {}, VISOND.default_lane_scale) ? VISOND.default_lane_scale : "Chromatic (12-tone)";
+    return `
+  <b>Zoom time:</b> mouse wheel. On a trackpad: two-finger vertical scroll, or pinch.<br>
+  <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
+  <b>Box zoom:</b> Ctrl + drag, ⌘ + drag on a Mac, or right-drag.<br>
+  <b>Keys:</b> R whole session, + / − zoom time, S or space play and stop, M mark.<br><br>
+  ${VisondMode.helpLoop()}<br><br>
+  ${paras}<br><br>
+  <b>Play:</b> the picture scrolls under a line and each mark crossing it plays its note, with its own loudness and length.
+  <b>Speed</b>, next to Play, is how fast it goes compared with real time. In <b>Sound settings</b> each sounding lane can
+  be switched off, given another instrument${VISOND.lane_volume ? ` or turned up or down with its own small slider` : ""}.<br><br>
+  <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) open on ${esc(open)} in C: each lane's rows are shifted up by its own
+  number of semitones, then each note moves to a note of the scale and key inside its own octave, the way Ableton Live's Scale
+  effect does it, so with a scale of fewer than twelve notes neighboring rows often play the same note. The picture does not change.<br><br>
+  <b>Video:</b> above the lanes. It shows the frame at the time under the pointer, otherwise at the middle of the view;
+  while playing it follows the playhead. Drag the bar under it to change its height (double-click: back).<br>
+  Right-click a lane to hide it; its room goes to the video, until the video fills the window's width.<br>
+  The view and the sound settings are saved in the address, so they can be bookmarked.`;
+  },
+
   help() {
+    if (VISOND.raster === false && VISOND.about && VISOND.about.help_paragraphs) return VisondMode.helpCustom();
     if (VISOND.raster === false && VISOND.image_lanes) return VisondMode.helpImages();
     if (VISOND.raster === false) return VISOND.rolls && VISOND.rolls[0].row_names ? VisondMode.helpMarked() : VisondMode.helpLanes();
     const sn = VISOND.sniff, breathing = VISOND.breathing !== false, audio = VISOND.audio, sp = VISOND.spectrogram;

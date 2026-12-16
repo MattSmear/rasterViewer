@@ -60,6 +60,21 @@
 // the Python of it). U is cut so that the drawing stays under 32,767 columns. The readout gives the frame's own values.
 // ?imagetest=1 compares pixels with those make_page.py worked out ("checks").
 //
+// A trace of "kind": "labels" (Matt, 2026-12-16, the Datta lab session's behavioral syllables: "a few pixels tall, solid
+// colored, each time window displaying the current syllable") is a strip that says which of a set of labels holds at
+// each time. Its "file" holds, little-endian, the n + 1 times (64-bit floats, seconds) that bound n segments, then the
+// n labels (one byte each); "colors" and "names" give each label its "#rrggbb" and its words. Segment i is label i from
+// time i to time i + 1; before the first time and after the last nothing is drawn. A device column of the lane shows the
+// label that holds longest within it (a zoomed-out strip shows each column's main label, not the last one drawn; the
+// first of equal ones wins); the readout names the label under the pointer and the segment's start and end. Its height
+// is its "share", as for any lane (a few pixels: a share well under 1). "n_labels_sum", "t_first" and "t_last" are the
+// file's totals, for the self-test.
+//
+// A line lane (an entry of traces.json) or a roll lane (player.json "rolls") may give "color_by": the name of a labels
+// lane (Matt, 2026-12-16: "color all the traces in the color of the current syllable"). A line is then drawn in the color of
+// the label that holds at each stretch of it (from one point to the next, the color holding at their middle), a roll lane's
+// marks each in the color holding at the mark's time, whether or not the labels lane is shown.
+//
 // A lane may give "share" (a roll of player.json, an image entry of traces.json): its part of the height against the
 // others' (1 when left out; other lanes are always 1).
 //
@@ -175,6 +190,8 @@ const Traces = (() => {
     let ylim = Array.isArray(d.ylim) && d.ylim[1] > d.ylim[0] ? d.ylim.slice(0, 2) : null;
     if (!ylim) ylim = lo < hi ? [Math.min(lo, 0), Math.max(hi, 0)] : [-1, 1];
     return { name: d.name, label: d.label || d.name, unit: d.unit || "", t0: d.t0, dt: d.dt, n: d.n,
+             share: d.share > 0 ? d.share : 1,                // its part of the height against the other lanes' (see lanes())
+             colorBy: d.color_by || null,                     // the name of a labels lane whose colors the line takes
              ylim, v, levels: buildPyramid(v), hidden: d.show === false, rect: null, info: d,
              // a ViSoND session: a plain line on white (the self-test's own traces keep the original look)
              style: VISOND ? VisondMode.TRACE_STYLE : null, shade: !VISOND,
@@ -643,7 +660,8 @@ const Traces = (() => {
                  t: sn.times_s, bins: sn.bins, n: sn.times_s.length, nBins: sn.n_bins,
                  edges: sn.bin_edges_hz || null, dur: sn.note_ms / 1000, ylim: [0, 1],
                  hidden: false, rect: null, info: {}, style };
-    if (lane) Object.assign(tr, { name: "events_" + lane.key, key: lane.key, label: lane.label, unit: "", noun: lane.noun });
+    if (lane) Object.assign(tr, { name: "events_" + lane.key, key: lane.key, label: lane.label, unit: "", noun: lane.noun,
+                                  colorBy: lane.color_by || null });          // (a labels lane whose colors the marks take)
     return tr;
   }
   // The lane of one of VISOND.events: every mark in the one row, in the lane's color if it has one.
@@ -673,6 +691,8 @@ const Traces = (() => {
                           { ...VisondMode.TRACE_STYLE, line: r.color || "#111827" });      // (a lane's own color: Matt, 2026-12-11, one for each fish)
     return Object.assign(tr, { name: "roll_" + r.key, key: r.key, label: r.label, roll: true, noun: r.noun || "pulse",
                                names: r.row_names || null, tags: r.row_tags || null,
+                               edgesUnit: r.edges_unit || "Hz",          // what the edges of the rows are (dF/F, for the Datta lane)
+                               colorBy: r.color_by || null,              // the name of a labels lane whose colors the marks take
                                durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity,
                                share: r.share > 0 ? r.share : 1 });
   }
@@ -682,6 +702,78 @@ const Traces = (() => {
     const rh = R.h / tr.nBins;
     return !tr.tags || rh < 9 ? [] : tr.tags.map((text, b) => ({ text, y: R.y + (tr.nBins - 1 - b) * rh + rh / 2 }));
   }
+  // ------------------------------------------------------------ a labels lane (see the top of this file)
+  function makeLabelsTrace(d, buf) {
+    const n = d.n;
+    if (!(n > 0) || !Array.isArray(d.colors) || !d.colors.length || !Array.isArray(d.names) || d.names.length !== d.colors.length || d.colors.length > 256)
+      throw new Error(`trace ${d.name}: its list is incomplete`);
+    if (buf.byteLength !== 8 * (n + 1) + n) throw new Error(`trace ${d.name}: ${d.file} is ${buf.byteLength} bytes, not ${8 * (n + 1) + n}`);
+    const t = new Float64Array(buf, 0, n + 1), lab = new Uint8Array(buf, 8 * (n + 1), n);
+    for (let i = 0; i < n; i++)
+      if (!(t[i + 1] > t[i]) || lab[i] >= d.colors.length) throw new Error(`trace ${d.name}: segment ${i} is out of order or has no color`);
+    return { name: d.name, label: d.label || d.name, unit: "", labels: true, t, lab, n, colors: d.colors, names: d.names,
+             share: d.share > 0 ? d.share : 1, hidden: d.show === false, rect: null, info: d,
+             style: VISOND ? VisondMode.TRACE_STYLE : null, axis: false };
+  }
+  // The segment of a labels lane that holds time x, or -1 where it has none.
+  function labelAt(tr, x) {
+    const T = tr.t;
+    if (!(x >= T[0] && x < T[tr.n])) return -1;
+    let lo = 0, hi = tr.n;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (T[m] <= x) lo = m; else hi = m; }
+    return lo;
+  }
+  // The labels lane whose colors lane `tr` takes ("color_by"), or null. Looked up when first needed, in the whole list (a
+  // hidden labels lane still gives its colors).
+  function colorByOf(tr) {
+    if (!tr.colorBy) return null;
+    if (tr.colorByTr === undefined) tr.colorByTr = list.find((t) => t.labels && t.name === tr.colorBy) || null;
+    return tr.colorByTr;
+  }
+  // The label of each device column of the lane R at the view vw: the one that holds longest within the column (the first
+  // of equal ones), -1 where the lane has no segment. Column c covers recording time tL + c dtc to tL + (c + 1) dtc.
+  function labelsColumns(tr, R, vw) {
+    const nCol = Math.max(0, Math.round(R.w * vw.dpr)), out = new Int16Array(nCol).fill(-1), T = tr.t, n = tr.n;
+    const tL = vw.t0 + vw.shift / R.w * vw.span, dtc = vw.span / R.w / vw.dpr, acc = new Float64Array(tr.colors.length);
+    let i = 0;
+    for (let c = 0; c < nCol; c++) {
+      const a = tL + c * dtc, b = a + dtc;
+      if (b <= T[0] || a >= T[n]) continue;
+      while (i < n - 1 && T[i + 1] <= a) i++;                 // the first segment that ends after a (the columns run left to right)
+      const touched = [];
+      for (let j = i; j < n && T[j] < b; j++) {
+        const ov = Math.min(b, T[j + 1]) - Math.max(a, T[j]);
+        if (!(ov > 0)) continue;
+        const L = tr.lab[j];
+        if (acc[L] === 0) touched.push(L);
+        acc[L] += ov;
+      }
+      let best = -1, bestT = 0;
+      for (const L of touched) { if (acc[L] > bestT) { bestT = acc[L]; best = L; } acc[L] = 0; }
+      out[c] = best;
+    }
+    return out;
+  }
+  function drawLabels(ctx, tr, R, vw) {
+    const st = tr.style, cols = labelsColumns(tr, R, vw), dpr = vw.dpr;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
+    ctx.fillStyle = THEME.paper || (st && st.bg) || "#ffffff"; ctx.fillRect(R.x, R.y, R.w, R.h);
+    for (let c = 0; c < cols.length;) {                       // a run of columns with one label is one solid rectangle
+      const L = cols[c];
+      let e = c + 1;
+      while (e < cols.length && cols[e] === L) e++;
+      if (L >= 0) { ctx.fillStyle = tr.colors[L]; ctx.fillRect(R.x + c / dpr, R.y, (e - c) / dpr, R.h); }
+      c = e;
+    }
+    ctx.restore();
+  }
+  // The lines of the readout for the pointer at x (CSS px in the stage): the label's words, then the segment's start and end.
+  function labelsLines(tr, x, R, vw) {
+    const i = labelAt(tr, vw.t0 + (x - R.x + vw.shift) / R.w * vw.span);
+    return i < 0 ? ["no data"] : [tr.names[tr.lab[i]], `${tr.t[i].toFixed(2)} to ${tr.t[i + 1].toFixed(2)} s`];
+  }
+
   const noUnits = () => !!VISOND && VISOND.raster === false;
 
   async function load() {
@@ -725,6 +817,7 @@ const Traces = (() => {
       for (const d of man.traces) {
         if (d.kind === "spectrogram") { out.push(makeSpecTrace(d)); continue; }      // fetched in pieces, as needed
         if (d.kind === "image") { out.push(await makeImageTrace(d)); continue; }      // its level files, fetched whole
+        if (d.kind === "labels") { out.push(makeLabelsTrace(d, await fetchParts(d.parts || [d.file]))); continue; }      // its one file, fetched whole
         const buf = await fetchParts(d.parts || [d.file]);
         out.push(d.kind === "blocks" ? makeBlocksTrace(d, buf) : makeTrace(d, new Float32Array(buf)));
       }
@@ -849,7 +942,7 @@ const Traces = (() => {
     const st = tr.style || { bg: "#000000", line: "#ffffff", zero: "#8a8f96", band: "rgba(255,255,255,0.30)", border: null };
     ctx.save();
     ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
-    ctx.fillStyle = st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
+    ctx.fillStyle = THEME.paper || st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
     // a lone point (data on one side only) is drawn half a sample wide
     const half = Math.max(0.5 / vw.dpr, 0.5 * tr.dt / vw.span * R.w);
     const xs = (s) => s.x.length > 1 ? s.x : [s.x[0] - half, s.x[0] + half];
@@ -878,13 +971,31 @@ const Traces = (() => {
       ctx.setLineDash([]);
     }
     ctx.strokeStyle = st.line; ctx.lineWidth = 1.25; ctx.lineJoin = "round";
+    const cb = colorByOf(tr);                                 // a labels lane whose colors the line takes
     for (const s of P.segs) {
       const x = xs(s), m = ys(s, s.m);
-      ctx.beginPath(); ctx.moveTo(x[0], yOf(m[0]));
-      for (let i = 1; i < x.length; i++) ctx.lineTo(x[i], yOf(m[i]));
-      ctx.stroke();
+      if (!cb) {
+        ctx.beginPath(); ctx.moveTo(x[0], yOf(m[0]));
+        for (let i = 1; i < x.length; i++) ctx.lineTo(x[i], yOf(m[i]));
+        ctx.stroke();
+        continue;
+      }
+      // a stretch from one point to the next takes the color of the label holding at its middle; a run of stretches in one
+      // color is one path, begun at the point before it (no label there: the line's own color)
+      let run = -2;
+      for (let i = 1; i < x.length; i++) {
+        const k = labelAt(cb, vw.t0 + ((x[i - 1] + x[i]) / 2 - R.x + vw.shift) / R.w * vw.span), lab = k < 0 ? -1 : cb.lab[k];
+        if (lab !== run) {
+          if (run !== -2) ctx.stroke();
+          ctx.strokeStyle = lab < 0 ? st.line : cb.colors[lab];
+          ctx.beginPath(); ctx.moveTo(x[i - 1], yOf(m[i - 1]));
+          run = lab;
+        }
+        ctx.lineTo(x[i], yOf(m[i]));
+      }
+      if (run !== -2) ctx.stroke();
     }
-    if (st.border) { ctx.strokeStyle = st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
+    if (st.border) { ctx.strokeStyle = THEME.frame || st.border; ctx.lineWidth = 1; ctx.strokeRect(R.x + 0.5, R.y + 0.5, R.w - 1, R.h - 1); }
     ctx.restore();
     return P;
   }
@@ -921,11 +1032,16 @@ const Traces = (() => {
     // (a piano-roll lane's marks are at least 2 x 2 CSS px, so that single pulses are seen as dots)
     const least = tr.roll ? 2 : 1 / dpr, w = Math.max(least, tr.dur / vw.span * R.w), gap = rh >= 4 ? 1 : 0, mh = Math.max(least, rh - gap);
     const last = new Float64Array(n).fill(-Infinity);
-    let drawn = 0;
+    const cb = colorByOf(tr);                                 // a labels lane whose colors the marks take
+    let drawn = 0, col = null;
     for (let i = lowerBound(tr.t, tL - tr.dur); i < tr.n && tr.t[i] <= tR; i++) {
       const b = tr.bins[i], x = Math.floor(xOfT(tr.t[i]) * dpr) / dpr;
       if (x === last[b]) continue;
       last[b] = x;
+      if (cb) {
+        const k = labelAt(cb, tr.t[i]), c = k < 0 ? st.line : cb.colors[cb.lab[k]];
+        if (c !== col) { ctx.fillStyle = c; col = c; }
+      }
       ctx.fillRect(x, R.y + (n - 1 - b) * rh + gap / 2, tr.durs ? Math.max(least, tr.durs[i] / vw.span * R.w) : w, mh);
       drawn++;
     }
@@ -954,7 +1070,7 @@ const Traces = (() => {
       const hz = (x) => String(+x.toPrecision(3));
       let lo = Infinity, hi = -Infinity;
       for (const i of idx) { lo = Math.min(lo, tr.bins[i]); hi = Math.max(hi, tr.bins[i]); }
-      const range = `${hz(tr.edges[lo])} to ${hz(tr.edges[hi + 1])} Hz`;
+      const range = `${hz(tr.edges[lo])} to ${hz(tr.edges[hi + 1])} ${tr.edgesUnit || "Hz"}`;
       if (idx.length > 1) return [`${idx.length} ${tr.noun}s`, range];
       const i = idx[0], note = Sonify.rollNote ? Sonify.rollNote(tr.key, tr.bins[i]) : null;
       return [range, ...(note ? [note === "no sound" ? note : `plays ${note}`] : []), `loudness ${tr.vel[i]} of 127`, `${tr.t[i].toFixed(3)} s`];
@@ -1127,7 +1243,8 @@ const Traces = (() => {
     // the lane's name is its axis title (titlePx); the unit goes under it where the lane is tall enough, else beside it
     const size = titlePx(), two = withUnit && R.h >= 2.4 * size && tr.unit;
     g.font = `${size}px Arial`; g.fillStyle = ink;
-    g.fillText(!two && withUnit && R.h >= 30 && tr.unit ? `${tr.label} (${tr.unit})` : tr.label, px - 40, R.y + R.h / 2 - (two ? 0.55 * size : 0));
+    // (a lane thinner than its name, such as a strip of labels at the top, keeps the name inside the panel: not cut at the top edge)
+    g.fillText(!two && withUnit && R.h >= 30 && tr.unit ? `${tr.label} (${tr.unit})` : tr.label, px - 40, Math.max(R.y + R.h / 2 - (two ? 0.55 * size : 0), size / 2 + 1));
     if (two) { g.font = `${size - 1}px Arial`; g.fillStyle = ink2; g.fillText(`(${tr.unit})`, px - 40, R.y + R.h / 2 + 0.6 * size); }
   }
   // how wide the shown lanes' names are at the axis titles' size: the left margin holds them (viewer.js computeLayout)
@@ -1184,6 +1301,17 @@ const Traces = (() => {
           g.textAlign = "left"; g.textBaseline = "middle"; g.font = "11px Arial"; g.fillStyle = ink;
           if (compactView()) readoutText(g, lines.join(" · "), R, px, pw, ink);
           else lines.forEach((s, k) => g.fillText(s, px + pw + 8, R.y + R.h / 2 - lh * (lines.length - 1) / 2 + k * lh));
+        }
+        continue;
+      }
+      if (tr.labels) {                       // a labels lane: a strip of solid colors, and the label under the pointer
+        drawLabels(g, tr, R, vw);
+        laneName(g, tr, R, px, ink, ink2, false);
+        if (hx !== null) {
+          const lines = labelsLines(tr, hx, R, vw), lh = 13;
+          g.textAlign = "left"; g.textBaseline = "middle"; g.font = "11px Arial"; g.fillStyle = ink;
+          if (compactView()) readoutText(g, lines.join(" · "), R, px, pw, ink);
+          else lines.forEach((t, k) => g.fillText(t, px + pw + 8, R.y + R.h / 2 - lh * (lines.length - 1) / 2 + k * lh));
         }
         continue;
       }
@@ -1283,7 +1411,14 @@ const Traces = (() => {
   }
 
   // ------------------------------------------------------------ self-test (?tracetest=1)
+  // The self-test draws on white and reads pixels as white pages draw them, so it runs on the light theme whatever the page opens on
+  // (a session may open black: player.json "black_default"); the page's own theme is put back after.
   function test() {
+    const was = THEME;
+    THEME = THEMES.light;
+    try { return runTest(); } finally { THEME = was; requestRender(); }
+  }
+  function runTest() {
     const checks = [];
     const check = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
     let seed = 12345;
@@ -1298,7 +1433,7 @@ const Traces = (() => {
     const same = (a, b) => a.mn === b.mn && a.mx === b.mx && a.cnt === b.cnt &&
       Math.abs(a.sum - b.sum) <= 1e-9 * (1 + Math.abs(b.sum));
 
-    const series = list.filter((t) => !t.events && !t.blocks && !t.spec);   // the traces of traces.json that hold samples (blocks: audioTest)
+    const series = list.filter((t) => !t.events && !t.blocks && !t.spec && !t.labels);   // the traces of traces.json that hold samples (blocks: audioTest)
     // 1. the files: counts and sums recorded by prep_traces.py
     for (const tr of series) {
       const b = brute(tr.v, 0, tr.n), d = tr.info;
@@ -1440,7 +1575,8 @@ const Traces = (() => {
         const full = Math.min(Math.round(layout.sw * VISOND.video.height / VISOND.video.width), Math.round(0.7 * plotH));
         list[0].hidden = true;
         computeLayout();
-        const want = Math.max(0, Math.min(Math.round(before.lanes / n), full - before.v));
+        // (the hidden lane's room is its share of the lanes' height: 1/n of it when the shares are equal)
+        const want = Math.max(0, Math.min(Math.round(before.lanes * shareOf(list[0]) / list.reduce((a, t) => a + shareOf(t), 0)), full - before.v));
         check("panel: a hidden lane's room goes to the video, up to the height at which the video fills the width; the units keep their height",
               before.grow === 0 && layout.videoGrow === want && layout.videoH === before.v + want &&
               Math.abs(layout.traceH - (before.lanes - want)) <= 1 && layout.h === before.units,
@@ -1621,6 +1757,128 @@ const Traces = (() => {
               m.measureText(widest).width <= room && VISOND.rolls.every((r) => r.row_names.length === r.n_rows && r.row_tags.length === r.n_rows),
               { widest, width: m.measureText(widest).width, room });
       }
+    }
+    // 7e. a labels lane, on segments made up here: the file's checks, each column's label against a plain loop at views of every
+    // width, the pixels drawn, the readout; and the page's own labels lanes against the totals of their files
+    {
+      const n = 240, K = 12, T = new Float64Array(n + 1), lab = new Uint8Array(n);
+      T[0] = 3.07;
+      for (let i = 0; i < n; i++) { T[i + 1] = T[i] + 0.15 + rnd() * 1.4; lab[i] = Math.floor(rnd() * K); }
+      const hex2 = (v) => v.toString(16).padStart(2, "0");
+      const colors = Array.from({ length: K }, (_, k) => `#${hex2(40 + 17 * k)}${hex2(200 - 13 * k)}${hex2(((60 + 29 * k) % 170) + 30)}`);
+      const buf = new ArrayBuffer(8 * (n + 1) + n);
+      new Float64Array(buf, 0, n + 1).set(T); new Uint8Array(buf, 8 * (n + 1), n).set(lab);
+      const entry = { name: "madeup", label: "Made up", n, colors, names: colors.map((_, k) => `label ${k}`), file: "x" };
+      const tr = makeLabelsTrace(entry, buf);
+      let threw = 0;
+      for (const bad of [() => makeLabelsTrace(entry, new ArrayBuffer(8 * (n + 1) + n - 1)),
+                         () => { const b2 = buf.slice(0); new Uint8Array(b2, 8 * (n + 1), n)[5] = K; return makeLabelsTrace(entry, b2); },
+                         () => { const b2 = buf.slice(0); new Float64Array(b2, 0, n + 1)[9] = T[8]; return makeLabelsTrace(entry, b2); }]) {
+        try { bad(); } catch (e) { threw++; }
+      }
+      check("labels lane: its file is read back whole, and a short file, a label without a color and times out of order are refused",
+            tr.labels && tr.n === n && tr.t.length === n + 1 && tr.lab.length === n && tr.t[n] === T[n] && tr.lab[77] === lab[77] && threw === 3, { threw });
+      const brute = (R, vw) => {
+        const nCol = Math.round(R.w * vw.dpr), out = [], tL = vw.t0 + vw.shift / R.w * vw.span, dtc = vw.span / R.w / vw.dpr;
+        for (let c = 0; c < nCol; c++) {
+          const a = tL + c * dtc, b = a + dtc, sum = new Array(K).fill(0), order = [];
+          for (let j = 0; j < n; j++) { const ov = Math.min(b, T[j + 1]) - Math.max(a, T[j]); if (ov > 0) { if (sum[lab[j]] === 0) order.push(lab[j]); sum[lab[j]] += ov; } }
+          let best = -1, bt = 0;
+          for (const L of order) if (sum[L] > bt) { bt = sum[L]; best = L; }
+          out.push(best);
+        }
+        return out;
+      };
+      const views = [[0, 400, 0, 1, 1000], [3.0, 30, 0, 1, 1000], [10.5, 2.2, 7, 2, 700], [50, 9.3, 0.5, 1.25, 331], [-5, 12, 0, 1, 500], [T[n] - 4, 20, 0, 1, 600]];
+      let bad = 0, cols = 0;
+      for (const [t0, span, shift, dpr, w] of views) {
+        const R = { x: 10, y: 2, w, h: 20 }, vw = { t0, span, shift, dpr }, got = labelsColumns(tr, R, vw), want = brute(R, vw);
+        cols += want.length;
+        if (got.length !== want.length || want.some((L, c) => got[c] !== L)) bad++;
+      }
+      check(`labels lane: each device column shows the label that holds longest in it, at ${views.length} views from zoomed far out to a few segments wide (${cols} columns against a plain loop)`, bad === 0, { bad });
+      const c = document.createElement("canvas"); c.width = 1020; c.height = 40;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      const R = { x: 10, y: 2, w: 1000, h: 36 }, vw = { t0: 3, span: 25, shift: 0, dpr: 1 };
+      x.fillStyle = "#ffffff"; x.fillRect(0, 0, 1020, 40);
+      drawLabels(x, tr, R, vw);
+      const row = x.getImageData(R.x, R.y + 18, 1000, 1).data, top = x.getImageData(R.x, R.y, 1000, 1).data, bot = x.getImageData(R.x, R.y + R.h - 1, 1000, 1).data, want = brute(R, vw);
+      const rgb = (hexc) => [1, 3, 5].map((k) => parseInt(hexc.slice(k, k + 2), 16));
+      let wrong = 0;
+      for (let col = 0; col < 1000; col++) {
+        const e = want[col] < 0 ? [255, 255, 255] : rgb(colors[want[col]]);
+        for (const px of [row, top, bot]) if (px[4 * col] !== e[0] || px[4 * col + 1] !== e[1] || px[4 * col + 2] !== e[2]) { wrong++; break; }
+      }
+      check("labels lane: every column is drawn solid in its label's color, from the lane's top row to its bottom row, and white where there is no segment", wrong === 0, { wrong });
+      const i = 40, xm = R.x + ((T[i] + T[i + 1]) / 2 - vw.t0) / vw.span * R.w, xb = R.x + (T[0] - 0.5 - vw.t0 + 0) / vw.span * R.w;
+      check("labels lane: the readout gives the label's words, then the segment's start and end, and 'no data' before the first segment",
+            labelsLines(tr, xm, R, vw).join("|") === `label ${lab[i]}|${T[i].toFixed(2)} to ${T[i + 1].toFixed(2)} s` && labelsLines(tr, xb, R, vw).join("|") === "no data" && labelAt(tr, T[n]) === -1 && labelAt(tr, T[n] - 1e-9) === n - 1,
+            { text: labelsLines(tr, xm, R, vw) });
+      for (const t of list.filter((q) => q.labels)) {
+        let s = 0;
+        for (let k = 0; k < t.n; k++) s += t.lab[k];
+        check(`${t.name}: file matches the list (${t.n} segments, ${t.t[0].toFixed(3)} to ${t.t[t.n].toFixed(3)} s)`,
+              t.n === t.info.n && s === t.info.n_labels_sum && t.t[0] === t.info.t_first && t.t[t.n] === t.info.t_last, { n: [t.n, t.info.n], sum: [s, t.info.n_labels_sum] });
+      }
+    }
+    // 7f. a line and a roll lane that take the colors of a labels lane: every vertex of the line, and every mark, in the color holding at it
+    {
+      const K = 3, n = 60, T = new Float64Array(n + 1), lab = new Uint8Array(n);
+      T[0] = 3.0;
+      for (let i = 0; i < n; i++) { T[i + 1] = T[i] + 0.6 + rnd() * 1.2; lab[i] = i % K; }          // neighbors differ
+      const colors = ["#ff0000", "#00ff00", "#0000ff"], buf = new ArrayBuffer(8 * (n + 1) + n);
+      new Float64Array(buf, 0, n + 1).set(T); new Uint8Array(buf, 8 * (n + 1), n).set(lab);
+      const labels = makeLabelsTrace({ name: "madeup", label: "Made up", n, colors, names: ["a", "b", "c"], file: "x" }, buf);
+      const nS = 1500, v = new Float32Array(nS);
+      for (let i = 0; i < nS; i++) v[i] = Math.sin(i / 23) * 0.6 + Math.sin(i / 7) * 0.2;
+      const line = makeTrace({ name: "l", label: "L", dt: 0.02, t0: 3.0, n: nS, ylim: [-1, 1], color_by: "madeup" }, v);
+      const onBlack = { bg: "#000000", line: "#ffffff", zero: null, band: "rgba(255,255,255,0.3)", border: null };      // (colors are read off black)
+      line.shade = false; line.colorByTr = labels; line.style = onBlack;
+      const rt = [], rb = [];
+      for (let i = 0; i < 90; i++) { rt.push(3.3 + i * 0.31); rb.push(i % 4); }
+      const roll = makeRoll({ key: "t", label: "Made up", n_rows: 4, edges_hz: [0, 1, 2, 3, 4], times_s: rt, rows: rb, velocity: rt.map(() => 100), dur_ms: rt.map(() => 120), color_by: "madeup" });
+      roll.colorByTr = labels; roll.style = onBlack;
+      const c = document.createElement("canvas"); c.width = 1020; c.height = 260;
+      const x = c.getContext("2d", { willReadFrequently: true });
+      x.fillStyle = "#000000"; x.fillRect(0, 0, 1020, 260);
+      const R1 = { x: 10, y: 2, w: 1000, h: 120 }, R2 = { x: 10, y: 130, w: 1000, h: 120 }, vw = { t0: 3, span: 30, shift: 0, dpr: 1 };
+      drawLane(x, line, R1, vw);
+      drawEvents(x, roll, R2, vw);
+      const chan = (px) => (px[0] > px[1] && px[0] > px[2] ? 0 : px[1] > px[0] && px[1] > px[2] ? 1 : px[2] > px[0] && px[2] > px[1] ? 2 : -1);
+      const colTop = (R, col) => { const d = x.getImageData(col, R.y, 1, R.h).data; let best = -1, bv = 0; for (let y = 0; y < R.h; y++) { const m = Math.max(d[4 * y], d[4 * y + 1], d[4 * y + 2]); if (m > bv) { bv = m; best = y; } } return best < 0 ? null : d.slice(4 * best, 4 * best + 4); };
+      let badLine = 0, tried = 0;
+      for (let i = 0; i < nS; i += 5) {
+        const t = 3.0 + i * 0.02;
+        if (t >= T[n] - 0.2) break;
+        const k = labelAt(labels, t);
+        if (k < 0 || Math.min(t - T[k], T[k + 1] - t) < 0.12) continue;                      // (not near a change of label)
+        const col = Math.round(R1.x + (t - vw.t0) / vw.span * R1.w), px = colTop(R1, col);
+        tried++;
+        if (!px || chan(px) !== lab[k]) badLine++;
+      }
+      let badMarks = 0, shown = 0;
+      for (let i = 0; i < rt.length; i++) {
+        const t = rt[i], k = labelAt(labels, t);
+        if (k < 0 || t > vw.t0 + vw.span - 0.3) continue;
+        const col = Math.round(R2.x + (t + 0.04 - vw.t0) / vw.span * R2.w), px = colTop(R2, col);
+        shown++;
+        if (!px || chan(px) !== lab[k]) badMarks++;
+      }
+      check(`color_by: a line takes the color of the label holding at each stretch (${tried} points checked), and a roll lane's marks the color at their time (${shown} marks)`,
+            tried > 100 && badLine === 0 && shown > 50 && badMarks === 0, { badLine, tried, badMarks, shown });
+      // without a labels lane to take from, the lane's own color
+      const plain = makeTrace({ name: "p", label: "P", dt: 0.02, t0: 3.0, n: nS, ylim: [-1, 1], color_by: "nothing here" }, v);
+      check("color_by: a name that no labels lane has gives no colors (the line's own)", colorByOf(plain) === null && colorByOf(makeTrace({ name: "q", label: "Q", dt: 0.02, t0: 0, n: nS }, v)) === null);
+      // a page's own lanes that ask for colors: each finds its labels lane
+      for (const t of list.filter((q) => q.colorBy)) check(`${t.name}: takes its colors from the labels lane '${t.colorBy}', which the page has`, !!colorByOf(t) && colorByOf(t).labels === true);
+    }
+    // 7g. the black background's opening state: the address wins, then the session's black_default, then white
+    {
+      const q = (t) => new URLSearchParams(t), on = (t, j) => VisondMode.initialBlack(q(t), j);
+      check("black background: opens as the address says (vblack=1 black, vblack=0 white), else as the session's black_default says, else white",
+            on("vblack=1", {}) === true && on("vblack=0", { black_default: true }) === false && on("vblack=1", { black_default: true }) === true &&
+            on("", { black_default: true }) === true && on("t0=3", { black_default: true }) === true && on("", {}) === false && on("t0=3", { black_default: false }) === false,
+            { a: on("", { black_default: true }), b: on("vblack=0", { black_default: true }) });
     }
     // 8. a trace of blocks, on samples made up here: the summaries, the columns drawn from the samples
     // and from the blocks, and the readout, each against a plain loop over the samples

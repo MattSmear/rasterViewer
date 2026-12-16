@@ -543,7 +543,14 @@ const Clip = (() => {
   // ------------------------------------------------------------ self-test (?cliptest=1, ?cliptest=coded)
   // Makes clips in memory (nothing is downloaded or heard), reads them back with the same library, and compares what
   // is in the file with the page. coded: the video is tools/make_test_video.py's, whose left strip codes each frame.
+  // The self-test reads pixels as a white page draws them (a saved frame's lines, bar and margins), so it runs on the light theme whatever
+  // the page opens on (a session may open black: player.json "black_default"); the page's own theme is put back after.
   async function test(mode) {
+    const was = THEME;
+    THEME = THEMES.light;
+    try { return await runTest(mode); } finally { THEME = was; requestRender(); }
+  }
+  async function runTest(mode) {
     const checks = [];
     const check = (name, pass, detail) => checks.push({ name, pass: !!pass, detail });
     const result = (error) => ({ passed: checks.filter((c) => c.pass).length, total: checks.length, checks, ...(error ? { error } : {}) });

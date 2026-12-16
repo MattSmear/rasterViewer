@@ -13,7 +13,9 @@
 //    each (a hand clap, a bass drum), all on channel 9, the drum channel; each lane can be switched
 //    off and given another drum sound. A session with drum samples (player.json "drum_samples", Matt,
 //    2026-12-10: the 808 samples) offers them too: each plays once, to its end, on channel 15. Some of them (the bass
-//    drums) are also in the Sniffs' Instrument menu, played at each sniff note's pitch, each to its end.
+//    drums) are also in the Sniffs' Instrument menu, played at each sniff note's pitch, each to its end. A session may
+//    give "drum_volume" (0 to 127; Matt, 2026-12-16, "the 808 sounds are very quiet"): the MIDI volume of the drum
+//    channel and of channel 15, where otherwise the synth's own 100 stands (the piano-roll lanes play at 127).
 //  - A session with audio (the recording's own sound, traces.js) can play it along with the notes:
 //    the Song setting. The audio is handed over half a second at a time, each piece starting at the
 //    audio time the clock gives its first sample, at the Speed chosen (as on a tape: slower is lower
@@ -414,11 +416,13 @@ const VisondPlayer = (() => {
       synth.midiChannels[DRUM_CHANNEL].setDrums(true);     // (channel 9 is drums from the start; this says so)
       synth.programChange(DRUM_CHANNEL, 0);
       synth.controllerChange(DRUM_CHANNEL, 72, 64);
+      if (VISOND.drum_volume !== undefined) synth.controllerChange(DRUM_CHANNEL, 7, VISOND.drum_volume);     // player.json "drum_volume"; else the synth's own 100
     }
     if (samples().length) {                          // the drum samples: their bank and instrument, their own release
       synth.controllerChange(SAMPLE_CHANNEL, 0, VISOND.drum_samples.bank);
       synth.programChange(SAMPLE_CHANNEL, VISOND.drum_samples.program);
       synth.controllerChange(SAMPLE_CHANNEL, 72, 64);
+      if (VISOND.drum_volume !== undefined) synth.controllerChange(SAMPLE_CHANNEL, 7, VISOND.drum_volume);
     }
     if (hasSniffs()) for (let ch = 0; ch <= Math.max(lastChannelUsed(), SAMPLE_CHANNEL); ch++)     // the two volumes
       synth.controllerChange(ch, 11, expression(ch === sniffChannel() ? c.sniffVol : c.vol, c));
@@ -818,7 +822,7 @@ const VisondPlayer = (() => {
     if (hasUnits()) for (let i = 0; i < nTracks(); i++) add(channelOf(i), trackName(i), cfg.prog[i], { 72: cfg.ring, ...volumeCc(cfg.vol) });
     if (hasUnits() && VISOND.sniff && !instOf(cfg.sniffProg)) add(sniffChannel(), "Sniffs", cfg.sniffProg, { 72: cfg.ring, ...volumeCc(cfg.sniffVol) });
     rolls().forEach((r, l) => add(rollChannel(l), r.label, cfg.rollProg[l], { 7: laneVolume(cfg, l, r), 10: r.pan_cc, 72: cfg.ring }));
-    if (VISOND.events) add(DRUM_CHANNEL, "Drums", 0, { 72: 64 });
+    if (VISOND.events) add(DRUM_CHANNEL, "Drums", 0, { 72: 64, ...(VISOND.drum_volume !== undefined ? { 7: VISOND.drum_volume } : {}) });
     notes.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
     const unfit = areas() ? fitMidiChannels(notes, channels) : 0;
     return { notes, channels, seconds, skipped: { notes: unfit + notes.filter((n) => !channels.some((c) => c.ch === n[2])).length,
@@ -2134,6 +2138,17 @@ const VisondPlayer = (() => {
          `peaks ${peakOf(kick).toExponential(1)} and ${peakOf(clap).toExponential(1)}`);
       ok("drums: the hand clap has more sign changes a second than the bass drum (noise against a thump)", cross(clap) > 3 * cross(kick),
          `${Math.round(cross(kick))} and ${Math.round(cross(clap))} a second`);
+      // player.json "drum_volume": the drum channel's MIDI volume; without it the synth's own 100. Volume changes loudness by 40 log10(v / v0) dB
+      const clapAt = async (dv) => {
+        const was = VISOND.drum_volume;
+        if (dv === null) delete VISOND.drum_volume; else VISOND.drum_volume = dv;
+        try { return peakOf((await render_(1.0, dry, [[DRUM_CHANNEL, 39, 0.3, 0.1]])).subarray(Math.round(0.3 * sr), Math.round(0.6 * sr))); }
+        finally { if (was === undefined) delete VISOND.drum_volume; else VISOND.drum_volume = was; }
+      };
+      const p0 = await clapAt(null), p64 = await clapAt(64), p127 = await clapAt(127), dBof = (a, b) => 20 * Math.log10(a / b);
+      ok("drums: player.json drum_volume sets the drum channel's level, 40 log10(value / 100) dB against the synth's own 100 (checked at 64 and 127)",
+         Math.abs(dBof(p64, p0) - 40 * Math.log10(64 / 100)) < 1 && Math.abs(dBof(p127, p0) - 40 * Math.log10(127 / 100)) < 1 && p0 > 1e-3,
+         `${dBof(p64, p0).toFixed(2)} dB (expected ${(40 * Math.log10(0.64)).toFixed(2)}) and ${dBof(p127, p0).toFixed(2)} dB (expected ${(40 * Math.log10(1.27)).toFixed(2)})`);
     } catch (err) {
       ok("drums: render", false, err.message);
     }
