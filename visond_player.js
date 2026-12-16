@@ -2205,7 +2205,8 @@ const VisondPlayer = (() => {
     // file played 2^((note - pitch)/12) times as fast (straight lines between samples, worked out here), to its end (its
     // last quarter as loud, against the whole, as the sample's), and nothing after
     if (sampleInstruments().length && VISOND.sniff) try {
-      const all = VISOND.drum_samples.sounds, smpl = smplOf(await loadDrumSamples()), starts = sampleStarts(all), res = [];
+      // (a kit with nothing on a key, player.json drum_samples.sounds empty, lists its samples as the instruments, with rate and n, in file order)
+      const all = VISOND.drum_samples.sounds.length ? VISOND.drum_samples.sounds : sampleInstruments(), smpl = smplOf(await loadDrumSamples()), starts = sampleStarts(all), res = [];
       for (const [j, inst] of sampleInstruments().entries()) {
         const k = all.findIndex((s) => s.name === inst.name), s = all[k], rate = s.rate, notes = [36, 48, 60];
         const held = notes.map((p) => heldFor(inst, p)), at = [];
@@ -2218,6 +2219,7 @@ const VisondPlayer = (() => {
         await synth.getSnapshot();
         const x = (await oc.startRendering()).getChannelData(0);
         const rms = (y, from, to) => { let e = 0; for (let i = from; i < to; i++) e += y[i] * y[i]; return Math.sqrt(e / Math.max(1, to - from)); };
+        try { synth.destroy(); } catch (e) { /* (a kit of 94 instruments builds 94 synths, each with its own copy of both instrument files: free each) */ }
         notes.forEach((p, q) => {
           const sp = Math.pow(2, (p - inst.pitch) / 12), m = Math.floor((s.n - 1) / sp), ref = new Float64Array(m);
           for (let i = 0; i < m; i++) { const u = i * sp, i0 = Math.floor(u), f = u - i0; ref[i] = smpl[starts[k] + i0] * (1 - f) + smpl[starts[k] + i0 + 1] * f; }
@@ -2230,7 +2232,10 @@ const VisondPlayer = (() => {
             if (r > best.r) best = { r, lag };
           }
           const from = t0 + best.lag, last = Math.floor(0.75 * m);
-          const tail = (rms(x, from + last, from + m) / rms(x, from, from + m)) / (rms(ref, last, m) / rms(ref, 0, m));
+          // the last quarter's level against the whole's, the page's against the sample's; a sample whose last quarter is silent (the free 808s
+          // fade out before their end) has no such ratio: the page's must be silent there too (1 for that, 0 if not)
+          const refTail = rms(ref, last, m) / rms(ref, 0, m), outTail = rms(x, from + last, from + m) / rms(x, from, from + m);
+          const tail = refTail > 1e-3 ? outTail / refTail : (outTail < 1e-2 ? 1 : 0);
           let after = 0;
           for (let i = from + m + Math.round(0.01 * rate); i < Math.min(x.length, Math.round((at[q] + held[q] + 0.15) * rate)); i++) after = Math.max(after, Math.abs(x[i]));
           res.push({ name: inst.name, note: noteName(p), r: +best.r.toFixed(4), lagMs: +(1000 * best.lag / rate).toFixed(2), s: +(m / rate).toFixed(2),
