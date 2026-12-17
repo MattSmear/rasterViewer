@@ -149,7 +149,11 @@ const VisondPlayer = (() => {
   // The sniffs' opening kick (Matt, 2026-12-15: "Make 808 BD C as the default on all sniff pages, default it to C0"): a
   // session that has the sample "BD B 808 Decay C 04" opens its sniffs on it, unless player.json's sniff.opening_instrument
   // names another instrument, and wherever that kick is the opening instrument the Lowest note opens on C0 (MIDI 12).
-  const KICK_C = "BD B 808 Decay C 04", KICK_C_LOW = 12;
+  // 2026-12-16, with the bought 808 From Mars kicks gone from the web (the free 808 kit is in their place), Matt: "808_Classic_C2 at C0":
+  // a session that has the sample "808_Classic_C2" opens its sniffs on it at C0 (a session with the old kick still opens on that).
+  const KICK_C = "808_Classic_C2", KICK_C_OLD = "BD B 808 Decay C 04", KICK_C_LOW = 12;
+  const isOpeningKick = (name) => name === KICK_C || name === KICK_C_OLD;
+  const openingKick = () => (sampleInstruments().some((x) => x.name === KICK_C_OLD) ? KICK_C_OLD : KICK_C);
   const heldFor = (inst, pitch) => inst.seconds * 2 ** ((inst.pitch - pitch) / 12) + SAMPLE_TAIL_S;
   // a sniff's note under settings c at `speed`: [pitch, seconds held]
   function sniffVoice(c, bin, speed) {
@@ -1255,11 +1259,11 @@ const VisondPlayer = (() => {
       cfg.nmax = VISOND.tracks.map((t) => t.notes ?? areas().default_notes);     // (an area may open with its own number)
     }
     if (VISOND.sniff) {   // the sniffs' instrument the session opens on: its own, else the 808 BD C where the session has it
-      const o = VISOND.sniff.opening_instrument != null ? VISOND.sniff.opening_instrument : KICK_C;
+      const o = VISOND.sniff.opening_instrument != null ? VISOND.sniff.opening_instrument : openingKick();
       const j = sampleInstruments().findIndex((x) => x.name === o);                                      // a sample's name
       if (j >= 0) cfg.sniffProg = SAMPLE_BASE + j; else if (Number.isInteger(o)) cfg.sniffProg = o;       // or a program
       const now = instOf(cfg.sniffProg);
-      if (now && now.name === KICK_C) cfg.sniffLow = KICK_C_LOW;
+      if (now && isOpeningKick(now.name)) cfg.sniffLow = KICK_C_LOW;
     }
     for (const e of VISOND.events || []) { cfg[evOn(e)] = !e.silent; cfg[evNote(e)] = e.drum_note; }     // a silent lane is marks only
     cfg.rollOn = rolls().map(() => true);
@@ -1492,8 +1496,8 @@ const VisondPlayer = (() => {
     ok("a track for every row", VISOND.row_track.length === n && N === n, `${N} rows`);
     if (VISOND.sniff && !/[#&]vsniff(Prog|Low)=/.test(location.hash)) {      // (an address that sets them is a saved view, not the opening)
       // the sniffs open on the session's own instrument, else on the 808 BD C where it has it; the kick opens at C0 (Matt, 2026-12-15)
-      const o = VISOND.sniff.opening_instrument != null ? VISOND.sniff.opening_instrument : KICK_C, inst = instOf(cfg.sniffProg);
-      const has = sampleInstruments().some((x) => x.name === o), kick = has && o === KICK_C;
+      const o = VISOND.sniff.opening_instrument != null ? VISOND.sniff.opening_instrument : openingKick(), inst = instOf(cfg.sniffProg);
+      const has = sampleInstruments().some((x) => x.name === o), kick = has && isOpeningKick(o);
       ok(`the sniffs open on ${has ? o : Number.isInteger(o) ? "program " + o : "the Melodic Tom (this session has no " + o + ")"}${kick ? ", Lowest note C0" : ""}`,
          (has ? inst && inst.name === o : cfg.sniffProg === (Number.isInteger(o) ? o : 117)) && cfg.sniffLow === (kick ? KICK_C_LOW : 36),
          `program ${cfg.sniffProg}${inst ? " (" + inst.name + ")" : ""}, lowest note ${cfg.sniffLow}`);
