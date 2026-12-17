@@ -323,28 +323,37 @@ const VisondMode = {
     document.getElementById("sonify").before(label);
     // the windows in another order (Matt, 2026-12-14: "make an option to sort the sniffs by instantaneous rate, high to
     // low"): each order is a session of its own (data/bouts_<name>/), so the page loads again
-    if (!VISOND.cuts || !VISOND.window_sorts) return;
-    const l2 = document.createElement("label"), by = document.createElement("select");
-    by.id = "vsort";
-    for (const [v, t] of VISOND.window_sorts) {
-      const o = document.createElement("option"); o.value = v; o.textContent = t; by.appendChild(o);
+    if (!VISOND.cuts) return;
+    if (VISOND.window_sorts) {
+      const l2 = document.createElement("label"), by = document.createElement("select");
+      by.id = "vsort";
+      for (const [v, t] of VISOND.window_sorts) {
+        const o = document.createElement("option"); o.value = v; o.textContent = t; by.appendChild(o);
+      }
+      by.value = BOUTS;
+      by.addEventListener("change", () => {
+        const q = new URLSearchParams(location.search), p = new URLSearchParams(location.hash.slice(1));
+        q.set("bouts", by.value); p.delete("t0"); p.delete("t1");
+        location.href = `${location.pathname}?${q}#${p}`;
+      });
+      l2.append("Sort sniffs ", by);
+      document.getElementById("sonify").before(l2);
     }
-    by.value = BOUTS;
-    by.addEventListener("change", () => {
-      const q = new URLSearchParams(location.search), p = new URLSearchParams(location.hash.slice(1));
-      q.set("bouts", by.value); p.delete("t0"); p.delete("t1");
-      location.href = `${location.pathname}?${q}#${p}`;
-    });
-    l2.append("Sort sniffs ", by);
-    document.getElementById("sonify").before(l2);
     // windows in groups (Matt, 2026-12-14: "keep head fixed and freely moving separated when sorted this way"): a button
-    // for each goes to its first windows
-    for (const [name, first] of VISOND.window_blocks || []) {
+    // for each goes to its first windows; more than 8 groups (the Datta page's 58 syllables, 2026-12-17) are a menu, not buttons
+    const blocks = VISOND.window_blocks || [], goTo = (first) => { state.t0 = VISOND.cuts[first][0]; state.t1 = VISOND.view_s > 0 ? state.t0 + VISOND.view_s : state.t0 + 10; clampView(); requestRender(); };
+    if (blocks.length > 8) {
+      const l3 = document.createElement("label"), go = document.createElement("select");
+      go.id = "vgoto"; go.title = `Go to the first ${cutNoun()} of a group`;
+      const none = document.createElement("option"); none.value = ""; none.textContent = "..."; go.appendChild(none);
+      blocks.forEach(([name], i) => { const o = document.createElement("option"); o.value = String(i); o.textContent = name; go.appendChild(o); });
+      go.addEventListener("change", () => { if (go.value !== "") goTo(blocks[+go.value][1]); go.blur(); go.value = ""; });
+      l3.append("Go to ", go);
+      document.getElementById("sonify").before(l3);
+    } else for (const [name, first] of blocks) {
       const b = document.createElement("button");
       b.className = "vblock"; b.textContent = name; b.title = `Go to the start of the ${name.toLowerCase()} ${cutNoun()}s`;
-      b.addEventListener("click", () => {
-        b.blur(); state.t0 = VISOND.cuts[first][0]; state.t1 = state.t0 + (VISOND.view_s || 10); clampView(); requestRender();
-      });
+      b.addEventListener("click", () => { b.blur(); goTo(first); });
       document.getElementById("sonify").before(b);
     }
   },

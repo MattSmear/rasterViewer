@@ -1366,8 +1366,8 @@ const Traces = (() => {
       g.strokeStyle = style; g.lineWidth = 1;
       g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke();
     };
-    if (VISOND && VISOND.cuts) {              // the white gaps between a cut session's windows (viewer.js gapSpans)
-      g.fillStyle = "#fff";
+    if (VISOND && VISOND.cuts) {              // the gaps between a cut session's windows, in the page's background (viewer.js gapSpans)
+      g.fillStyle = THEME.paper || "#fff";
       const inLanes = lanes();
       for (const [x, w] of gapSpans()) for (const { R } of inLanes) g.fillRect(x, R.y, w, R.h);
     }

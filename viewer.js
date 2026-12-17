@@ -1218,7 +1218,7 @@ function blockOf(k) {
   return g ? { name: g[0], i: k - g[1], n: g[2] } : { name: "", i: k, n: VISOND.cuts.length };
 }
 function drawGaps(ctx) {
-  ctx.fillStyle = "#fff";
+  ctx.fillStyle = THEME.paper || "#fff";
   for (const [x, w] of gapSpans()) ctx.fillRect(x, layout.y, w, layout.h);
 }
 // The time axis of such a session: the time within each window, 0 at its mark (Matt: "label the time as the time within
