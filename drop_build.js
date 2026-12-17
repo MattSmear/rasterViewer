@@ -763,7 +763,6 @@ const DropBuild = (() => {
         note_ms: pulseLanes.length ? Number(pulseLanes[0].noteMs) : DEFAULTS.pulse.noteMs, velocity: DEFAULTS.pulse.velocity };
     }
 
-    const start = Math.min(35, tEnd);
     const info = {
       lanes: lanes.map((l) => ({
         id: l.id, key: l.key, type: l.type, name: l.name, label: labelOf(l, lanes.indexOf(l)), file: l.file, offset: Number(l.offset),
@@ -774,7 +773,7 @@ const DropBuild = (() => {
     Object.assign(player, {
       rolls: rolls.length ? rolls : null, events: events.length ? events : null, sniff: null, breathing: false, audio: null, spectrogram: null,
       ladders: T.ladders, scale_maps: rolls.length ? T.scale_maps : {}, lane_checks: [], soundfont: T.soundfont, video: videoInfo(video),
-      checks: [], view_s: start, lane_order: laneOrder,
+      checks: [], view_s: 0, lane_order: laneOrder,
       drop: { version: 1, lanes: info.lanes, pulse: pulseInfo && { rows: pulseInfo.rows, lo: pulseInfo.lo, hi: pulseInfo.hi, widened: pulseInfo.widened,
               userLo: pulseInfo.userLo, userHi: pulseInfo.userHi }, spikes: !!spikesLane, unmuted: lanes.filter((l) => l.sound !== false).map((l) => l.key) } });
     const files = {
