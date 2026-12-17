@@ -1505,7 +1505,7 @@ function updateStatus() {
   const { W, H, dpr } = layout, b = state.block;
   const dt = (state.t1 - state.t0) / W, dn = (state.n1 - state.n0) / H;
   // (a page whose lane has rates, the Datta lane's notes a second: the notes of the lists the lanes now have, not the session's ticks, which are the opening rate's)
-  const nsp = noUnits() && VISOND.rolls.some((r) => r.rates)
+  const nsp = noUnits() && VISOND.rolls && VISOND.rolls.some((r) => r.rates)
     ? VISOND.rolls.reduce((s, r) => s + lowerBound(r.times_s, state.t1) - lowerBound(r.times_s, state.t0), 0) : lastDraw.i1 - lastDraw.i0;
   // in a ViSoND session the rows are units, and the sound's state comes first
   const words = (text) => VISOND ? text.replace(/\bpositions\b/g, "units").replace(/\bneurons\b/g, "units") : text;
