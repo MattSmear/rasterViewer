@@ -542,6 +542,33 @@ const VisondPlayer = (() => {
       return incoming - above + map[above];
     });
   }
+  // A lane of notes made at several rates (player.json rolls[].rates, and .rate, the one it opens on; Matt, 2026-12-17, on the Datta page: "give an option to
+  // adjust the note resolution ... I'd like to hear em with more notes", "note rate"). The lane's own lists are the rate it opens on; another rate's are worked
+  // out, the first time it is chosen, from its row of every tick (0: a silent tick; row r of the lane is r - 1 here, as the lists have it) at t0 + k / per_s.
+  function listsAtRate(r, perS) {
+    if (!r._base) r._base = { times_s: r.times_s, rows: r.rows, velocity: r.velocity, dur_ms: r.dur_ms };
+    if (perS === r.rate) return r._base;
+    const q = r.rates.find((x) => x.per_s === perS);
+    if (!q) throw new Error(`${r.label}: no rate of ${perS} notes a second`);
+    if (!q._lists) {
+      let n = 0;
+      for (const x of q.rows) if (x > 0) n++;
+      const times = new Float64Array(n), rows = new Uint8Array(n), tick = 1 / q.per_s;
+      for (let i = 0, k = 0; i < q.rows.length; i++) if (q.rows[i] > 0) { times[k] = q.t0 + i * tick; rows[k] = q.rows[i] - 1; k++; }
+      q._lists = { times_s: times, rows, velocity: new Uint8Array(n).fill(q.velocity), dur_ms: new Float64Array(n).fill(q.dur_ms) };
+    }
+    return q._lists;
+  }
+  // Puts each lane at the rate cfg.rollRate gives it: its lists swapped, what has been handed over moved on in the new list, the lane drawn from it.
+  function applyRollRates() {
+    rolls().forEach((r, l) => {
+      if (!r.rates || cfg.rollRate[l] === r._rateNow) return;
+      Object.assign(r, listsAtRate(r, cfg.rollRate[l] ?? r.rate));
+      r._rateNow = cfg.rollRate[l];
+      if (cur && cur.nextRoll) cur.nextRoll[l] = lowerBound(r.times_s, cur.pos);
+      if (typeof Traces !== "undefined" && Traces.setRoll) Traces.setRoll(r);
+    });
+  }
   // The Scale that lanes of rates open on, in the Key C: the one the session names (player.json "default_lane_scale": the
   // electric fish name Pentatonic Minor, Matt 2026-12-11: "get rid of "fish's own", default it to pentatonic minor"), else
   // Chromatic, which moves no row (each row a half step above the one under it, from the lane's shift: what the drop-in
@@ -1160,6 +1187,7 @@ const VisondPlayer = (() => {
     if (S) S.spikes.gain.setTargetAtTime(outGain(cfg), S.ctx.currentTime, 0.02);
     if (S && song) song.bus.gain.setTargetAtTime(cfg.songVol, S.ctx.currentTime, 0.02);
     map = pitchMap(cfg);
+    applyRollRates();
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
     if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate);
     showNow(); scheduleHash();
@@ -1275,11 +1303,13 @@ const VisondPlayer = (() => {
     cfg.rollOn = rolls().map(() => true);
     cfg.rollProg = rolls().map((r) => r.program);
     cfg.rollVol = rolls().map((r) => r.volume_cc);       // each lane's MIDI volume (the sliders of a session with lane_volume start on these)
+    cfg.rollRate = rolls().map((r) => (r.rates ? r.rate : null));      // each lane's notes a second, for a lane that has rates
     if (scaled()) cfg.laneScale = openingLaneScale();    // lanes of rates play in a scale from the start
     cfg.ring = VISOND.ring ?? DEF.ring;                  // a session may open on another release
     if (Array.isArray(VISOND.speeds) && VISOND.speeds.length) SPEEDS = VISOND.speeds.map(([v, t]) => [+v, String(t)]);
     if (VISOND.default_speed > 0) cfg.speed = VISOND.default_speed;     // ... and on another speed
     readSettings(pendingHash);
+    applyRollRates();
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
 
     const btn = document.getElementById("sonify");
@@ -1369,6 +1399,7 @@ const VisondPlayer = (() => {
         }
         const rw = row(r.label, ...els);
         if (VISOND.lane_volume) rw.firstChild.style.flex = "0 0 52px";       // (the lanes' names are short)
+        if (r.rates) row(`${r.label} a second`, select(r.rates.map((q) => [q.per_s, `${q.per_s}`]), "rollRate", l, (e) => +e.value));
       });
     }
     if (hasUnits()) {
@@ -1452,6 +1483,7 @@ const VisondPlayer = (() => {
     if (rolls().length) {
       p.set("vrollOn", cfg.rollOn.map((x) => +x).join("")); p.set("vrollProg", cfg.rollProg.join("."));
       if (VISOND.lane_volume) p.set("vrollVol", cfg.rollVol.join("."));
+      if (rolls().some((r) => r.rates)) p.set("vrollRate", cfg.rollRate.map((x) => x ?? 0).join("."));
       p.set("vlaneScale", cfg.laneScale); p.set("vlaneRoot", cfg.laneRoot);
     }
     for (const x of sources) if (x.toHash) x.toHash(p);
@@ -1494,6 +1526,9 @@ const VisondPlayer = (() => {
     if (rolls().length && p.has("vrollProg") && rpr.length === cfg.rollProg.length && rpr.every((x) => x >= 0 && x < 128)) cfg.rollProg = rpr;
     const rvl = (p.get("vrollVol") || "").split(".").map(Number);
     if (rolls().length && VISOND.lane_volume && p.has("vrollVol") && rvl.length === cfg.rollVol.length && rvl.every((x) => Number.isInteger(x) && x >= 0 && x <= 127)) cfg.rollVol = rvl;
+    const rrt = (p.get("vrollRate") || "").split(".").map(Number);       // each lane's notes a second (0: a lane with no rates)
+    if (rolls().length && p.has("vrollRate") && rrt.length === cfg.rollRate.length && rrt.every((x, l) => (rolls()[l].rates ? rolls()[l].rates.some((q) => q.per_s === x) : x === 0)))
+      cfg.rollRate = rrt.map((x) => x || null);
   }
 
   // ------------------------------------------------------------ self-test (?sonifytest=1)
@@ -2286,6 +2321,48 @@ const VisondPlayer = (() => {
          res.length > 0 && res.every((q) => q.r >= 0.99 && q.tail > 0.8 && q.tail < 1.25 && q.after < 1e-4), JSON.stringify(res));
     } catch (err) {
       ok("sample instruments: render", false, err.message);
+    }
+    // a lane of notes at several rates (player.json rolls[].rates; Matt, 2026-12-17: "note rate"): the rate the lane opens on is its own lists; each rate's lists are the
+    // notes of its ticks, in order, and are what the lane draws and what is handed over to the instrument; the address keeps the rate
+    if (rolls().some((r) => r.rates)) try {
+      const l = rolls().findIndex((r) => r.rates), r = rolls()[l], wasRate = cfg.rollRate[l], wasOn = cfg.rollOn.slice(), res = [];
+      cfg.rollOn = cfg.rollOn.map((x, i) => i === l);                  // (this lane alone)
+      const base = listsAtRate(r, r.rate), open = r.rates.find((q) => q.per_s === r.rate), status = [];
+      let kOpen = 0, worstOpen = 0, rowsOpen = true;                    // the entry for the opening rate against the lane's own lists
+      open.rows.forEach((x, i) => { if (x > 0) { worstOpen = Math.max(worstOpen, Math.abs(open.t0 + i * (1 / open.per_s) - base.times_s[kOpen])); rowsOpen = rowsOpen && base.rows[kOpen] === x - 1; kOpen++; } });
+      const a0 = Math.round(base.times_s[base.times_s.length >> 1] * 1000) / 1000 + 0.00137, b0 = a0 + 1.00029;
+      for (const q of r.rates) {
+        cfg.rollRate[l] = q.per_s; changed();
+        const tr = Traces.debug.list.find((t) => t.roll && t.key === r.key);
+        let sounding = 0, want = 0;
+        q.rows.forEach((x, i) => { if (x > 0) { sounding++; const t = q.t0 + i * (1 / q.per_s); if (t >= a0 && t < b0) want++; } });
+        const got = new Map(), give = passNotes(a0, b0, 1, { noteOn: (ch) => got.set(ch, (got.get(ch) || 0) + 1), noteOff: () => {} });
+        for (let t = 0; t <= b0 - a0 + CLIP_STEP; t += CLIP_STEP) give(t);
+        let ordered = true, top = 0;
+        for (let i = 1; i < r.times_s.length; i++) if (!(r.times_s[i] > r.times_s[i - 1])) ordered = false;
+        for (let i = 0; i < r.rows.length; i++) top = Math.max(top, r.rows[i]);
+        updateStatus();           // (the pulses the status line counts in the window are the lane's lists)
+        const inView = rolls().reduce((s, x) => s + lowerBound(x.times_s, state.t1) - lowerBound(x.times_s, state.t0), 0);
+        status.push(document.getElementById("status").textContent.includes(`${inView.toLocaleString("en-US")} ${r.noun || "pulse"}s in window`));
+        res.push({ rate: q.per_s, notes: r.times_s.length, sounding, lane: tr && tr.n, laneSame: !!tr && tr.t === r.times_s && tr.bins === r.rows, want, handed: got.get(rollChannel(l)) || 0,
+                   ordered, top, durMs: r.dur_ms[0], pitchedRows: rollPitch[l].every((p) => p >= 0) });
+      }
+      ok(`lane rates: the ${r.label} lane's ${r.rates.length} rates (${r.rates.map((q) => q.per_s).join(", ")} notes a second): the one it opens on is its own notes (within 1 microsecond), and at each rate the lane draws the lists, they are in order with rows inside the lane, and the notes handed over for a second are those of its ticks`,
+         worstOpen < 2e-6 && rowsOpen && kOpen === base.times_s.length && res.every((x) => x.notes === x.sounding && x.lane === x.notes && x.laneSame && x.ordered && x.top < r.n_rows && x.handed === x.want && x.pitchedRows) && status.every(Boolean),
+         JSON.stringify({ worstOpen, rowsOpen, status, res }));
+      const last = r.rates[r.rates.length - 1].per_s, p = new URLSearchParams();
+      cfg.rollRate[l] = last; changed(); toHash(p);
+      const kept = p.get("vrollRate");
+      cfg.rollRate[l] = r.rate; changed();
+      readSettings(p); applyRollRates();
+      const back = cfg.rollRate[l] === last && r.times_s.length === listsAtRate(r, last).times_s.length;
+      const bad = new URLSearchParams(p); bad.set("vrollRate", "7.77");
+      cfg.rollRate[l] = r.rate; changed(); readSettings(bad); applyRollRates();
+      ok("lane rates: the address keeps the rate (vrollRate) and reads it back; a rate the lane does not have is left out", kept === cfg.rollRate.map((x, i) => (i === l ? last : x ?? 0)).join(".") && back && cfg.rollRate[l] === r.rate, `${kept}, back ${back}`);
+      cfg.rollRate[l] = wasRate; cfg.rollOn = wasOn; changed();
+      ok("lane rates: back on the rate it opens on, the lane has its own lists again", r.times_s === base.times_s && r.rows === base.rows && cfg.rollRate[l] === r.rate);
+    } catch (err) {
+      ok("lane rates", false, err.stack || err.message);
     }
     // a saved clip's sound (visond_clip.js): its notes against a list made here from the data, then rendered
     {
