@@ -133,6 +133,12 @@ const VisondPlayer = (() => {
   const samples = () => (VISOND.drum_samples && lastChannelUsed() < SAMPLE_CHANNEL ? VISOND.drum_samples.sounds : []);
   const sampleOf = (n) => (n >= SAMPLE_BASE ? samples()[n - SAMPLE_BASE] || null : null);
   const drumName = (n) => (sampleOf(n) ? sampleOf(n).name : DRUMS[n - 35] || `note ${n}`);
+  // A sample that stands for General MIDI drum notes (drum_samples.sounds[].gm, the first the one a MIDI file gets; Matt, 2026-12-17: "the
+  // samples of this kit replace the drums in all visonds henceforth"): a lane that opens on one of those notes opens on the sample, and a
+  // saved MIDI file has the note (so a MIDI file is what it was). A note no sample stands for stays the standard kit's.
+  const gmOf = (s) => (s && Array.isArray(s.gm) ? s.gm : []);
+  const openingDrum = (n) => { const i = samples().findIndex((s) => gmOf(s).includes(n)); return i < 0 ? n : SAMPLE_BASE + i; };
+  const gmOfKey = (key) => { const s = samples().find((x) => x.key === key); return s && gmOf(s).length ? gmOf(s)[0] : null; };
   const evOn = (e) => `ev_${e.key}_on`, evNote = (e) => `ev_${e.key}_note`;
   // What a lane of events plays under settings c at `speed`: [channel, pitch, seconds held]. A sound of the standard kit
   // is held for the lane's note length; a drum sample plays once, to its own end, at its own pitch.
@@ -404,7 +410,7 @@ const VisondPlayer = (() => {
       const sniff = i === nTracks(), ch = sniff ? sniffChannel() : channelOf(i);
       if (sniff) {                                   // the sniffs: an instrument of the main file (bank 0) or a sample's
         const inst = instOf(c.sniffProg);
-        synth.controllerChange(ch, 0, inst ? VISOND.drum_samples.bank : 0);
+        synth.controllerChange(ch, 0, inst ? (inst.bank ?? VISOND.drum_samples.bank) : 0);       // (an instrument says its bank when the file has more than one kit)
         synth.programChange(ch, inst ? inst.program : c.sniffProg);
       } else synth.programChange(ch, c.prog[i]);
       synth.controllerChange(ch, 72, c.ring);        // MIDI "release time": 64 = the instrument's own
@@ -817,8 +823,8 @@ const VisondPlayer = (() => {
   function midiOf(a, b, speed, seconds) {
     const open = new Map(), notes = [];
     const give = passNotes(a, b, speed, {
-      noteOn: (ch, p, v, o) => open.set(ch * 128 + p, [o.time, ch, p, v]),
-      noteOff: (ch, p, o) => { const n = open.get(ch * 128 + p); open.delete(ch * 128 + p); if (n) notes.push([n[0], o.time, n[1], n[2], n[3]]); },
+      noteOn: (ch, p, v, o) => { const g = ch === SAMPLE_CHANNEL ? gmOfKey(p) : null; if (g !== null) { ch = DRUM_CHANNEL; p = g; } open.set(ch * 128 + p, [o.time, ch, p, v]); },
+      noteOff: (ch, p, o) => { const g = ch === SAMPLE_CHANNEL ? gmOfKey(p) : null; if (g !== null) { ch = DRUM_CHANNEL; p = g; } const n = open.get(ch * 128 + p); open.delete(ch * 128 + p); if (n) notes.push([n[0], o.time, n[1], n[2], n[3]]); },
     });
     for (let k = 0; ; k++) { give(k * CLIP_STEP); if (k * CLIP_STEP >= seconds) break; }
     const used = new Set(notes.map((n) => n[2])), channels = [];
@@ -1265,7 +1271,7 @@ const VisondPlayer = (() => {
       const now = instOf(cfg.sniffProg);
       if (now && isOpeningKick(now.name)) cfg.sniffLow = KICK_C_LOW;
     }
-    for (const e of VISOND.events || []) { cfg[evOn(e)] = !e.silent; cfg[evNote(e)] = e.drum_note; }     // a silent lane is marks only
+    for (const e of VISOND.events || []) { cfg[evOn(e)] = !e.silent; cfg[evNote(e)] = openingDrum(e.drum_note); }     // a silent lane is marks only
     cfg.rollOn = rolls().map(() => true);
     cfg.rollProg = rolls().map((r) => r.program);
     cfg.rollVol = rolls().map((r) => r.volume_cc);       // each lane's MIDI volume (the sliders of a session with lane_volume start on these)
@@ -1387,12 +1393,13 @@ const VisondPlayer = (() => {
       for (const e of VISOND.events) {
         if (e.silent) continue;
         const s = select(drums, evNote(e), undefined, (x) => +x.value);
-        if (samples().length) {     // the standard kit, then the drum samples, each under its own heading
+        if (samples().length) {     // the standard kit and the drum samples, each under its own heading, in the order drum_samples.menu.drums names (default: the kit first)
           const kit = document.createElement("optgroup"), own = document.createElement("optgroup");
           kit.label = "Standard kit"; own.label = VISOND.drum_samples.name;
           kit.append(...s.querySelectorAll("option"));
           samples().forEach((x, i) => { const o = document.createElement("option"); o.value = SAMPLE_BASE + i; o.textContent = x.name; own.appendChild(o); });
-          s.append(kit, own);
+          const by = { [kit.label]: kit, [own.label]: own };
+          s.append(...((VISOND.drum_samples.menu && VISOND.drum_samples.menu.drums) || [kit.label, own.label]).map((g) => by[g]).filter(Boolean));
         }
         row(e.label, box(evOn(e)), s);
       }
@@ -1400,12 +1407,16 @@ const VisondPlayer = (() => {
     if (VISOND.sniff) {
       head2("Sniffs");
       const s = select(instruments, "sniffProg", undefined, (e) => +e.value);
-      if (sampleInstruments().length) {    // the main file's instruments, then the samples', each under its own heading
-        const main = document.createElement("optgroup"), own = document.createElement("optgroup");
-        main.label = "General MIDI"; own.label = VISOND.drum_samples.name;
+      if (sampleInstruments().length) {    // the main file's instruments and each kit's samples, each under its own heading, in the order drum_samples.menu.instruments names (default: the main file first)
+        const main = document.createElement("optgroup"), groups = new Map([["General MIDI", main]]);
+        main.label = "General MIDI";
         main.append(...s.querySelectorAll("option"));
-        sampleInstruments().forEach((x, i) => { const o = document.createElement("option"); o.value = SAMPLE_BASE + i; o.textContent = x.name; own.appendChild(o); });
-        s.append(main, own);
+        sampleInstruments().forEach((x, i) => {
+          const g = x.group || VISOND.drum_samples.name;
+          if (!groups.has(g)) { const own = document.createElement("optgroup"); own.label = g; groups.set(g, own); }
+          const o = document.createElement("option"); o.value = SAMPLE_BASE + i; o.textContent = x.name; groups.get(g).appendChild(o);
+        });
+        s.append(...((VISOND.drum_samples.menu && VISOND.drum_samples.menu.instruments) || [...groups.keys()]).map((g) => groups.get(g)).filter(Boolean));
       }
       row("Instrument", box("sniffOn"), s);
       if (hasSniffs()) row("Sniff volume", range("sniffVol", 0, 1.5, 0.05));
@@ -1828,7 +1839,8 @@ const VisondPlayer = (() => {
         }
         const added = marks.filter((t) => !wasMarks.includes(t)), m = added[0];
         const inPass = (n) => notes.filter((x) => x.at >= aA + n * pass - 1e-9 && x.at < aA + (n + 1) * pass - 1e-9).length;
-        const markNotes = notes.filter((x) => x.ch === DRUM_CHANNEL && x.pitch === cfg[evNote(VISOND.events[ml])]);
+        const markSound = cfg[evNote(VISOND.events[ml])], markSample = sampleOf(markSound);      // (the Marks lane may open on a drum sample)
+        const markNotes = notes.filter((x) => (markSample ? x.ch === SAMPLE_CHANNEL && x.pitch === markSample.key : x.ch === DRUM_CHANNEL && x.pitch === markSound));
         const wantFirst = count(loop.a, loop.b) - 1, wantSecond = count(loop.a, loop.b);
         ok("page, loop: each pass hands over exactly the notes inside the loop, the picture holds still and the line stays inside",
            !moved && outside === 0 && inPass(0) === wantFirst && inPass(1) === wantSecond && wantSecond > 1,
@@ -2174,9 +2186,15 @@ const VisondPlayer = (() => {
       return smpl;
     };
     const sampleStarts = (list) => list.map((_, i) => list.slice(0, i).reduce((s, x) => s + x.n + 46, 0));
+    // the samples in the file's order (player.json drum_samples.order names them, a file of two kits; without it: the keyed sounds, or a kit of
+    // instruments alone, its instruments), each with its rate and length
+    const fileOrder = () => {
+      const d = VISOND.drum_samples, by = new Map([...(d.instruments || []), ...(d.sounds || [])].map((x) => [x.name, x]));
+      return d.order ? d.order.map((nm) => by.get(nm)) : (d.sounds.length ? d.sounds : sampleInstruments());
+    };
     if (samples().length) try {
       const list = samples(), rate = list[0].rate, gapS = 0.3, winS = 0.08;
-      const smpl = smplOf(await loadDrumSamples()), starts = sampleStarts(list);
+      const smpl = smplOf(await loadDrumSamples()), startOf = new Map(fileOrder().map((x, i) => [x.name, sampleStarts(fileOrder())[i]])), starts = list.map((s) => startOf.get(s.name));
       const oc = new OfflineAudioContext(2, Math.round((0.4 + gapS * list.length) * rate), rate);
       const synth = await buildSynth(oc);
       synth.connect(oc.destination);
@@ -2210,21 +2228,38 @@ const VisondPlayer = (() => {
     // last quarter as loud, against the whole, as the sample's), and nothing after
     if (sampleInstruments().length && VISOND.sniff) try {
       // (a kit with nothing on a key, player.json drum_samples.sounds empty, lists its samples as the instruments, with rate and n, in file order)
-      const all = VISOND.drum_samples.sounds.length ? VISOND.drum_samples.sounds : sampleInstruments(), smpl = smplOf(await loadDrumSamples()), starts = sampleStarts(all), res = [];
-      for (const [j, inst] of sampleInstruments().entries()) {
-        const k = all.findIndex((s) => s.name === inst.name), s = all[k], rate = s.rate, notes = [36, 48, 60];
-        const held = notes.map((p) => heldFor(inst, p)), at = [];
-        let end = 0.2;
-        for (const h of held) { at.push(end); end += h + 0.2; }
+      const all = fileOrder(), smpl = smplOf(await loadDrumSamples()), starts = sampleStarts(all), res = [];
+      // Many instruments share a synth: each on a channel of its own (every channel but a drum channel is free in this test: no other note
+      // is played), one after another in one render. (A synth of its own for each of 210 instruments is 210 copies of both instrument files and
+      // 210 Vorbis decoders: the browser runs out of memory for them before the end.)
+      const insts = sampleInstruments(), nCh = Math.max(16, lastChannelUsed() + 1);
+      const pool = Array.from({ length: nCh }, (_, c) => c).filter((c) => c % 16 !== DRUM_CHANNEL);
+      const rms = (y, from, to) => { let e = 0; for (let i = from; i < to; i++) e += y[i] * y[i]; return Math.sqrt(e / Math.max(1, to - from)); };
+      for (let c0 = 0; c0 < insts.length;) {
+        const plan = [], notes = [36, 48, 60];
+        let end = 0.2, rate = null;
+        for (; c0 < insts.length && plan.length < pool.length; c0++) {
+          const inst = insts[c0], k = all.findIndex((s) => s.name === inst.name), s = all[k];
+          if (rate !== null && s.rate !== rate) break;          // (one render has one rate)
+          rate = s.rate;
+          const held = notes.map((p) => heldFor(inst, p)), at = [];
+          for (const h of held) { at.push(end); end += h + 0.2; }
+          plan.push({ inst, k, s, held, at, ch: pool[plan.length], j: c0 });
+        }
         const oc = new OfflineAudioContext(1, Math.ceil(end * rate), rate), synth = await buildSynth(oc);
         synth.connect(oc.destination);
-        applySettings(synth, { ...cfg, reverb: false, retrig: false, cap: 350, noRolls: true, sniffProg: SAMPLE_BASE + j });
-        notes.forEach((p, q) => note(synth, sniffChannel(), p, 127, at[q], held[q]));
+        applySettings(synth, { ...cfg, reverb: false, retrig: false, cap: 350, noRolls: true, sniffProg: SAMPLE_BASE + plan[0].j });
+        for (const q of plan) {       // the instrument on its channel as the sniffs' channel has it (applySettings above), then its notes
+          synth.controllerChange(q.ch, 0, q.inst.bank ?? VISOND.drum_samples.bank);
+          synth.programChange(q.ch, q.inst.program);
+          synth.controllerChange(q.ch, 72, cfg.ring);
+          if (hasSniffs()) synth.controllerChange(q.ch, 11, expression(cfg.sniffVol, cfg));
+          notes.forEach((p, i) => note(synth, q.ch, p, 127, q.at[i], q.held[i]));
+        }
         await synth.getSnapshot();
         const x = (await oc.startRendering()).getChannelData(0);
-        const rms = (y, from, to) => { let e = 0; for (let i = from; i < to; i++) e += y[i] * y[i]; return Math.sqrt(e / Math.max(1, to - from)); };
-        try { synth.destroy(); } catch (e) { /* (a kit of 94 instruments builds 94 synths, each with its own copy of both instrument files: free each) */ }
-        notes.forEach((p, q) => {
+        try { synth.destroy(); } catch (e) { /* (free the synth's copies of both instrument files) */ }
+        for (const { inst, k, s, held, at } of plan) notes.forEach((p, q) => {
           const sp = Math.pow(2, (p - inst.pitch) / 12), m = Math.floor((s.n - 1) / sp), ref = new Float64Array(m);
           for (let i = 0; i < m; i++) { const u = i * sp, i0 = Math.floor(u), f = u - i0; ref[i] = smpl[starts[k] + i0] * (1 - f) + smpl[starts[k] + i0 + 1] * f; }
           const t0 = Math.round(at[q] * rate);
@@ -2596,12 +2631,17 @@ const VisondPlayer = (() => {
         const heard = async (prog) => { cfg.sniffProg = prog; const r = await renderSound(mid, mid + 2, 1, 2); return r.channels[0]; };
         const rmsOf = (x) => Math.sqrt(x.reduce((q, v) => q + v * v, 0) / x.length);
         const tom = await heard(117), kicks = [];
-        for (let i = 0; i < sampleInstruments().length; i++) {
+        // (each is a synth of its own with its own copy of both instrument files and Vorbis decoder: past about 60 of them the browser is out of memory;
+        // the first, the middle and the last of each kit's instruments are heard here, and every instrument is checked by the sample-instruments test above)
+        const groups = new Map();
+        sampleInstruments().forEach((q, i) => { const g = q.group || ""; groups.set(g, [...(groups.get(g) || []), i]); });
+        const some = [...groups.values()].flatMap((ix) => [...new Set([ix[0], ix[ix.length >> 1], ix[ix.length - 1]])]);
+        for (const i of some) {
           const x = await heard(SAMPLE_BASE + i);
           let diff = 0; for (let k = 0; k < x.length; k++) diff += Math.abs(x[k] - tom[k]);
           kicks.push({ name: sampleInstruments()[i].name, rms: +rmsOf(x).toFixed(4), differsFromTom: diff > 1 });
         }
-        ok(`sniffs on each ${VISOND.drum_samples.name} instrument are heard, on channel ${sniffChannel()}`,
+        ok(`sniffs on the first, middle and last instrument of each kit (${some.length} of ${sampleInstruments().length}) are heard, on channel ${sniffChannel()}`,
            sniffChannel() > 15 && kicks.every((k) => k.rms > 0.005 && k.differsFromTom), { kicks, tom: +rmsOf(tom).toFixed(4) });
         restore();
       }
