@@ -44,7 +44,8 @@ const DropPage = (() => {
     const d = B.DEFAULTS[type];
     return type === "drum" ? { drumNote: d.note, drumPick: null, noteMs: d.noteMs, velocity: d.velocity }
       : type === "pulse" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: 127 }
-      : { program: d.program, noteMs: d.noteMs, velocity: d.velocity, sortBy: d.sortBy, clusters: d.clusters, maxRate: d.maxRate, oneUnit: d.oneUnit, trackProg: null, trackOn: null };
+      : { program: d.program, noteMs: d.noteMs, velocity: d.velocity, sortBy: d.sortBy, clusters: d.clusters, maxRate: d.maxRate, oneUnit: d.oneUnit,
+          showUnplayed: d.showUnplayed, flip: d.flip, trackProg: null, trackOn: null };
   };
 
   // ------------------------------------------------------------ state
@@ -317,8 +318,10 @@ const DropPage = (() => {
       [["correlation", "by correlation"], ["cosine", "by cosine"], ["emd", "by earth mover's"], ["number", "by unit number"]].map(([v, t]) => h("option", { value: v, text: t })));
     u.clusters = h("select", { "aria-label": "Most clusters", title: "K-means on the similarity axis cuts the units into this many clusters at most; each is a track with its own color, and, in the Clusters menu, its own instrument, sound switch, volume, octave and number of notes." },
       Array.from({ length: B.MAX_CLUSTERS }, (_, i) => h("option", { value: String(i + 1), text: String(i + 1) })));
-    u.oneUnit = h("select", { "aria-label": "Units playing each note", title: "All: every unit that shares a note plays it. One: only the most typical of them (the one most like the others, by the sort's distance; by correlation when sorted by unit number); the others are neither drawn nor heard." },
+    u.oneUnit = h("select", { "aria-label": "Units playing each note", title: "All: every unit that shares a note plays it. One: only the most typical of them (the one most like the others, by the sort's distance; by correlation when sorted by unit number); the others are not heard, and are drawn only with “show unplayed notes”." },
       [["all", "all units"], ["one", "one unit (the most typical)"]].map(([v, t]) => h("option", { value: v, text: t })));
+    u.showUnplayed = h("input", { type: "checkbox", "aria-label": "Show unplayed notes", title: "With one unit playing each note: draw the other units too. They stay silent." });
+    u.flip = h("input", { type: "checkbox", "aria-label": "Flip note order", title: "Ticked: in each cluster the top row plays the lowest note. Unticked: the highest. The rows and clusters stay where they are; the sound and a saved MIDI file follow." });
     u.maxRate = h("select", { "aria-label": "Max mean firing rate in spikes a second", title: "Units whose mean rate over the file is above this are left out of the picture and play no notes; the notes of the others do not change." },
       [[0, "none"], ...B.MAX_RATES.map((v) => [v, String(v)])].map(([v, t]) => h("option", { value: String(v), text: t })));
     const lab = (text, ...els) => h("label", {}, text, ...els);
@@ -330,12 +333,15 @@ const DropPage = (() => {
     u.rowClusters = lab("Clusters, at most ", u.clusters);
     u.rowOne = lab("Each note played by ", u.oneUnit);
     u.rowOne.className = "wide";
+    u.rowSort.className = "wide";                              // (so that the flip box sits right under it)
+    u.rowFlip = h("label", { class: "wide" }, u.flip, "flip note order");
+    u.rowUnplayed = h("label", { class: "wide" }, u.showUnplayed, "show unplayed notes");
     u.rowMaxRate = lab("Max mean firing rate (spikes/s) ", u.maxRate);
     u.rowMaxRate.className = "wide";
     u.msgs = h("div", {});
     u.el = h("div", { class: "card slot", "data-id": String(slot.id) },
       h("div", { class: "head" }, u.handle, u.name, u.type, u.up, u.down, u.remove), u.rule, u.filebox,
-      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowSort, u.rowClusters, u.rowOne, u.rowMaxRate), u.msgs);
+      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate), u.msgs);
 
     // --- what a person does
     u.name.addEventListener("change", () => edit(slot, () => { slot.name = u.name.value; slot.nameEdited = true; }));
@@ -354,6 +360,8 @@ const DropPage = (() => {
     u.clusters.addEventListener("change", () => edit(slot, () => { slot.clusters = Number(u.clusters.value); slot.trackProg = null; slot.trackOn = null; }));
     u.maxRate.addEventListener("change", () => edit(slot, () => { slot.maxRate = Number(u.maxRate.value); }));
     u.oneUnit.addEventListener("change", () => edit(slot, () => { slot.oneUnit = u.oneUnit.value === "one"; }));
+    u.showUnplayed.addEventListener("change", () => edit(slot, () => { slot.showUnplayed = u.showUnplayed.checked; }));
+    u.flip.addEventListener("change", () => edit(slot, () => { slot.flip = u.flip.checked; }));
     let offTimer = 0;
     const offsetNow = () => { clearTimeout(offTimer); offsetChanged(slot); };
     u.offset.addEventListener("input", () => { clearTimeout(offTimer); offTimer = setTimeout(offsetNow, 120); });
@@ -420,8 +428,10 @@ const DropPage = (() => {
     setVal(u.name, slot.name); setVal(u.type, slot.type); setVal(u.unit, slot.unit); setVal(u.rate, slot.rate);
     setVal(u.offset, slot.offset); setVal(u.col, slot.col); setVal(u.unitCol, slot.unitCol); setVal(u.timeCol, slot.timeCol);
     setVal(u.sortBy, slot.sortBy); setVal(u.clusters, slot.clusters); setVal(u.maxRate, slot.maxRate); setVal(u.oneUnit, slot.oneUnit ? "one" : "all");
+    u.flip.checked = !!slot.flip; u.showUnplayed.checked = !!slot.showUnplayed;
     u.clusters.disabled = slot.sortBy === "number";
-    for (const row of [u.rowSort, u.rowClusters, u.rowOne, u.rowMaxRate]) row.style.display = slot.type === "spikes" ? "" : "none";
+    u.showUnplayed.disabled = !slot.oneUnit;                    // (with every unit playing there is none to show)
+    for (const row of [u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate]) row.style.display = slot.type === "spikes" ? "" : "none";
     u.rule.textContent = T.rule;
     u.rateBox.style.display = slot.unit === "samples" ? "" : "none";
     u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
@@ -638,7 +648,8 @@ const DropPage = (() => {
     if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote), drumPick: s.drumPick };
     if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume };
     return { ...base, program: Number(s.program), unitIds: s.data.unitIds, unitIdx: s.data.unitIdx,
-             sortBy: s.sortBy, clusters: Number(s.clusters), maxRate: Number(s.maxRate), oneUnit: !!s.oneUnit, trackPrograms: s.trackProg, trackOn: s.trackOn };
+             sortBy: s.sortBy, clusters: Number(s.clusters), maxRate: Number(s.maxRate), oneUnit: !!s.oneUnit, showUnplayed: !!s.showUnplayed, flip: !!s.flip,
+             trackPrograms: s.trackProg, trackOn: s.trackOn };
   }
   const pulseSettings = () => ({ rows: $("rows").value, rateLo: $("rateLo").value, rateHi: $("rateHi").value, maxUnits: gpuMaxUnits() });
   // The most units the viewer can draw in this browser: it draws the units in view as the rows of one GPU texture (viewer.js
@@ -709,7 +720,7 @@ const DropPage = (() => {
     // the units' identity (carriedHash): the spikes slot and the numbers of the units it shows
     const sp = res.built.find((l) => l.type === "spikes");
     res.unitsKey = sp ? unitsKeyOf(sp.id, sp.unitIdsKept || sp.unitIds) : null;
-    res.rowsKey = sp ? `${res.unitsKey}:${sp.an.n}:${sp.an.picks ? "one" : "all"}` : null;
+    res.rowsKey = sp ? `${res.unitsKey}:${sp.an.n}:${sp.an.picks && !sp.an.showUnplayed ? "one" : "all"}` : null;     // (the rows drawn)
     res.clustersKey = sp ? `${res.unitsKey}:${sp.an.sortUsed}:${sp.an.K}` : null;
     for (const l of res.info.lanes) {
       const s = slotById(l.id);

@@ -12,14 +12,15 @@
 //           Matt's rule (DECISIONS.md 2026-12-09: "each fish would get their own track"; confirmed the same day, when
 //           the fish page, builders/sawtell.py, was changed to it).
 //   spikes  one note for every spike, one row for every unit. The units are sorted by similarity (correlation, cosine distance
-//           or earth mover's: Matt, 2026-12-18, "options to sort by all 3, default to correlation") and cut into clusters, each a
-//           track (the 4131/3 page's way: Matt, 2026-12-17, "Clusters should be separate tracks", "as the 4131/3"), or kept in the
-//           order of their numbers (the Niell page's "follow unit number"), neighbors in that order sharing notes. Each cluster
-//           has its own volume, octave and number of notes, as each area of the psilocybin page (Matt, 2026-12-18). Of the units
-//           sharing a note, all can play, or only the most typical one, the others not drawn (Matt, 2026-12-18: "1. most typical",
-//           "do not draw silent units"). A unit whose 95th percentile firing rate is 0 is left out (the area page's rule: Matt,
-//           2026-12-17, "if a unit's 95th percentile == 0, exclude"), and a "max mean firing rate" leaves out the units above it
-//           (the area page's menu).
+//           or earth mover's: Matt, 2026-12-18, "options to sort by all 3"; the page opens on the cosine) and cut into clusters,
+//           each a track (the 4131/3 page's way: Matt, 2026-12-17, "Clusters should be separate tracks", "as the 4131/3"), or kept
+//           in the order of their numbers (the Niell page's "follow unit number"), neighbors in that order sharing notes. Each
+//           cluster has its own volume, octave and number of notes, as each area of the psilocybin page (Matt, 2026-12-18), and
+//           its notes rise down its rows unless "flip note order" is unticked. Of the units sharing a note, all can play, or only
+//           the most typical one (Matt, 2026-12-18: "1. most typical"), the others not drawn ("do not draw silent units") unless
+//           "show unplayed notes" is ticked ("the option to keep the unplayed notes visually present"). A unit whose 95th
+//           percentile firing rate is 0 is left out (the area page's rule: Matt, 2026-12-17, "if a unit's 95th percentile == 0,
+//           exclude"), and a "max mean firing rate" leaves out the units above it (the area page's menu).
 // A lane never filters, smooths or averages the events it is given. What is computed (the gaps, the rows, the cut
 // into note groups, the units' similarity) is said in the page's Help.
 //
@@ -38,10 +39,12 @@ const DropBuild = (() => {
     rows: 24,                     // the fish page's rows (Matt, 2026-09-18: "default value 24")
     drum: { note: 39, noteMs: 100, velocity: 100 },       // Hand Clap (Matt, 2026-12-09); 100 ms and loudness 100: the blink lane's
     pulse: { program: 117, noteMs: 10, velocity: 100, low: 36 },   // Melodic Tom (Matt, 2026-12-09); 10 ms: the sniff lane's; C2: the sniff lane's lowest note
-    // the page's own opening instrument; 10 ms and loudness 100: the Niell page's. Sorted by the correlation of the units (Matt,
-    // 2026-12-18: "default to correlation") into 3 clusters, as the 4131/3 page opens (Matt, 2026-12-17: "as the 4131/3"; its
-    // notebook's "max tracks" menu runs 1 to 12 and opens on 3); no max rate; every unit of a note plays it (oneUnit false).
-    spikes: { program: 0, noteMs: 10, velocity: 100, sortBy: "correlation", clusters: 3, maxRate: 0, oneUnit: false },
+    // the page's own opening instrument; 10 ms and loudness 100: the Niell page's. Sorted by the cosine distance of the units (Matt,
+    // 2026-12-18: "cosine looks a _lot_ better on this dataset", then yes to it as the default sort) into 3 clusters, as the 4131/3
+    // page opens (Matt, 2026-12-17: "as the 4131/3"; its notebook's "max tracks" menu runs 1 to 12 and opens on 3); no max rate;
+    // every unit of a note plays it (oneUnit false), and with one unit a note the others are not drawn (showUnplayed false); each
+    // cluster's notes flipped, the top row lowest (flip true: Matt, 2026-12-18, "flip the order of the sorting into notes").
+    spikes: { program: 0, noteMs: 10, velocity: 100, sortBy: "cosine", clusters: 3, maxRate: 0, oneUnit: false, showUnplayed: false, flip: true },
     notes: 15,                    // notes the units are shared among when the page opens (the other pages' default)
   };
   const SORTS = ["correlation", "cosine", "emd", "number"];   // how the units are ordered: three distances, or their numbers
@@ -529,7 +532,7 @@ const DropBuild = (() => {
   // cosine_distance, corr_distance (without its smoothing), emd_distance, mds_coordinates and cluster_rows (method kmeans_mds), and
   // webview.py similarity_axis, which the 4131/3 page and every Kilosort page use with the cosine distance (Matt, 2026-09-06: "C is
   // the best ordering" and "keep it k means on that space, give a dropdown that hard caps the number of groups/ tracks"). This page
-  // offers all three distances and opens on the correlation (Matt, 2026-12-18). tools/test_drop_build.js compares every number
+  // offers all three distances and opens on the cosine (Matt, 2026-12-18). tools/test_drop_build.js compares every number
   // with ViSoND's Python.
 
   // The bin of every counted spike, as builders/_shared.py binned_counts cuts the time: bins of about binS seconds from the first counted
@@ -826,8 +829,9 @@ const DropBuild = (() => {
   // ------------------------------------------------------------ a spikes lane: the units shown, their order, clusters and notes
   const simCache = new WeakMap();      // by the lane's times: the distances worked out, a Map of { D, place }
   // lane: a spikes lane with times, unitIds, unitIdx, offset and i0 (its first spike at or after time 0), and its settings sortBy
-  // ("correlation", "cosine", "emd" or "number"), clusters (at most, 1 to 12), maxRate (spikes/s, 0 for none) and oneUnit (only
-  // the most typical unit of each note is drawn and heard). Returns { problem } or what buildSession needs:
+  // ("correlation", "cosine", "emd" or "number"), clusters (at most, 1 to 12), maxRate (spikes/s, 0 for none), oneUnit (only
+  // the most typical unit of each note is heard), showUnplayed (with oneUnit: the others are drawn all the same) and flip (each
+  // cluster's notes in the reverse order, the top row lowest). Returns { problem } or what buildSession needs:
   //   the spikes of the units shown (ticks, rows, in time order), each row's unit number, mean rate, percentiles and track,
   //   the order (the highest place on top; the lowest unit number first among equals), the clusters (tracks, the top one first)
   //   and their sizes, each cluster's notes for 1 to 36 notes (cut among all its units that pass the 95th percentile rule, so
@@ -837,6 +841,7 @@ const DropBuild = (() => {
     const off = Number(l.offset), nU = l.unitIds.length, i0 = l.i0, m = l.times.length, kept = m - i0;
     const want = (k, d) => (l[k] === undefined || l[k] === null || l[k] === "" ? d : l[k]);
     const sortAsked = want("sortBy", DEFAULTS.spikes.sortBy), oneUnit = !!l.oneUnit;
+    const flip = !!want("flip", DEFAULTS.spikes.flip), showUnplayed = !!l.showUnplayed;
     const clustersAsked = Math.max(1, Math.min(MAX_CLUSTERS, Math.floor(Number(want("clusters", DEFAULTS.spikes.clusters)))));
     const maxRate = Number(want("maxRate", DEFAULTS.spikes.maxRate)) || 0;
     // the spikes as samples, each with the rank of its unit among the units that have a spike left (a unit whose every spike is
@@ -871,7 +876,7 @@ const DropBuild = (() => {
     // the distances between the units (the ranks of A, the lowest unit number first) and their places on the axis: for a sort by
     // similarity, and, to find the most typical unit when the units are in number order, by the correlation
     let place = null, D = null, sortUsed = "number", tooBig = null;
-    const metric = sortAsked === "number" ? DEFAULTS.spikes.sortBy : sortAsked;
+    const metric = sortAsked === "number" ? "correlation" : sortAsked;
     if ((sortAsked !== "number" || oneUnit) && nA >= 2) {
       const unitOf = new Int32Array(m).fill(-1);
       for (let i = 0; i < kept; i++) unitOf[i0 + i] = aOfRank[rankAll[i]];
@@ -917,8 +922,9 @@ const DropBuild = (() => {
 
     // each cluster's notes for every number of notes it can be given: all its units (those the max rate leaves out too, so that the
     // others keep their notes) are cut by K-means on the axis, or, in number order, into runs; notes[t][k - 1] is the note (0 the
-    // lowest) of each of the cluster's rows shown, from the top. With one unit a note, picks[t][k - 1] lists the rows (counted from
-    // the cluster's top) of the most typical shown unit of each note.
+    // lowest) of each of the cluster's rows shown, from the top: the highest place (or the lowest unit number) gets the highest
+    // note, or, flipped, the lowest. With one unit a note, picks[t][k - 1] lists the rows (counted from the cluster's top) of the
+    // most typical shown unit of each note.
     const inTrack = Array.from({ length: K }, () => []), shownA = new Uint8Array(nA);
     for (const a of topOrder) inTrack[trackOfA[a]].push(a);
     for (const a of aOfRow) shownA[a] = 1;
@@ -929,7 +935,10 @@ const DropBuild = (() => {
       const byK = [], pickByK = [];
       for (let k = 1; k <= MAX_CLUSTER_NOTES; k++) {
         const g = places ? kmeans1d(places, k).labels : groupOfRows(all.length, Math.min(k, all.length));
-        byK.push(at.map((p) => g[p]));
+        // flipped: the same groups, their notes in the reverse order (counted over all the cluster's units, so that the max rate
+        // moves no note)
+        const last = flip ? g.reduce((a, x) => Math.max(a, x), 0) : 0;
+        byK.push(at.map((p) => (flip ? last - g[p] : g[p])));
         if (!picks) continue;
         const sharing = new Map();
         for (const p of at) { if (!sharing.has(g[p])) sharing.set(g[p], []); sharing.get(g[p]).push(all[p]); }
@@ -942,7 +951,7 @@ const DropBuild = (() => {
       if (picks) picks.push(pickByK);
     }
     return {
-      sortAsked, sortUsed, tooBig, K, clustersAsked, sizes, maxRate, rateIgnored, overRate, oneUnit, notes, picks,
+      sortAsked, sortUsed, tooBig, K, clustersAsked, sizes, maxRate, rateIgnored, overRate, oneUnit, showUnplayed, flip, notes, picks,
       nUsed, nA, nLeft: leftOut.length, leftOut: leftOut.map((r) => idsUsed[r]),
       n, nSpikes: nSp, ticks, rows, label, pctBins: pct.bins,
       unitNumber: rankOfRow.map((r) => idsUsed[r]), r0: rankOfRow.map((r) => r0[r]),
@@ -1205,7 +1214,8 @@ const DropBuild = (() => {
         // viewer's Areas menu (visond_player.js), here named Clusters, with a volume for each (the max mean firing rate stays in
         // the left column; a saved MIDI file keeps a channel for each cluster and lane)
         track_pitch: { noun: "cluster", max_notes: MAX_CLUSTER_NOTES, default_notes: DEFAULTS.notes, default_octave: DEFAULT_OCTAVE,
-          volume: 127, max_rate_row: false, merge_midi: false, notes: an.notes, ...(an.picks ? { picks: an.picks } : {}) },
+          volume: 127, max_rate_row: false, merge_midi: false, notes: an.notes, ...(an.flip ? { flip: true } : {}),
+          ...(an.picks ? { picks: an.picks, ...(an.showUnplayed ? { show_unplayed: true } : {}) } : {}) },
         note_ms: Number(l.noteMs), velocity: l.velocity };
     } else {
       // lanes alone: the page draws no units; every event is a "spike" of a hidden row so that the page has a clock and a count
@@ -1235,7 +1245,7 @@ const DropBuild = (() => {
         ...(l.type === "spikes" ? { units: l.an.n, sort: l.an.sortUsed, sortAsked: l.an.sortAsked, clusters: l.an.K, clustersAsked: l.an.clustersAsked,
           clusterSizes: l.an.sizes.slice(), unitsInFile: l.an.nUsed, unitsLeftOut: l.an.nLeft, leftOutIds: l.an.leftOut.slice(0, 20),
           unitsOverRate: l.an.overRate, maxRate: l.an.maxRate, rateIgnored: l.an.rateIgnored, tooBig: l.an.tooBig,
-          oneUnit: !!l.an.picks, oneUnitAsked: l.an.oneUnit } : {}) })),
+          oneUnit: !!l.an.picks, oneUnitAsked: l.an.oneUnit, showUnplayed: !!l.an.picks && l.an.showUnplayed, flip: l.an.flip } : {}) })),
       pulse: pulseInfo, tEnd, hiddenRows: spikesLane ? 0 : n, spikes: !!spikesLane };
     Object.assign(player, {
       rolls: rolls.length ? rolls : null, events: events.length ? events : null, sniff: null, breathing: false, audio: null, spectrogram: null,

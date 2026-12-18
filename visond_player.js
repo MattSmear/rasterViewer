@@ -95,9 +95,12 @@ const VisondPlayer = (() => {
   // A session with a track for each brain area (player.json "track_pitch"; Irene's psilocybin session, Matt 2026-12-13):
   // each area its own octave and number of notes, shown or hidden, sounding or not; Scale and Key shared. The drop-in page
   // uses it for its clusters of units (Matt, 2026-12-18): "noun" names the tracks, "volume" gives each a volume (its opening
-  // value), "picks" plays one unit of each note, "max_rate_row": false leaves the rate menu out, "merge_midi": false keeps a
+  // value), "picks" plays one unit of each note, "show_unplayed" draws the units "picks" leaves silent, "flip" says that notes
+  // rise down each track (the self-test reads it), "max_rate_row": false leaves the rate menu out, "merge_midi": false keeps a
   // MIDI channel for each track.
   const areas = () => VISOND.track_pitch || null;
+  // the units the picture is limited to (none: every unit): those that play, unless the session draws the others too
+  const drawnOnly = (map) => (areas().show_unplayed ? null : map.plays);
   const noun = () => (areas() && areas().noun) || "area";
   const Noun = () => noun()[0].toUpperCase() + noun().slice(1);
   // the areas a session opens with, shown and sounding (track_pitch.default_shown; Matt, 2026-12-13: "make it default to
@@ -198,7 +201,8 @@ const VisondPlayer = (() => {
   // similarity groups for that number), and play that many steps of the Scale and Key, counted from the Key's note in
   // the area's octave c.oct[a]; a range that does not fit moves down. A session that plays one unit of each note
   // (picks[a][k - 1]: the rows, counted from the area's top, that play with k notes) gives plays: a 1 for each row
-  // that plays; the others are neither drawn nor heard. (A track with no rows, all over a max rate, takes no notes.)
+  // that plays; the others are not heard, and not drawn either unless the session says show_unplayed (drawnOnly). (A
+  // track with no rows, all over a max rate, takes no notes.)
   function areaPitchMap(c) {
     const TP = areas(), ladder = VISOND.ladders[c.scale][c.root], pitch = new Int16Array(VISOND.n_units), per = [];
     const plays = TP.picks ? new Uint8Array(VISOND.n_units) : null;
@@ -1201,7 +1205,7 @@ const VisondPlayer = (() => {
     map = pitchMap(cfg);
     applyRollRates();
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
-    if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate, false, map.plays);
+    if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate, false, drawnOnly(map));
     showNow(); scheduleHash();
   }
 
@@ -1494,7 +1498,7 @@ const VisondPlayer = (() => {
 
     document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
     map = pitchMap(cfg);
-    if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate, true, map.plays);
+    if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate, true, drawnOnly(map));
     syncUI();
   }
 
@@ -1586,14 +1590,15 @@ const VisondPlayer = (() => {
     }
     {
       let bad = 0, tried = 0;
+      const up = !!(areas() && areas().flip);      // (notes that rise down each track: the drop-in page's "flip note order")
       for (const scale of Object.keys(VISOND.ladders)) for (const notes of [1, 7, 15, n]) for (const low of [12, 48, 96]) {
         const m = pitchMap({ ...cfg, scale, root: "A", notes, low });
         tried++;
         if (m.pitch.length !== n || [...m.pitch].some((p) => !(p >= 0 && p <= 127))) bad++;
         for (let r = 1; r < n; r++)       // (tracks that are not bands of the similarity axis: within a track)
-          if (VISOND.pitch_order !== "none" && m.pitch[r] > m.pitch[r - 1] && (VISOND.pitch_order !== "track" || VISOND.row_track[r] === VISOND.row_track[r - 1])) { bad++; break; }
+          if (VISOND.pitch_order !== "none" && (up ? m.pitch[r] < m.pitch[r - 1] : m.pitch[r] > m.pitch[r - 1]) && (VISOND.pitch_order !== "track" || VISOND.row_track[r] === VISOND.row_track[r - 1])) { bad++; break; }
       }
-      ok(`every scale and note count: pitches 0 to 127${VISOND.pitch_order === "none" ? " (the rows are in no pitch order: units sorted by number)" : ", never rising down the picture" + (VISOND.pitch_order === "track" ? " (within each track)" : "")}`,
+      ok(`every scale and note count: pitches 0 to 127${VISOND.pitch_order === "none" ? " (the rows are in no pitch order: units sorted by number)" : `, never ${up ? "falling" : "rising"} down the picture` + (VISOND.pitch_order === "track" ? " (within each track)" : "")}`,
          bad === 0, `${bad} of ${tried} bad`);
     }
     // the sniffs follow the units' Scale and Key (Matt, 2026-12-10)
