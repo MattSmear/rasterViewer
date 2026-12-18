@@ -9,7 +9,6 @@
 //   - fetch: data/ comes from memory. A request to any other server is refused here, whatever asks for it. A viewer whose build's
 //     files are gone (the frame reloaded, or drop_view.html opened alone) stops with a message: it must not go on as the
 //     original viewer, which looks for its raw data on another server.
-//   - VisondMode.enter: the units' groups of notes are made when the player asks (a big session would need n x n numbers).
 //   - VisondMode.help: Help says what this page's lanes are and which rule each one is on (the person's own words and
 //     files, escaped).
 //   - Traces.load: the lanes are stacked in the order of the slots in the left column (player.json "lane_order"); the
@@ -44,6 +43,8 @@ const DropShim = (() => {
     if (!u.pathname.startsWith(dir + "data/")) return realFetch(input, init);
     const name = u.pathname.slice((dir + "data/").length);
     asked.push(name);
+    // the drum samples are the server's (the Fischer TR-808, as on every page), not the person's: asked of the server
+    if (name === "drum_samples.sf2") return realFetch(dir + "drum_samples.sf2", init);
     const set = parentDrop && parentDrop.sets ? parentDrop.sets[build] : undefined;       // the files of the build this document was loaded for
     if (set === undefined) return Promise.reject(new Error(GONE));
     const body = set[name];
@@ -52,13 +53,7 @@ const DropShim = (() => {
     return Promise.resolve(new Response(body, { status: 200, headers: { "Content-Type": "application/octet-stream", "Content-Length": String(body.byteLength) } }));
   };
 
-  // ------------------------------------------------------------ the session as the viewer enters it
-  const origEnter = VisondMode.enter;
-  VisondMode.enter = function (json) {
-    if (json && json.groups_rule === "equal_runs") json.groups = DropBuild.lazyGroups(json.n_units);
-    return origEnter.call(VisondMode, json);
-  };
-
+  // ------------------------------------------------------------ Help
   const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   const hz = (x) => String(+Number(x).toPrecision(4));
   const num = (n) => Number(n).toLocaleString("en-US");
@@ -75,15 +70,36 @@ const DropShim = (() => {
       const p = VISOND.drop.pulse;
       return `<b>${esc(l.label)}</b> (${file}), a pulse interval lane: one note for each event after the first (${num(l.notes)} notes; the first event has no gap before it, so it plays nothing) on <b>${esc(instrumentName(l.program))}</b>. The row, and so the pitch, of an event is 1 over the time since the previous event <b>in this same list</b>, one of ${p.rows} rows in equal steps of the logarithm of that rate, from ${hz(p.lo)} Hz (bottom row, lowest note) to ${hz(p.hi)} Hz (top row). Every pulse lane has the same rows, so a row is one rate whichever lane it is in (and one pitch, in the lanes whose lowest note is the same); a rate outside the range goes in the lowest or the highest row.${p.widened ? " Every gap was the same, so the range was opened to half and twice that rate." : ""}${off}${gone}`;
     }
-    return `<b>${esc(l.label)}</b> (${file}), spikes as notes: one note for each of its ${num(l.notes)} spikes, at its time, on <b>${esc(instrumentName(l.program))}</b>; one row for each of its ${num(l.units)} units in the picture under the lanes.${off}${gone}`;
+    const same = !VISOND.tracks.some((t) => t.program !== VISOND.tracks[0].program);
+    return `<b>${esc(l.label)}</b> (${file}), spikes as notes: one note for each of its ${num(l.notes)} spikes, at its time, on <b>${same ? esc(instrumentName(VISOND.tracks[0].program)) : "the instruments of its tracks"}</b>; one row for each of its ${num(l.units)} units in the picture under the lanes.${off}${gone}`;
   }
   function drumName(n) { return DRUMS[n] || `drum note ${n}`; }
+
+  // What the spikes lane does with its units, in words: how they are sorted, cut into clusters (tracks) and into notes, which of
+  // them play, what is left out, and how they are colored (sp: the lane's entry of player.drop.lanes)
+  const DISTANCE = {
+    correlation: "1 minus the correlation of their counts (the cosine after each unit's own average is subtracted, so that two busy units that fire at random are not alike)",
+    cosine: "the cosine distance of their counts (each unit's counts divided by their length)",
+    emd: "the earth mover's distance between their spikes over the whole file (each unit's spikes taken as shares of its own total)",
+  };
+  function spikesHelp(sp) {
+    const sorted = sp.sort !== "number";
+    const tooBig = sp.tooBig ? (sp.tooBig.tooMany ? ` (This page sorts at most ${num(sp.tooBig.maxUnits)} units by similarity.)` : ` (Sorting by similarity would take about ${(sp.tooBig.work / 1e9).toFixed(1)} billion steps, past this page's limit of ${(sp.tooBig.limit / 1e9).toFixed(0)} billion.)`) : "";
+    const order = sorted
+      ? ` <b>Sorted by similarity</b>: each unit's spikes are counted in 0.1 s bins from the first spike of the file to the last, the distance between every two units is ${DISTANCE[sp.sort]}, and the units are put in order along the first axis of a classical multidimensional scaling of that distance, turned so that the lowest unit number is on top. <b>Clusters</b>: K-means on that axis, the best cut it can make, cuts the units into at most ${sp.clustersAsked} clusters${sp.clusters < sp.clustersAsked ? ` (${sp.clusters} here: the units have no more different places)` : ""}, each a band of rows and a track (from the top, ${sp.clusterSizes.join(", ")} units). With K notes, K-means cuts a cluster's units into K groups along the same axis, the highest place with the highest note, and the units of a group share its note.`
+      : ` <b>Sorted by unit number</b>, the lowest on top, in one track. With K notes the units are cut into K runs of nearly equal size, the lowest unit number on top with the highest note, and the units of a run share its note.${tooBig}`;
+    const own = ` Each cluster has its own color, instrument, sound switch, volume, octave and number of notes (the <b>Clusters</b> menu); all share the <b>Scale</b> and <b>Key</b> of <b>Sound settings</b>.`;
+    const one = sp.oneUnit ? ` <b>One unit plays each note</b>: the most typical of the units sharing it (the smallest summed distance to the others, ${sorted ? "by the distance above" : "by 1 minus the correlation of their counts in 0.1 s bins"}; a tie goes to the lowest unit number). The others are neither drawn nor heard.` : "";
+    const left = sp.unitsLeftOut ? ` ${num(sp.unitsLeftOut)} of the ${num(sp.unitsInFile)} units ${sp.unitsLeftOut === 1 ? "is" : "are"} left out of the picture and the sound: ${sp.unitsLeftOut === 1 ? "its" : "their"} 95th percentile firing rate is 0 (a unit that fires in fewer than 1 second in 20).` : "";
+    const over = sp.unitsOverRate ? ` The <b>max mean firing rate</b> of ${sp.maxRate} spikes/s leaves out ${num(sp.unitsOverRate)} ${sp.unitsOverRate === 1 ? "unit" : "units"} whose mean rate over the file is above it; the notes of the others do not change.` : "";
+    return `${order}${own}${one} <b>Colors</b>: each unit between its own 5th and 95th percentile firing rate, counted in whole seconds over the time the spike file covers, as on every other page.${left}${over}`;
+  }
 
   function help() {
     const V = VISOND, D = V.drop, lanes = D.lanes;
     const listed = lanes.filter((l) => l.type !== "spikes").map(laneHelp).join("<br>");
     const sp = lanes.find((l) => l.type === "spikes");
-    const cut = sp ? ` Units next to each other in the order of their numbers share a note: with K notes (<b>Notes</b> in <b>Sound settings</b>) the units are cut into K runs of nearly equal size, the lowest unit number on top and the highest note. (The Niell page's K-means on the same order sometimes stops at a cut with a run a unit too long; this is the best cut K-means could find.) Nothing is computed from the spikes themselves. Colors: each unit between its own 5th and 95th percentile firing rate, counted in whole seconds over the time the spike file covers${sp.unitsWithoutPercentiles ? `. But ${num(sp.unitsWithoutPercentiles)} of its units ${sp.unitsWithoutPercentiles === 1 ? "has" : "have"} the same 5th and 95th percentile (both are 0 for a unit that fires in fewer than 1 second in 20), and a unit cannot be scaled between two equal numbers, so no unit is: the picture uses the plain firing rate colors` : ""}.` : "";
+    const cut = sp ? spikesHelp(sp) : "";
     return `
   <b>Zoom time:</b> mouse wheel. On a trackpad: two-finger vertical scroll, or pinch.<br>
   <b>Pan:</b> drag. Arrow keys also pan; so does a sideways two-finger swipe.<br>
@@ -118,15 +134,26 @@ const DropShim = (() => {
   VisondPlayer.fromHash = function (p) {
     const D = VISOND && VISOND.drop;
     if (D) {
-      const on = new Set(D.unmuted || []);
+      const on = new Set(D.unmuted || []), byKey = new Map(D.lanes.map((l) => [l.key, l]));
       const rolls = VISOND.rolls || [];
-      if (rolls.length) { p.set("vrollOn", rolls.map((r) => (on.has(r.key) ? "1" : "0")).join("")); p.set("vrollProg", rolls.map((r) => r.program).join(".")); }
+      if (rolls.length) {
+        p.set("vrollOn", rolls.map((r) => (on.has(r.key) ? "1" : "0")).join("")); p.set("vrollProg", rolls.map((r) => r.program).join("."));
+        p.set("vrollVol", rolls.map((r) => r.volume_cc).join("."));
+      }
       for (const e of VISOND.events || []) {
         if (e.grows) continue;
-        p.set(`vev_${e.key}_on`, on.has(e.key) ? "1" : "0"); p.set(`vev_${e.key}_note`, String(e.drum_note));
+        // a drum chosen in Sound settings; with none chosen the viewer opens the lane on the drum sample for its note, as on every page
+        const pick = byKey.get(e.key) && byKey.get(e.key).drumPick;
+        p.set(`vev_${e.key}_on`, on.has(e.key) ? "1" : "0");
+        if (pick === null || pick === undefined) p.delete(`vev_${e.key}_note`); else p.set(`vev_${e.key}_note`, String(pick));
       }
+      // the spikes' tracks (the clusters of the units): each opens on its own instrument and sound switch (the lane's, unless the
+      // person gave the tracks their own in Sound settings: player.json tracks[].program, drop.trackOn)
       const sp = D.lanes.find((l) => l.type === "spikes");
-      if (sp && VISOND.raster !== false) { p.set("von", on.has(sp.key) ? "1" : "0"); p.set("vprog", String(VISOND.tracks[0].program)); }
+      if (sp && VISOND.raster !== false) {
+        const tOn = D.trackOn && D.trackOn.length === VISOND.tracks.length ? D.trackOn : VISOND.tracks.map(() => on.has(sp.key));
+        p.set("von", tOn.map((x) => (x ? "1" : "0")).join("")); p.set("vprog", VISOND.tracks.map((t) => t.program).join("."));
+      }
     }
     return origFromHash.call(VisondPlayer, p);
   };
@@ -137,13 +164,14 @@ const DropShim = (() => {
     ready: false,
     get asked() { return asked.slice(); },
     // The sound settings as they are now, by lane key: { rolls: [{ key, program, on }], events: [{ key, note, on }],
-    // spikes: { program, on, len } | null } (len: the spikes' note length in ms).
+    // spikes: { program, on, len, progs, ons } | null } (len: the spikes' note length in ms; progs and ons: the instrument and the
+    // switch of each track, the clusters of the units; program and on are the first track's).
     readSound() {
       const cfg = Sonify.debug.cfg;
       return {
-        rolls: (VISOND.rolls || []).map((r, l) => ({ key: r.key, program: cfg.rollProg[l], on: !!cfg.rollOn[l] })),
+        rolls: (VISOND.rolls || []).map((r, l) => ({ key: r.key, program: cfg.rollProg[l], on: !!cfg.rollOn[l], volume: cfg.rollVol ? cfg.rollVol[l] : null })),
         events: (VISOND.events || []).filter((e) => !e.grows).map((e) => ({ key: e.key, note: cfg[`ev_${e.key}_note`], on: !!cfg[`ev_${e.key}_on`] })),
-        spikes: VISOND.raster !== false ? { program: cfg.prog[0], on: !!cfg.on[0], len: cfg.len } : null,
+        spikes: VISOND.raster !== false ? { program: cfg.prog[0], on: !!cfg.on[0], len: cfg.len, progs: cfg.prog.slice(), ons: cfg.on.map(Boolean) } : null,
       };
     },
     // What lives only in this viewer and is to survive a build: the marks (times, in recording seconds), whether the Marks lane is
@@ -252,9 +280,13 @@ const DropShim = (() => {
       const lanes = heads.find((b) => b.textContent === "Lanes");
       if (lanes) lanes.textContent = "Pulse interval lanes";
     }
-    // a change in Sound settings: the page reads it back into the column at once (drop_page.js loadView sets onSound)
+    // Sound settings open when the page opens, as on the other pages (Matt, 2026-12-03), closed in a narrow window: here the window is
+    // the whole page, and the viewer is only the part of it beside the column, which the viewer alone would take for a narrow window
     const panel = document.getElementById("vsound");
-    if (panel) panel.addEventListener("change", () => setTimeout(() => { try { if (typeof live.onSound === "function") live.onSound(); } catch (e) { /* (the page went on) */ } }, 0));
+    if (panel && compactView() && window.parent !== window && window.parent.innerWidth >= COMPACT_PX) panel.style.display = "block";
+    // a change in Sound settings or the Clusters menu: the page reads it back at once (drop_page.js loadView sets onSound)
+    for (const el of [panel, document.getElementById("vareas")])
+      if (el) el.addEventListener("change", () => setTimeout(() => { try { if (typeof live.onSound === "function") live.onSound(); } catch (e) { /* (the page went on) */ } }, 0));
     live.ready = true;
   }
   const poll = setInterval(() => {

@@ -11,10 +11,17 @@
 //           axis made pitch. One rate range, shared by every pulse lane, so that one pitch is one rate in every lane.
 //           Matt's rule (DECISIONS.md 2026-12-09: "each fish would get their own track"; confirmed the same day, when
 //           the fish page, builders/sawtell.py, was changed to it).
-//   spikes  one note for every spike, one row for every unit, units in the order of their numbers (the Niell page's
-//           "follow unit number"), neighbors in that order sharing notes. No analysis of the spikes is made.
+//   spikes  one note for every spike, one row for every unit. The units are sorted by similarity (correlation, cosine distance
+//           or earth mover's: Matt, 2026-12-18, "options to sort by all 3, default to correlation") and cut into clusters, each a
+//           track (the 4131/3 page's way: Matt, 2026-12-17, "Clusters should be separate tracks", "as the 4131/3"), or kept in the
+//           order of their numbers (the Niell page's "follow unit number"), neighbors in that order sharing notes. Each cluster
+//           has its own volume, octave and number of notes, as each area of the psilocybin page (Matt, 2026-12-18). Of the units
+//           sharing a note, all can play, or only the most typical one, the others not drawn (Matt, 2026-12-18: "1. most typical",
+//           "do not draw silent units"). A unit whose 95th percentile firing rate is 0 is left out (the area page's rule: Matt,
+//           2026-12-17, "if a unit's 95th percentile == 0, exclude"), and a "max mean firing rate" leaves out the units above it
+//           (the area page's menu).
 // A lane never filters, smooths or averages the events it is given. What is computed (the gaps, the rows, the cut
-// into note groups) is said in the page's Help.
+// into note groups, the units' similarity) is said in the page's Help.
 //
 // buildSession() turns the lanes into the five files the viewer fetches (player.json, meta.json, ticks.u32, rows.u16,
 // orderings.json), in memory, in the form ViSoND/webview.py writes them (export_rolls for lanes alone, export for a
@@ -31,9 +38,25 @@ const DropBuild = (() => {
     rows: 24,                     // the fish page's rows (Matt, 2026-09-18: "default value 24")
     drum: { note: 39, noteMs: 100, velocity: 100 },       // Hand Clap (Matt, 2026-12-09); 100 ms and loudness 100: the blink lane's
     pulse: { program: 117, noteMs: 10, velocity: 100, low: 36 },   // Melodic Tom (Matt, 2026-12-09); 10 ms: the sniff lane's; C2: the sniff lane's lowest note
-    spikes: { program: 0, noteMs: 10, velocity: 100 },    // the page's own opening instrument; 10 ms and loudness 100: the Niell page's
+    // the page's own opening instrument; 10 ms and loudness 100: the Niell page's. Sorted by the correlation of the units (Matt,
+    // 2026-12-18: "default to correlation") into 3 clusters, as the 4131/3 page opens (Matt, 2026-12-17: "as the 4131/3"; its
+    // notebook's "max tracks" menu runs 1 to 12 and opens on 3); no max rate; every unit of a note plays it (oneUnit false).
+    spikes: { program: 0, noteMs: 10, velocity: 100, sortBy: "correlation", clusters: 3, maxRate: 0, oneUnit: false },
     notes: 15,                    // notes the units are shared among when the page opens (the other pages' default)
   };
+  const SORTS = ["correlation", "cosine", "emd", "number"];   // how the units are ordered: three distances, or their numbers
+  // Each cluster's notes and octave, as the area page's (webview.py AREA_MAX_NOTES and AREA_DEFAULT_OCTAVE; Matt, 2026-12-13:
+  // "I want the options to go up to 36")
+  const MAX_CLUSTER_NOTES = 36, DEFAULT_OCTAVE = 3;
+  const MAX_CLUSTERS = 12;        // the 4131/3 notebook's "max tracks" menu: 1 to 12
+  // The "Max mean firing rate (spikes/s)" menu of the area page (visond_player.js MAX_RATES; 0 is "none")
+  const MAX_RATES = [50, 40, 30, 20, 15, 10, 5, 2, 1];
+  const SIM_BIN_S = 0.1;          // the bin of the units' similarity: webview.py SIMILARITY_BIN_S, the Kilosort builder's own
+  // The most the page does for a sort by similarity, in pairs of units firing in the same 0.1 s bin, and the most units: over either
+  // the units stay in the order of their numbers and the lane says so. The page builds in this tab while a person waits, and keeps
+  // n x n numbers for n units.
+  const SIM_WORK_LIMIT = 5e9;
+  const SIM_MAX_UNITS = 4000;
 
   class DropError extends Error {}   // a problem with what the person gave: its message is for them, in plain words
 
@@ -454,22 +477,28 @@ const DropBuild = (() => {
     for (let r = 0; r < n; r++) g[r] = Math.floor((n - 1 - r) * k / n);
     return g;
   }
-  // player.json's groups, made when the page asks (n units give n arrays of n numbers: too many to hold for a big session)
-  function lazyGroups(n) {
-    const cache = new Map(), keys = () => Array.from({ length: n }, (_, i) => String(i + 1));
-    const ok = (key) => typeof key === "string" && /^[0-9]+$/.test(key) && +key >= 1 && +key <= n;
+  // player.json's groups, made when the page asks (n units give n arrays of n numbers: too many to hold for a big session): an object
+  // with the keys "1" to rowsN, whose value for k is make(k)
+  function lazyKeyed(rowsN, make) {
+    const cache = new Map(), keys = () => Array.from({ length: rowsN }, (_, i) => String(i + 1));
+    const ok = (key) => typeof key === "string" && /^[0-9]+$/.test(key) && +key >= 1 && +key <= rowsN;
     return new Proxy({}, {
       get(_, key) {
         if (!ok(key)) return undefined;
         const k = +key;
         let g = cache.get(k);
-        if (!g) { g = groupOfRows(n, k); cache.set(k, g); if (cache.size > 6) cache.delete(cache.keys().next().value); }
+        if (!g) { g = make(k); cache.set(k, g); if (cache.size > 6) cache.delete(cache.keys().next().value); }
         return g;
       },
       has: (_, key) => ok(key),
       ownKeys: () => keys(),
       getOwnPropertyDescriptor: (_, key) => (ok(key) ? { value: undefined, enumerable: true, configurable: true } : undefined),
     });
+  }
+  // Notes for units in the order of their numbers (equal runs). `at`: when the max mean firing rate leaves units out after the notes
+  // are cut, the place of each row among all n units; there are keys for the rows, and a unit's note does not change.
+  function lazyGroups(n, at = null) {
+    return lazyKeyed(at ? at.length : n, (k) => { const g = groupOfRows(n, k); return at ? at.map((p) => g[p]) : g; });
   }
   // numpy.percentile with its default (linear) method, on an ascending array
   function percentile(sorted, q) {
@@ -493,6 +522,434 @@ const DropBuild = (() => {
       p05[u] = percentile(row, 5); p95[u] = percentile(row, 95);
     }
     return { p05, p95, bins: nBins };
+  }
+
+  // ------------------------------------------------------------ units: similarity, order and clusters
+  // ViSoND's way of ordering units and cutting them into tracks, worked out here from the spikes: builders/_shared.py binned_counts,
+  // cosine_distance, corr_distance (without its smoothing), emd_distance, mds_coordinates and cluster_rows (method kmeans_mds), and
+  // webview.py similarity_axis, which the 4131/3 page and every Kilosort page use with the cosine distance (Matt, 2026-09-06: "C is
+  // the best ordering" and "keep it k means on that space, give a dropdown that hard caps the number of groups/ tracks"). This page
+  // offers all three distances and opens on the correlation (Matt, 2026-12-18). tools/test_drop_build.js compares every number
+  // with ViSoND's Python.
+
+  // The bin of every counted spike, as builders/_shared.py binned_counts cuts the time: bins of about binS seconds from the first counted
+  // spike to the last, numpy's linspace(first, last, bins + 1) as their edges, a spike in the bin whose left edge is at or below it
+  // (the last bin takes the last spike too). unitOf[i] is spike i's row (-1: not counted); spikes i0 on are looked at.
+  // Returns { a, z (the first and last counted spikes), nb, bin (the bin of spike a + j at j) }.
+  function pairBins(times, i0, unitOf, binS = SIM_BIN_S) {
+    let a = i0, z = times.length - 1;
+    while (a <= z && unitOf[a] < 0) a++;
+    while (z >= a && unitOf[z] < 0) z--;
+    if (a > z) return { a, z, nb: 0, bin: new Int32Array(0) };
+    const t0 = times[a], t1 = times[z], duration = Math.max(1e-9, t1 - t0);
+    const nb = Math.max(1, Math.ceil(duration / Math.max(1e-6, binS))), step = duration / nb;
+    const edge = (i) => (i < nb ? i * step + t0 : t1);
+    const bin = new Int32Array(z - a + 1);
+    for (let i = a; i <= z; i++) {
+      const t = times[i];
+      let b = Math.floor((t - t0) / step);
+      if (b >= nb) b = nb - 1; else if (b < 0) b = 0;
+      while (b > 0 && t < edge(b)) b--;
+      while (b < nb - 1 && t >= edge(b + 1)) b++;
+      bin[i - a] = b;
+    }
+    return { a, z, nb, bin, step };
+  }
+  // fn(units, count, k, b) for every bin b that has counted spikes (the spikes are in time order, so their bins never fall): the k
+  // units that fire in it, units[0 .. k-1], and each one's count, count[unit]
+  function eachBin(bins, unitOf, n, fn) {
+    const { a, z, bin } = bins, count = new Float64Array(n), units = new Int32Array(n);
+    let k = 0, cur = -1;
+    const flush = () => { if (k) fn(units, count, k, cur); for (let j = 0; j < k; j++) count[units[j]] = 0; k = 0; };
+    for (let i = a; i <= z; i++) {
+      const u = unitOf[i];
+      if (u < 0) continue;
+      const b = bin[i - a];
+      if (b !== cur) { flush(); cur = b; }
+      if (count[u]++ === 0) units[k++] = u;
+    }
+    flush();
+  }
+  // the work of the distances: for every bin, the pairs of the units that fire in it (and each with itself)
+  function simWork(bins, unitOf, n) {
+    let w = 0;
+    eachBin(bins, unitOf, n, (units, count, k) => { w += (k * (k + 1)) / 2; });
+    return w;
+  }
+  // The dot products of every two units' count vectors, added up bin by bin over the units that fire in each, which gives the same
+  // whole numbers as the full count matrix and takes far less work where units are quiet most of the time (G[i][j] + G[j][i] for
+  // i != j; G[i][i] is unit i's sum of squares), and each unit's spike count (tot)
+  function gram(bins, unitOf, n) {
+    const G = new Float64Array(n * n), tot = new Float64Array(n);
+    eachBin(bins, unitOf, n, (units, count, k) => {
+      for (let p = 0; p < k; p++) { const u = units[p], cu = count[u], o = u * n; tot[u] += cu; for (let q = p; q < k; q++) G[o + units[q]] += cu * count[units[q]]; }
+    });
+    return { G, tot };
+  }
+  // builders/_shared.py cosine_distance: 1 minus the dot product of two units' count vectors, each divided by its length (a unit with no
+  // counts has length 1), the diagonal 0. A Float64Array, n x n, exactly symmetric. Dividing each unit's counts by their length is
+  // what normalizes the units' firing rates: a busy unit and a quiet one that fire alike are close.
+  function cosineDistance(bins, unitOf, n) {
+    const { G } = gram(bins, unitOf, n);
+    const D = new Float64Array(n * n), norm = new Float64Array(n);
+    for (let i = 0; i < n; i++) norm[i] = G[i * n + i] > 0 ? Math.sqrt(G[i * n + i]) : 1;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      let c = (G[i * n + j] + G[j * n + i]) / (norm[i] * norm[j]);
+      if (c > 1) c = 1; else if (c < -1) c = -1;
+      D[i * n + j] = D[j * n + i] = 1 - c;
+    }
+    return D;
+  }
+  // builders/_shared.py corr_distance without its smoothing: 1 minus the Pearson correlation of two units' counts (the cosine after
+  // each unit's own mean is subtracted, so that two units that fire at random are not alike for being busy). A unit with the same
+  // count in every bin correlates with none.
+  function corrDistance(bins, unitOf, n) {
+    const { G, tot } = gram(bins, unitOf, n), B = bins.nb;
+    const D = new Float64Array(n * n), sd = new Float64Array(n);
+    for (let i = 0; i < n; i++) sd[i] = Math.sqrt(Math.max(0, G[i * n + i] - (tot[i] * tot[i]) / B));
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      let r = sd[i] > 0 && sd[j] > 0 ? (G[i * n + j] + G[j * n + i] - (tot[i] * tot[j]) / B) / (sd[i] * sd[j]) : 0;
+      if (r > 1) r = 1; else if (r < -1) r = -1;
+      D[i * n + j] = D[j * n + i] = 1 - r;
+    }
+    return D;
+  }
+  // builders/_shared.py emd_distance: the earth mover's distance (Wasserstein-1) between every two units' spikes over time, each
+  // unit's counts divided by their total: the bin width times the sum over bins of the difference of their running totals. Worked
+  // out from the bins each unit fires in (between them both running totals stay as they are).
+  function emdDistance(bins, unitOf, n) {
+    const B = bins.nb, tot = new Float64Array(n), used = new Int32Array(n);
+    eachBin(bins, unitOf, n, (units, count, k) => { for (let p = 0; p < k; p++) { tot[units[p]] += count[units[p]]; used[units[p]]++; } });
+    const start = new Int32Array(n + 1);
+    for (let i = 0; i < n; i++) start[i + 1] = start[i] + used[i];
+    const at = new Int32Array(start[n]), F = new Float64Array(start[n]), fill = start.slice(0, n), run = new Float64Array(n);
+    eachBin(bins, unitOf, n, (units, count, k, b) => {
+      for (let p = 0; p < k; p++) { const u = units[p]; run[u] += count[u]; at[fill[u]] = b; F[fill[u]++] = run[u] / tot[u]; }
+    });
+    const D = new Float64Array(n * n), w = bins.step;
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      let a = start[i], c = start[j], fi = 0, fj = 0, pos = 0, s = 0;
+      const ae = start[i + 1], ce = start[j + 1];
+      while (a < ae || c < ce) {
+        const bi = a < ae ? at[a] : B, bj = c < ce ? at[c] : B, next = bi < bj ? bi : bj;
+        s += Math.abs(fi - fj) * (next - pos);
+        pos = next;
+        if (bi === next) fi = F[a++];
+        if (bj === next) fj = F[c++];
+      }
+      s += Math.abs(fi - fj) * (B - pos);
+      D[i * n + j] = D[j * n + i] = w * s;
+    }
+    return D;
+  }
+  // the work of the earth mover's distances: every two units' bins are walked side by side
+  function emdWork(bins, unitOf, n) {
+    let w = 0;
+    eachBin(bins, unitOf, n, (units, count, k) => { w += k; });
+    return w * (n - 1);
+  }
+  const DISTANCES = { correlation: corrDistance, cosine: cosineDistance, emd: emdDistance };
+  // The most typical unit of the units sharing a note: the one whose summed distance to the others of the note is smallest; a tie
+  // goes to the lowest unit number (members: places in D, which holds the units in order of their numbers)
+  function medoid(D, n, members) {
+    let best = -1, bd = Infinity;
+    for (const i of members) {
+      let s = 0; const o = i * n;
+      for (const j of members) s += D[o + j];
+      if (s < bd || (s === bd && i < best)) { best = i; bd = s; }
+    }
+    return best;
+  }
+  // The largest eigenvalue and its unit eigenvector of a symmetric tridiagonal matrix (diagonal d[0..m-1], off-diagonal e[0..m-2]):
+  // bisection on Sturm's count of the eigenvalues below x, then inverse iteration with the shift a hair above the eigenvalue
+  // (so that T - shift is negative definite and its elimination needs no pivoting).
+  function tridiagTop(d, e, m) {
+    if (m === 1) return { value: d[0], vector: Float64Array.of(1) };
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < m; i++) {
+      const r = (i > 0 ? Math.abs(e[i - 1]) : 0) + (i < m - 1 ? Math.abs(e[i]) : 0);
+      if (d[i] - r < lo) lo = d[i] - r;
+      if (d[i] + r > hi) hi = d[i] + r;
+    }
+    const scale = Math.max(Math.abs(lo), Math.abs(hi), 1e-300), tiny = 1e-300 * scale + 1e-300;
+    const below = (x) => {          // how many eigenvalues are below x: the negative pivots of T - xI
+      let c = 0, q = d[0] - x;
+      if (q < 0) c++;
+      for (let i = 1; i < m; i++) {
+        if (q === 0) q = tiny;
+        q = d[i] - x - (e[i - 1] * e[i - 1]) / q;
+        if (q < 0) c++;
+      }
+      return c;
+    };
+    for (let it = 0; it < 200 && hi - lo > 2 * Number.EPSILON * Math.max(Math.abs(lo), Math.abs(hi)); it++) {
+      const mid = 0.5 * (lo + hi);
+      if (below(mid) >= m) hi = mid; else lo = mid;       // every eigenvalue below mid: the largest is below it
+    }
+    const lam = 0.5 * (lo + hi), sigma = lam + 1e-11 * scale;
+    let z = new Float64Array(m).fill(1);
+    const p = new Float64Array(m), w = new Float64Array(m), x = new Float64Array(m);
+    for (let rep = 0; rep < 3; rep++) {
+      p[0] = d[0] - sigma; w[0] = z[0];
+      for (let i = 1; i < m; i++) { const f = e[i - 1] / p[i - 1]; p[i] = d[i] - sigma - f * e[i - 1]; w[i] = z[i] - f * w[i - 1]; }
+      x[m - 1] = w[m - 1] / p[m - 1];
+      for (let i = m - 2; i >= 0; i--) x[i] = (w[i] - e[i] * x[i + 1]) / p[i];
+      let nrm = 0; for (let i = 0; i < m; i++) nrm += x[i] * x[i];
+      nrm = Math.sqrt(nrm);
+      for (let i = 0; i < m; i++) z[i] = x[i] / nrm;
+    }
+    return { value: lam, vector: z };
+  }
+  // The largest eigenvalue and its unit eigenvector of a symmetric n x n matrix held row by row (numpy.linalg.eigh's largest): Lanczos with
+  // full reorthogonalization from a fixed start without the all-ones direction (the null direction of a double-centered matrix),
+  // until the Ritz pair's residual is 1e-13 of the eigenvalue or the whole space has been used (n <= 400: then it is exact).
+  function topEigenpair(A, n) {
+    const kmax = Math.min(n, 400), V = [], alpha = [], beta = [];
+    const v0 = new Float64Array(n);
+    let seed = 1234567, s = 0;
+    for (let i = 0; i < n; i++) { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; v0[i] = seed / 4294967296 - 0.5; s += v0[i]; }
+    s /= n;
+    let nr = 0; for (let i = 0; i < n; i++) { v0[i] -= s; nr += v0[i] * v0[i]; }
+    nr = Math.sqrt(nr);
+    for (let i = 0; i < n; i++) v0[i] /= nr;
+    V.push(v0);
+    let theta = 0, y = null, m = 0, anorm = 0;
+    for (let j = 0; j < kmax; j++) {
+      const w = new Float64Array(n), vj = V[j];
+      for (let i = 0; i < n; i++) { let t = 0; const o = i * n; for (let q = 0; q < n; q++) t += A[o + q] * vj[q]; w[i] = t; }
+      let a = 0; for (let i = 0; i < n; i++) a += w[i] * vj[i];
+      alpha.push(a);
+      for (let pass = 0; pass < 2; pass++) for (let q = 0; q <= j; q++) {
+        const Vq = V[q]; let c = 0;
+        for (let i = 0; i < n; i++) c += w[i] * Vq[i];
+        for (let i = 0; i < n; i++) w[i] -= c * Vq[i];
+      }
+      let b = 0; for (let i = 0; i < n; i++) b += w[i] * w[i];
+      b = Math.sqrt(b);
+      beta.push(b);
+      m = j + 1;
+      anorm = Math.max(anorm, Math.abs(a), b);
+      const done = j === kmax - 1 || b <= 1e-13 * anorm;
+      if (done || m % 6 === 0) {
+        const t = tridiagTop(alpha, beta, m);
+        theta = t.value; y = t.vector;
+        if (done || Math.abs(b * y[m - 1]) <= 1e-13 * Math.max(Math.abs(theta), 1e-300)) break;
+      }
+      for (let i = 0; i < n; i++) w[i] /= b;
+      V.push(w);
+    }
+    const x = new Float64Array(n);
+    for (let q = 0; q < m; q++) { const Vq = V[q], c = y[q]; for (let i = 0; i < n; i++) x[i] += c * Vq[i]; }
+    let nx = 0; for (let i = 0; i < n; i++) nx += x[i] * x[i];
+    nx = Math.sqrt(nx);
+    for (let i = 0; i < n; i++) x[i] /= nx;
+    return { value: theta, vector: x };
+  }
+  // builders/_shared.py mds_coordinates(D, 1): classical multidimensional scaling to one dimension: the squared distances are
+  // double-centered, B = -J D^2 J / 2, and the coordinate is the eigenvector of B's largest eigenvalue times the square root of
+  // that eigenvalue (zero if it is not above 0). Two units or fewer: zeros.
+  function mdsAxis(D, n) {
+    if (n <= 2) return new Float64Array(n);
+    const B = new Float64Array(n * n), rm = new Float64Array(n);
+    let gm = 0;
+    for (let i = 0; i < n; i++) {
+      let s = 0;
+      for (let j = 0; j < n; j++) { const d = D[i * n + j], d2 = d * d; B[i * n + j] = d2; s += d2; }
+      rm[i] = s / n; gm += s;
+    }
+    gm /= n * n;
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) B[i * n + j] = -0.5 * (B[i * n + j] - rm[i] - rm[j] + gm);
+    const e = topEigenpair(B, n), sq = Math.sqrt(Math.max(e.value, 0));
+    return Float64Array.from(e.vector, (v) => v * sq);
+  }
+  // webview.py similarity_axis: each unit's place on the 1-D similarity axis. The axis has no direction of its own, so it is turned to
+  // rise with the units' order: here the lowest unit number is on top, with the highest note, so it is turned to rise as the unit
+  // number falls (the unit of rank r among n has the order n - 1 - r). Returns a Float64Array by rank.
+  // { D, place }: the distance (metric: correlation, cosine or emd) and each unit's place on its axis
+  function similarityOf(times, i0, unitOf, n, metric, binS = SIM_BIN_S) {
+    const D = DISTANCES[metric](pairBins(times, i0, unitOf, binS), unitOf, n), place = mdsAxis(D, n);
+    let mean = 0; for (let r = 0; r < n; r++) mean += place[r];
+    mean /= n;
+    let dot = 0; for (let r = 0; r < n; r++) dot += (place[r] - mean) * ((n - 1 - r) - (n - 1) / 2);
+    if (dot < 0) for (let r = 0; r < n; r++) place[r] = -place[r];
+    return { D, place };
+  }
+  const similarityPlace = (times, i0, unitOf, n, binS = SIM_BIN_S, metric = "cosine") => similarityOf(times, i0, unitOf, n, metric, binS).place;
+  // The best cut of numbers into k groups of neighbors by the K-means error (the sum of squared distances to the group's mean), worked
+  // out exactly by dynamic programming: scikit-learn's K-means (builders/_shared.py cluster_rows), from ten random starts, can stop at
+  // a worse cut. Equal numbers stay together. Returns { labels (an Int32Array: 0 for the group of the smallest numbers, rising with
+  // the numbers), k (the groups made: at most the number of different values) }.
+  function kmeans1d(values, k) {
+    const n = values.length;
+    const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => values[a] - values[b] || a - b);
+    const x = [], w = [], at = new Int32Array(n);
+    for (const i of order) {
+      const v = values[i];
+      if (x.length && v === x[x.length - 1]) w[w.length - 1]++; else { x.push(v); w.push(1); }
+      at[i] = x.length - 1;
+    }
+    const m = x.length, K = Math.max(1, Math.min(Math.floor(k), m));
+    const mean = x.reduce((s, v, i) => s + v * w[i], 0) / n;
+    const W = new Float64Array(m + 1), S = new Float64Array(m + 1), Q = new Float64Array(m + 1);
+    for (let i = 0; i < m; i++) { const c = x[i] - mean; W[i + 1] = W[i] + w[i]; S[i + 1] = S[i] + w[i] * c; Q[i + 1] = Q[i] + w[i] * c * c; }
+    const cost = (i, j) => { const ww = W[j] - W[i], s = S[j] - S[i]; return Q[j] - Q[i] - (s * s) / ww; };      // distinct values i to j - 1 in one group
+    let prev = new Float64Array(m + 1).fill(Infinity), cur = new Float64Array(m + 1);
+    for (let j = 1; j <= m; j++) prev[j] = cost(0, j);
+    const starts = [null, null];                          // starts[c][j]: where the last of c groups holding the first j values begins
+    for (let c = 2; c <= K; c++) {
+      cur.fill(Infinity);
+      const from = new Int32Array(m + 1);
+      const solve = (jl, jr, ol, or) => {                  // the best start for every j in jl..jr lies in ol..or and never falls as j rises
+        if (jl > jr) return;
+        const jm = (jl + jr) >> 1, hi = Math.min(or, jm - 1);
+        let best = Infinity, bi = ol;
+        for (let i = ol; i <= hi; i++) { const v = prev[i] + cost(i, jm); if (v < best) { best = v; bi = i; } }
+        cur[jm] = best; from[jm] = bi;
+        solve(jl, jm - 1, ol, bi); solve(jm + 1, jr, bi, or);
+      };
+      solve(c, m, c - 1, m - 1);
+      starts.push(from);
+      [prev, cur] = [cur, prev];
+    }
+    const group = new Int32Array(m);
+    let j = m;
+    for (let c = K; c >= 1; c--) {
+      const s = c === 1 ? 0 : starts[c][j];
+      for (let p = s; p < j; p++) group[p] = c - 1;
+      j = s;
+    }
+    const labels = new Int32Array(n);
+    for (let i = 0; i < n; i++) labels[i] = group[at[i]];
+    return { labels, k: K };
+  }
+
+  // ------------------------------------------------------------ a spikes lane: the units shown, their order, clusters and notes
+  const simCache = new WeakMap();      // by the lane's times: the distances worked out, a Map of { D, place }
+  // lane: a spikes lane with times, unitIds, unitIdx, offset and i0 (its first spike at or after time 0), and its settings sortBy
+  // ("correlation", "cosine", "emd" or "number"), clusters (at most, 1 to 12), maxRate (spikes/s, 0 for none) and oneUnit (only
+  // the most typical unit of each note is drawn and heard). Returns { problem } or what buildSession needs:
+  //   the spikes of the units shown (ticks, rows, in time order), each row's unit number, mean rate, percentiles and track,
+  //   the order (the highest place on top; the lowest unit number first among equals), the clusters (tracks, the top one first)
+  //   and their sizes, each cluster's notes for 1 to 36 notes (cut among all its units that pass the 95th percentile rule, so
+  //   that a unit's note does not change when the max rate leaves units out) and, with oneUnit, the row that plays each note,
+  //   and what was left out and why.
+  function analyseSpikes(l) {
+    const off = Number(l.offset), nU = l.unitIds.length, i0 = l.i0, m = l.times.length, kept = m - i0;
+    const want = (k, d) => (l[k] === undefined || l[k] === null || l[k] === "" ? d : l[k]);
+    const sortAsked = want("sortBy", DEFAULTS.spikes.sortBy), oneUnit = !!l.oneUnit;
+    const clustersAsked = Math.max(1, Math.min(MAX_CLUSTERS, Math.floor(Number(want("clusters", DEFAULTS.spikes.clusters)))));
+    const maxRate = Number(want("maxRate", DEFAULTS.spikes.maxRate)) || 0;
+    // the spikes as samples, each with the rank of its unit among the units that have a spike left (a unit whose every spike is
+    // before time 0 has no row)
+    const used = new Uint8Array(nU);
+    for (let i = i0; i < m; i++) used[l.unitIdx[i]] = 1;
+    const rankOf = new Int32Array(nU).fill(-1), idsUsed = [];
+    let nUsed = 0;
+    for (let u = 0; u < nU; u++) if (used[u]) { rankOf[u] = nUsed++; idsUsed.push(l.unitIds[u]); }
+    const ticksAll = new Uint32Array(kept), rankAll = new Uint16Array(kept);
+    for (let i = 0; i < kept; i++) { ticksAll[i] = Math.round((l.times[i0 + i] + off) * FS); rankAll[i] = rankOf[l.unitIdx[i0 + i]]; }
+    // the span the spike file covers, in the session: from its own time 0 (or its first spike, if that is earlier), moved by its offset,
+    // and never before the session's 0, to its last spike's sample. The percentiles and the mean rates are counted over it, not over
+    // the session, which a video, a lane or the file's own offset can make longer (webview.py divides by the session's end, which there
+    // is the recording's)
+    const t0 = Math.round(Math.max(0, off + Math.min(0, l.times[0])) * FS), tSpikes = (ticksAll[kept - 1] + 1 - t0) / FS;
+    const pct = unitRatePercentiles(ticksAll, rankAll, nUsed, tSpikes, FS, t0);
+    const r0 = new Float64Array(nUsed);
+    for (let i = 0; i < kept; i++) r0[rankAll[i]]++;
+    for (let r = 0; r < nUsed; r++) r0[r] /= tSpikes;
+
+    // a unit whose 95th percentile rate is 0 is left out of the picture and the sound (Matt, 2026-12-17: "if a unit's 95th percentile
+    // == 0, exclude"; the area page's rule, 2026-12-13). A unit whose two percentiles are equal and above 0 stays: the viewer's
+    // unitScale puts a rate above them at the top color.
+    const A = [], leftOut = [];
+    for (let r = 0; r < nUsed; r++) (pct.p95[r] > 0 ? A : leftOut).push(r);
+    if (!A.length)
+      return { problem: `Every one of the ${nUsed.toLocaleString("en-US")} units fires in fewer than 1 second in 20 (its 95th percentile rate in 1 s bins is 0), and a unit like that is left out of the picture and the sound, so there is nothing to show. Is the time unit right (seconds, milliseconds or samples)?` };
+    const nA = A.length, aOfRank = new Int32Array(nUsed).fill(-1);
+    A.forEach((r, a) => { aOfRank[r] = a; });
+
+    // the distances between the units (the ranks of A, the lowest unit number first) and their places on the axis: for a sort by
+    // similarity, and, to find the most typical unit when the units are in number order, by the correlation
+    let place = null, D = null, sortUsed = "number", tooBig = null;
+    const metric = sortAsked === "number" ? DEFAULTS.spikes.sortBy : sortAsked;
+    if ((sortAsked !== "number" || oneUnit) && nA >= 2) {
+      const unitOf = new Int32Array(m).fill(-1);
+      for (let i = 0; i < kept; i++) unitOf[i0 + i] = aOfRank[rankAll[i]];
+      // (simWorkLimit on a lane: the test's way to make a small file too big)
+      const bins = pairBins(l.times, i0, unitOf), limit = Number(l.simWorkLimit) > 0 ? Number(l.simWorkLimit) : SIM_WORK_LIMIT;
+      const tooMany = nA > SIM_MAX_UNITS, work = tooMany ? 0 : metric === "emd" ? emdWork(bins, unitOf, nA) : simWork(bins, unitOf, nA);
+      if (tooMany || work > limit) tooBig = { work, limit, units: nA, maxUnits: SIM_MAX_UNITS, tooMany, bins: bins.nb };
+      else {
+        let h = 2166136261;
+        for (const r of A) h = Math.imul(h ^ r, 16777619);
+        const key = `${metric}|${i0}|${nA}|${h >>> 0}|${SIM_BIN_S}`;
+        let done = simCache.get(l.times);
+        if (!done) simCache.set(l.times, (done = new Map()));
+        let c = done.get(key);
+        if (!c) { c = similarityOf(l.times, i0, unitOf, nA, metric); done.set(key, c); if (done.size > 3) done.delete(done.keys().next().value); }
+        D = c.D;
+        if (sortAsked !== "number") { place = c.place; sortUsed = metric; }
+      }
+    }
+    if (!place) { place = new Float64Array(nA); for (let a = 0; a < nA; a++) place[a] = nA - 1 - a; }       // by number: the lowest number highest
+
+    // rows from the top: the highest place first; among units at one place the lowest unit number first
+    const topOrder = Array.from({ length: nA }, (_, a) => a).sort((x, y) => place[y] - place[x] || x - y);
+    // clusters: K-means on the axis, at most `clustersAsked`; each a band of rows and a track, the top band the first
+    let K = 1, trackOfA = new Int32Array(nA);
+    if (sortUsed !== "number") { const km = kmeans1d(place, clustersAsked); K = km.k; trackOfA = Int32Array.from(km.labels, (t) => K - 1 - t); }
+
+    // the max mean firing rate: units above it leave the picture and the sound; the notes and clusters of the rest do not change
+    let keepRows = [];
+    for (let row = 0; row < nA; row++) if (!maxRate || r0[A[topOrder[row]]] <= maxRate) keepRows.push(row);
+    let overRate = nA - keepRows.length, rateIgnored = false;
+    if (!keepRows.length) { keepRows = Array.from({ length: nA }, (_, i) => i); overRate = 0; rateIgnored = true; }
+    const n = keepRows.length, finalRowOfRank = new Int32Array(nUsed).fill(-1);
+    keepRows.forEach((row, fr) => { finalRowOfRank[A[topOrder[row]]] = fr; });
+    let nSp = 0;
+    for (let i = 0; i < kept; i++) if (finalRowOfRank[rankAll[i]] >= 0) nSp++;
+    const ticks = new Uint32Array(nSp), rows = new Uint16Array(nSp);
+    for (let i = 0, k = 0; i < kept; i++) { const fr = finalRowOfRank[rankAll[i]]; if (fr >= 0) { ticks[k] = ticksAll[i]; rows[k] = fr; k++; } }
+
+    const rankOfRow = keepRows.map((row) => A[topOrder[row]]), aOfRow = keepRows.map((row) => topOrder[row]);
+    const label = aOfRow.map((a) => trackOfA[a]), sizes = new Array(K).fill(0);
+    for (const t of label) sizes[t]++;
+
+    // each cluster's notes for every number of notes it can be given: all its units (those the max rate leaves out too, so that the
+    // others keep their notes) are cut by K-means on the axis, or, in number order, into runs; notes[t][k - 1] is the note (0 the
+    // lowest) of each of the cluster's rows shown, from the top. With one unit a note, picks[t][k - 1] lists the rows (counted from
+    // the cluster's top) of the most typical shown unit of each note.
+    const inTrack = Array.from({ length: K }, () => []), shownA = new Uint8Array(nA);
+    for (const a of topOrder) inTrack[trackOfA[a]].push(a);
+    for (const a of aOfRow) shownA[a] = 1;
+    const notes = [], picks = oneUnit && D ? [] : null;
+    for (const all of inTrack) {
+      const places = sortUsed === "number" ? null : all.map((a) => place[a]), at = [];
+      all.forEach((a, p) => { if (shownA[a]) at.push(p); });
+      const byK = [], pickByK = [];
+      for (let k = 1; k <= MAX_CLUSTER_NOTES; k++) {
+        const g = places ? kmeans1d(places, k).labels : groupOfRows(all.length, Math.min(k, all.length));
+        byK.push(at.map((p) => g[p]));
+        if (!picks) continue;
+        const sharing = new Map();
+        for (const p of at) { if (!sharing.has(g[p])) sharing.set(g[p], []); sharing.get(g[p]).push(all[p]); }
+        const chosen = new Set(Array.from(sharing.values(), (members) => medoid(D, nA, members)));
+        const rowsOfChosen = [];
+        at.forEach((p, j) => { if (chosen.has(all[p])) rowsOfChosen.push(j); });
+        pickByK.push(rowsOfChosen);
+      }
+      notes.push(byK);
+      if (picks) picks.push(pickByK);
+    }
+    return {
+      sortAsked, sortUsed, tooBig, K, clustersAsked, sizes, maxRate, rateIgnored, overRate, oneUnit, notes, picks,
+      nUsed, nA, nLeft: leftOut.length, leftOut: leftOut.map((r) => idsUsed[r]),
+      n, nSpikes: nSp, ticks, rows, label, pctBins: pct.bins,
+      unitNumber: rankOfRow.map((r) => idsUsed[r]), r0: rankOfRow.map((r) => r0[r]),
+      p05: rankOfRow.map((r) => pct.p05[r]), p95: rankOfRow.map((r) => pct.p95[r]),
+      place: aOfRow.map((a) => place[a]),
+      unitIdsKept: A.map((r) => idsUsed[r]),
+    };
   }
 
   // ------------------------------------------------------------ the session
@@ -540,6 +997,12 @@ const DropBuild = (() => {
     if (!(Number(l.noteMs) >= 1 && Number(l.noteMs) <= 5000)) return "The note length has to be between 1 and 5000 ms.";
     if (!inRange(l.velocity, 1, 127)) return "The loudness has to be a whole number from 1 to 127.";
     if (l.type === "pulse" && !inRange(l.low, 0, 127)) return "The lowest note has to be a whole number from 0 to 127 (MIDI note numbers).";
+    if (l.type === "spikes") {
+      const has = (k) => l[k] !== undefined && l[k] !== null && l[k] !== "";
+      if (has("sortBy") && !SORTS.includes(l.sortBy)) return "The units are sorted by correlation, cosine distance or earth mover's distance, or by their numbers.";
+      if (has("clusters") && !inRange(Number(l.clusters), 1, MAX_CLUSTERS)) return `The most clusters has to be a whole number from 1 to ${MAX_CLUSTERS}.`;
+      if (has("maxRate") && Number(l.maxRate) !== 0 && !MAX_RATES.includes(Number(l.maxRate))) return `The max mean firing rate has to be none or one of ${MAX_RATES.join(", ")} spikes/s.`;
+    }
     if (!Number.isFinite(Number(l.offset))) return "The offset has to be a number of seconds.";
     return null;
   }
@@ -608,6 +1071,10 @@ const DropBuild = (() => {
         }
         l.i0 = i0; l.leftOut = i0;
         l.kept = n;
+        // which units are shown, in what order, in which tracks (a lane with every unit left out is refused here, like one with no spikes)
+        const an = analyseSpikes(l);
+        if (an.problem) { drop(an.problem); continue; }
+        l.an = an; l.notes = an.nSpikes; l.unitIdsKept = an.unitIdsKept;
       } else {
         const { i0, t } = laneEvents(l.times, off, l.type), n = t.length;
         if (n < 1) { drop("Every event is before time 0 with this offset: there is nothing to show."); continue; }
@@ -694,7 +1161,7 @@ const DropBuild = (() => {
       const pitch = range(rowsN).map((r) => r + l.low);        // chromatic: each row a half step up from the lowest note
       return { key: l.key, label, noun: "event", n_rows: rowsN, edges_hz: pulseInfo.edges, times_s: Array.from(l.t), rows,
                velocity: new Array(n).fill(l.velocity), dur_ms: new Array(n).fill(Number(l.noteMs)), pitch, silent: 0,
-               program: l.program, shift: l.low - 1, note_map: range(12), volume_db: 0, volume_cc: 127, pan: 0, pan_cc: 64 };
+               program: l.program, shift: l.low - 1, note_map: range(12), volume_db: 0, volume_cc: inRange(l.volume, 0, 127) ? l.volume : 127, pan: 0, pan_cc: 64 };
     });
     const events = drumLanes.map((l) => ({ key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), noun: "event",
       times_s: Array.from(l.t), drum_note: l.drumNote, note_ms: Number(l.noteMs), velocity: l.velocity }));
@@ -703,48 +1170,43 @@ const DropBuild = (() => {
     let ticks, rows, n, meta, player;
     const baseMeta = { dataset: spec.title || "browser_visond, your data", fs: FS, t_start: 0.0 };
     const palette = (k) => (T.state_palette && T.state_palette[String(k)]) || Array.from({ length: k }, () => "#4C72B0");
+    let spikesTrackOn = null;
     if (spikesLane) {
-      // a units raster: one row for every unit, the lowest unit number on top
-      const l = spikesLane, off = Number(l.offset), nU = l.unitIds.length;
-      const kept = l.times.length - l.i0;
-      ticks = new Uint32Array(kept); rows = new Uint16Array(kept);
-      let usedUnit = new Uint8Array(nU);
-      for (let i = 0; i < kept; i++) { ticks[i] = Math.round((l.times[l.i0 + i] + off) * FS); rows[i] = l.unitIdx[l.i0 + i]; usedUnit[rows[i]] = 1; }
-      // (a time sort again: adding an offset keeps the order, and rounding to a sample never reverses it)
-      n = nU;
-      const idsKept = l.unitIds.filter((_, u) => usedUnit[u]);
-      if (idsKept.length !== nU) {
-        // units whose every spike is before time 0: they have no row (renumber the rows of the units that remain)
-        const newRow = new Int32Array(nU).fill(-1); let k = 0;
-        for (let u = 0; u < nU; u++) if (usedUnit[u]) newRow[u] = k++;
-        for (let i = 0; i < kept; i++) rows[i] = newRow[rows[i]];
-        l.unitIdsKept = idsKept; n = idsKept.length;
-      } else l.unitIdsKept = l.unitIds;
-      // the span the spike file covers, in the session: from its own time 0 (or its first spike, if that is earlier), moved by its
-      // offset, and never before the session's 0, to its last spike's sample
-      const t0 = Math.round(Math.max(0, off + Math.min(0, l.times[0])) * FS), tSpikes = (ticks[kept - 1] + 1 - t0) / FS;
-      const pct = unitRatePercentiles(ticks, rows, n, tSpikes, FS, t0);
-      let degenerate = 0;
-      for (let u = 0; u < n; u++) if (!(pct.p95[u] > pct.p05[u])) degenerate++;
-      // each unit's mean rate over the time its spike file covers (the span above), the span its percentiles are counted over:
-      // not over the session, which a video, a lane or the file's own offset can make longer (webview.py divides by the
-      // session's end, which there is the recording's)
-      const r0 = new Array(n).fill(0);
-      for (let i = 0; i < kept; i++) r0[rows[i]]++;
-      for (let u = 0; u < n; u++) r0[u] = r0[u] / tSpikes;
-      // rows run from the top: row 0 is the lowest unit number
-      meta = { ...baseMeta, n_rows: n, n_spikes: kept, t_end: tEnd, rate_percentile_bin_s: 1.0, rate_percentile_bins: pct.bins,
-        rows: { cluster: l.unitIdsKept.slice(), probe: new Array(n).fill(0), shank: new Array(n).fill(0), y_um: new Array(n).fill(0.0),
-                r0, seg_start: new Array(n).fill(0), seg_end: new Array(n).fill(n),
-                ...(degenerate ? {} : { rate_p05: pct.p05, rate_p95: pct.p95 }) },
-        segments: [{ probe: 0, shank: 0, start: 0, end: n }], probe_hues: palette(1),
+      // a units raster: one row for every unit shown, from the top in the order analyseSpikes made, each cluster a band of rows and a
+      // track (the segments, the colors and the Sound settings' rows)
+      const l = spikesLane, an = l.an;
+      ticks = an.ticks; rows = an.rows; n = an.n;
+      const K = an.K, track = an.label, segments = [], segStart = new Array(n), segEnd = new Array(n);
+      for (let a = 0; a < n;) {
+        let z = a + 1;
+        while (z < n && track[z] === track[a]) z++;
+        segments.push({ probe: track[a], shank: 0, start: a, end: z });
+        for (let q = a; q < z; q++) { segStart[q] = a; segEnd[q] = z; }
+        a = z;
+      }
+      meta = { ...baseMeta, n_rows: n, n_spikes: ticks.length, t_end: tEnd, rate_percentile_bin_s: 1.0, rate_percentile_bins: an.pctBins,
+        rows: { cluster: an.unitNumber.slice(), probe: track.slice(), shank: new Array(n).fill(0), y_um: new Array(n).fill(0.0),
+                r0: an.r0, seg_start: segStart, seg_end: segEnd, rate_p05: an.p05, rate_p95: an.p95 },
+        segments, probe_hues: palette(K),
         pop_rate_1s: bincount(ticks, Math.ceil(tEnd) + 1), colormaps: T.colormaps };
+      const at = lanes.indexOf(l) + 1;
+      const names = K === 1 ? [shortLabel(l.name, `Lane ${at}`, TRACK_LABEL_MAX)]
+        : Array.from({ length: K }, (_, i) => { const sfx = ` ${i + 1}`; return shortLabel(l.name, `Lane ${at}`, TRACK_LABEL_MAX - sfx.length) + sfx; });
+      // each track opens on the lane's instrument and sound switch, unless the person's own settings for these tracks are given
+      const progs = Array.isArray(l.trackPrograms) && l.trackPrograms.length === K && l.trackPrograms.every((p) => inRange(p, 0, 127))
+        ? l.trackPrograms.slice() : new Array(K).fill(l.program);
+      spikesTrackOn = Array.isArray(l.trackOn) && l.trackOn.length === K ? l.trackOn.map(Boolean) : new Array(K).fill(l.sound !== false);
+      const bySimilarity = an.sortUsed !== "number";
       player = { format: "browser_visond-1", title: baseMeta.dataset, n_units: n, raster: true,
-        tracks: [{ id: 0, units: n, name: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`, TRACK_LABEL_MAX), program: l.program }],
-        row_track: new Array(n).fill(0), similarity_by_row: range(n).map((r) => n - 1 - r), pitch_order: "picture", pitch_by: "order",
-        groups: {}, groups_rule: "equal_runs", default_notes: Math.min(DEFAULTS.notes, n),     // (drop_shim.js makes the groups when asked: lazyGroups)
+        tracks: names.map((name, i) => ({ id: i, units: an.sizes[i], name, program: progs[i] })),
+        row_track: track.slice(), similarity_by_row: an.place.map((p) => Math.round(p * 1e6) / 1e6), pitch_order: "track",
+        pitch_by: bySimilarity ? "similarity" : "order", groups: {}, default_notes: Math.min(DEFAULTS.notes, n),
+        // each cluster is a track with a volume, an octave and a number of notes of its own, as each area of the area page: the
+        // viewer's Areas menu (visond_player.js), here named Clusters, with a volume for each (the max mean firing rate stays in
+        // the left column; a saved MIDI file keeps a channel for each cluster and lane)
+        track_pitch: { noun: "cluster", max_notes: MAX_CLUSTER_NOTES, default_notes: DEFAULTS.notes, default_octave: DEFAULT_OCTAVE,
+          volume: 127, max_rate_row: false, merge_midi: false, notes: an.notes, ...(an.picks ? { picks: an.picks } : {}) },
         note_ms: Number(l.noteMs), velocity: l.velocity };
-      l.degenerate = degenerate;
     } else {
       // lanes alone: the page draws no units; every event is a "spike" of a hidden row so that the page has a clock and a count
       const hr = hiddenRows(lanes);
@@ -766,23 +1228,39 @@ const DropBuild = (() => {
     const info = {
       lanes: lanes.map((l) => ({
         id: l.id, key: l.key, type: l.type, name: l.name, label: labelOf(l, lanes.indexOf(l)), file: l.file, offset: Number(l.offset),
-        sound: l.sound !== false, program: l.program, drumNote: l.drumNote, events: l.times.length,
-        notes: l.kept, firstWithoutGap: l.type === "pulse" ? 1 : 0, beforeZero: l.leftOut || 0, i0: l.i0,
-        units: l.type === "spikes" ? (l.unitIdsKept || l.unitIds).length : undefined, unitsWithoutPercentiles: l.degenerate || 0 })),
+        // a drum lane's drum: the one chosen in Sound settings (a drum sample has a number of 128 and up), else its note; a pulse lane's volume
+        sound: l.sound !== false, program: l.program, drumNote: l.drumPick ?? l.drumNote, drumPick: l.drumPick ?? null, volume: l.volume ?? null, events: l.times.length,
+        notes: l.type === "spikes" ? l.notes : l.kept, firstWithoutGap: l.type === "pulse" ? 1 : 0, beforeZero: l.leftOut || 0, i0: l.i0,
+        // a spikes lane: the units shown, how they were sorted and cut, and what was left out
+        ...(l.type === "spikes" ? { units: l.an.n, sort: l.an.sortUsed, sortAsked: l.an.sortAsked, clusters: l.an.K, clustersAsked: l.an.clustersAsked,
+          clusterSizes: l.an.sizes.slice(), unitsInFile: l.an.nUsed, unitsLeftOut: l.an.nLeft, leftOutIds: l.an.leftOut.slice(0, 20),
+          unitsOverRate: l.an.overRate, maxRate: l.an.maxRate, rateIgnored: l.an.rateIgnored, tooBig: l.an.tooBig,
+          oneUnit: !!l.an.picks, oneUnitAsked: l.an.oneUnit } : {}) })),
       pulse: pulseInfo, tEnd, hiddenRows: spikesLane ? 0 : n, spikes: !!spikesLane };
     Object.assign(player, {
       rolls: rolls.length ? rolls : null, events: events.length ? events : null, sniff: null, breathing: false, audio: null, spectrogram: null,
-      ladders: T.ladders, scale_maps: rolls.length ? T.scale_maps : {}, lane_checks: [], soundfont: T.soundfont, video: videoInfo(video),
+      ladders: pentatonic(T.ladders), scale_maps: rolls.length ? pentatonic(T.scale_maps, [LANE_OPENING]) : {}, lane_checks: [], soundfont: T.soundfont, video: videoInfo(video),
       checks: [], view_s: 0, lane_order: laneOrder,
+      // as on the other pages (Matt, 2026-12-17: "a sound settings panel exactly the same as the other pages"): the Fischer TR-808 samples
+      // in the Drums menus, when the server has them (serve_drop.py), and a volume slider for each pulse lane (the fish page's)
+      ...(T.drum_samples ? { drum_samples: T.drum_samples } : {}), lane_volume: rolls.length > 0,
       drop: { version: 1, lanes: info.lanes, pulse: pulseInfo && { rows: pulseInfo.rows, lo: pulseInfo.lo, hi: pulseInfo.hi, widened: pulseInfo.widened,
-              userLo: pulseInfo.userLo, userHi: pulseInfo.userHi }, spikes: !!spikesLane, unmuted: lanes.filter((l) => l.sound !== false).map((l) => l.key) } });
+              userLo: pulseInfo.userLo, userHi: pulseInfo.userHi }, spikes: !!spikesLane, unmuted: lanes.filter((l) => l.sound !== false).map((l) => l.key),
+              trackOn: spikesTrackOn } });
+    const bySim = !!spikesLane && spikesLane.an.sortUsed !== "number";
     const files = {
       "player.json": JSON.stringify(player), "meta.json": JSON.stringify(meta),
       "ticks.u32": ticks.buffer, "rows.u16": rows.buffer,
-      "orderings.json": JSON.stringify({ orderings: [{ key: "visond", label: "ViSoND", axis: spikesLane ? "Units in the order of their numbers" : "lanes", isort: range(n) }] }),
+      "orderings.json": JSON.stringify({ orderings: [{ key: "visond", label: bySim ? "ViSoND similarity" : "ViSoND",
+        axis: !spikesLane ? "lanes" : bySim ? `Units in ViSoND similarity order${spikesLane.an.K > 1 ? "; color = track" : ""}` : "Units in the order of their numbers", isort: range(n) }] }),
     };
     return { ok: true, problems, files, player, meta, laneOrder, info, ticks, rows, built: lanes };
   }
+  // The scales the page's Scale menus offer: the five-note ones (Matt, 2026-12-17: "just the pentatonic ones in the menu", then "I want
+  // the chinese and ethiopian"): those visond.py names "Pentatonic ...", "Chinese ..." and "Ethiopian ...". The pulse lanes' menu keeps
+  // the half steps they open on.
+  const LANE_OPENING = "Chromatic (12-tone)";
+  const pentatonic = (scales, keep = []) => Object.fromEntries(Object.entries(scales || {}).filter(([name]) => /^(Pentatonic|Chinese|Ethiopian) /.test(name) || keep.includes(name)));
   // what the page needs to know about the video
   function videoInfo(v) {
     if (!v) return null;
@@ -794,7 +1272,10 @@ const DropBuild = (() => {
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
            probeTable, readEvents, readSpikes, chooseTimeColumn, chooseSpikeColumns,
            pulseRates, logEdges, rowOfRate, resolveRange, keptStart, laneEvents, groupOfRows, lazyGroups, percentile,
-           unitRatePercentiles, hiddenRows, sessionEnd, scaleUp, scaleDown, edgeSlack, TIME_LIMIT, buildSession };
+           unitRatePercentiles, hiddenRows, sessionEnd, scaleUp, scaleDown, edgeSlack, TIME_LIMIT, buildSession,
+           MAX_CLUSTERS, MAX_RATES, SIM_BIN_S, SIM_WORK_LIMIT, SIM_MAX_UNITS, pairBins, simWork, emdWork, cosineDistance, corrDistance,
+           emdDistance, medoid, tridiagTop, topEigenpair, mdsAxis, similarityPlace, similarityOf, kmeans1d, analyseSpikes,
+           SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE };
 })();
 
 if (typeof globalThis !== "undefined") globalThis.DropBuild = DropBuild;

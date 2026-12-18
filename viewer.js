@@ -306,18 +306,20 @@ const lay = () => LAY[state.ymode];
 const unitScale = (lo, hi) => (hi > lo ? 1 / (hi - lo) : 1e30);
 // A session with a track for each brain area (the Areas menu, visond_player.js): the "visond" layout holds the rows of
 // the shown areas only, in their order, less the units whose mean rate is over maxRate (0: none left out), and names
-// those areas beside it. The zoom keeps its place as a fraction; atLoad, the address's rows are already of this layout.
-function showTracks(show, maxRate = 0, atLoad = false) {
+// those areas beside it. plays (a session that plays one unit of each note, the drop-in page): a 1 for each row that
+// plays; the others are not drawn. The zoom keeps its place as a fraction; atLoad, the address's rows are already of
+// this layout.
+function showTracks(show, maxRate = 0, atLoad = false, plays = null) {
   const L = LAY.visond;
   if (!L || !VISOND || !VISOND.track_pitch) return;
-  const key = show.map(Number).join("") + "|" + maxRate;
+  const key = show.map(Number).join("") + "|" + maxRate + (plays ? "|" + plays.join("") : "");
   if (L.shownKey === key) return;
-  if (L.shownKey === undefined && show.every(Boolean) && !maxRate) { L.shownKey = key; return; }
+  if (L.shownKey === undefined && show.every(Boolean) && !maxRate && !plays) { L.shownKey = key; return; }
   const order = [], areaSegs = [];
   for (const sg of meta.segments) {
     if (!show[sg.probe]) continue;
     const start = order.length;
-    for (let r = sg.start; r < sg.end; r++) if (!maxRate || meta.rows.r0[r] <= maxRate) order.push(r);
+    for (let r = sg.start; r < sg.end; r++) if ((!maxRate || meta.rows.r0[r] <= maxRate) && (!plays || plays[r])) order.push(r);
     if (order.length > start) areaSegs.push({ start, end: order.length, probe: sg.probe });
   }
   const f0 = state.n0 / L.Y, f1 = state.n1 / L.Y, H = Math.ceil(N / 1024), tex = new Float32Array(1024 * H);

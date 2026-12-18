@@ -31,29 +31,20 @@ const DropPage = (() => {
   };
   const num = (n) => Number(n).toLocaleString("en-US");
   const fmt = (x) => String(+Number(x).toFixed(4));
-  const ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-  const noteName = (m) => ROOTS[m % 12] + (Math.floor(m / 12) - 1);
-  // The General MIDI drum sounds, notes 35 to 81 (the player's own list: the self-test compares the two)
-  const DRUMS = ["Acoustic Bass Drum", "Bass Drum 1", "Side Stick", "Acoustic Snare", "Hand Clap", "Electric Snare",
-                 "Low Floor Tom", "Closed Hi-Hat", "High Floor Tom", "Pedal Hi-Hat", "Low Tom", "Open Hi-Hat",
-                 "Low-Mid Tom", "Hi-Mid Tom", "Crash Cymbal 1", "High Tom", "Ride Cymbal 1", "Chinese Cymbal",
-                 "Ride Bell", "Tambourine", "Splash Cymbal", "Cowbell", "Crash Cymbal 2", "Vibraslap",
-                 "Ride Cymbal 2", "Hi Bongo", "Low Bongo", "Mute Hi Conga", "Open Hi Conga", "Low Conga",
-                 "High Timbale", "Low Timbale", "High Agogo", "Low Agogo", "Cabasa", "Maracas", "Short Whistle",
-                 "Long Whistle", "Short Guiro", "Long Guiro", "Claves", "Hi Wood Block", "Low Wood Block",
-                 "Mute Cuica", "Open Cuica", "Mute Triangle", "Open Triangle"];
   const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|ogg|avi)$/i;
 
   const TYPES = {
     drum: { label: "Drum", rule: "One hit of one drum sound for every event, at the time it happened." },
     pulse: { label: "Pulse interval", rule: "One note for every event after the first. Its pitch is how fast the events came: 1 over the time since the event before it in this same list (a short gap is a high note)." },
-    spikes: { label: "Spikes as notes", rule: "One note for every spike and one row for every unit, the lowest unit number on top. The file has two columns: the unit number and the time." },
+    spikes: { label: "Spikes as notes", rule: "One note for every spike and one row for every unit. The file has two columns: the unit number and the time. The units are sorted by how alike they fire and cut into clusters, each its own track, as on the 4131/3 page." },
   };
+  // A lane's sound is set in the viewer's Sound settings, as on the other pages; the slot keeps what is chosen there (drumPick: a drum
+  // chosen there, else the viewer's own opening; volume: a pulse lane's slider), so that a build gives the lane its own sound again.
   const soundDefaults = (type) => {
     const d = B.DEFAULTS[type];
-    return type === "drum" ? { drumNote: d.note, noteMs: d.noteMs, velocity: d.velocity }
-      : type === "pulse" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low }
-      : { program: d.program, noteMs: d.noteMs, velocity: d.velocity };
+    return type === "drum" ? { drumNote: d.note, drumPick: null, noteMs: d.noteMs, velocity: d.velocity }
+      : type === "pulse" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: 127 }
+      : { program: d.program, noteMs: d.noteMs, velocity: d.velocity, sortBy: d.sortBy, clusters: d.clusters, maxRate: d.maxRate, oneUnit: d.oneUnit, trackProg: null, trackOn: null };
   };
 
   // ------------------------------------------------------------ state
@@ -138,12 +129,20 @@ const DropPage = (() => {
       const s = slotById(+String(key).slice(1)), bl = s && S.built.built.find((l) => l.id === s.id);
       if (s && bl && bl.type === s.type) f(s, (field, v) => { if (!s.dirty.has(field)) s[field] = v; });
     };
-    for (const r of snd.rolls) set(r.key, (s, take) => { if (Number.isInteger(r.program)) take("program", r.program); take("sound", r.on); });
-    for (const e of snd.events) set(e.key, (s, take) => { if (Number.isInteger(e.note)) take("drumNote", e.note); take("sound", e.on); });
+    for (const r of snd.rolls) set(r.key, (s, take) => { if (Number.isInteger(r.program)) take("program", r.program); if (Number.isInteger(r.volume)) take("volume", r.volume); take("sound", r.on); });
+    for (const e of snd.events) set(e.key, (s, take) => { if (Number.isInteger(e.note)) take("drumPick", e.note); take("sound", e.on); });
     const sp = snd.spikes && S.built.built.find((l) => l.type === "spikes");
     if (sp) set(sp.key, (s, take) => {
-      if (Number.isInteger(snd.spikes.program)) take("program", snd.spikes.program);
-      take("sound", snd.spikes.on);
+      // each cluster of the units is a track with an instrument and a sound switch of its own in Sound settings (as many as this build
+      // has tracks); the lane's own menu and box stand for all of them, and say so when the tracks differ
+      const nT = S.built.player.tracks.length, progs = snd.spikes.progs, ons = snd.spikes.ons;
+      if (Array.isArray(progs) && progs.length === nT && Array.isArray(ons) && ons.length === nT) {
+        if (!s.dirty.has("program") && progs.every((p) => Number.isInteger(p))) { s.trackProg = progs.every((p) => p === progs[0]) ? null : progs.slice(); take("program", progs[0]); }
+        if (!s.dirty.has("sound")) { s.trackOn = ons.every((x) => x === ons[0]) ? null : ons.slice(); take("sound", ons.some(Boolean)); }
+      } else {
+        if (Number.isInteger(snd.spikes.program)) take("program", snd.spikes.program);
+        take("sound", snd.spikes.on);
+      }
       if (Number(snd.spikes.len) >= 1 && Number(snd.spikes.len) <= 5000) take("noteMs", Number(snd.spikes.len));    // (Note length in Sound settings)
     });
   }       // (state only: the controls are brought in line by whoever called, after their own change, never before it)
@@ -158,26 +157,32 @@ const DropPage = (() => {
   // Neither goes into or out of a session of lanes alone: there the viewer's hidden row of "units" would give the spikes one note
   // (Notes = 1) and the colors of a raster that was not there.
   const RASTER_KEYS = ["ymode", "spikes", "bS", "bM", "bK", "mode", "eps", "block", "vmin", "vmax", "cmap", "vlow", "vscale", "vroot"];
-  const UNIT_KEYS = ["n0", "n1", "vnotes"];
+  const ROW_KEYS = ["n0", "n1"];            // the rows in view: only to the same units in the same number of rows (the max mean firing rate changes it)
+  const UNIT_KEYS = ["vnotes"];
+  // each cluster's octave, number of notes, volume and whether it is shown (the Clusters menu): only to the same clusters (clustersKey:
+  // the same units, sorted the same way into as many), not to another cut of them
+  const CLUSTER_KEYS = ["voct", "vnmax", "vshow", "vtrackVol"];
   function carriedHash(prev, next) {
     const p = new URLSearchParams(viewHash());
-    for (const k of [...p.keys()]) if (/^v(rollOn|rollProg|on|prog|len)$/.test(k) || (/^vev_/.test(k) && !k.startsWith("vev_my_marks_"))) p.delete(k);
+    for (const k of [...p.keys()]) if (/^v(rollOn|rollProg|rollVol|on|prog|len)$/.test(k) || (/^vev_/.test(k) && !k.startsWith("vev_my_marks_"))) p.delete(k);
     const raster = (r) => !!r && r.player.raster !== false;
-    const all = [...RASTER_KEYS, ...UNIT_KEYS];
+    const all = [...RASTER_KEYS, ...ROW_KEYS, ...UNIT_KEYS, ...CLUSTER_KEYS];
     // The color mode and its range were a choice only where the per-unit mode could be chosen: a session whose units have no
     // percentiles opens in the plain rate colors, and that is not carried to one that has them
     const hadPct = (r) => !!(r && r.meta && r.meta.rows && r.meta.rows.rate_p05), COLOR_KEYS = ["mode", "vmin", "vmax"];
     if (raster(prev) && raster(next)) {
       if (prev.unitsKey !== next.unitsKey) for (const k of UNIT_KEYS) p.delete(k);
+      if (prev.clustersKey !== next.clustersKey) for (const k of CLUSTER_KEYS) p.delete(k);
+      if (prev.rowsKey !== next.rowsKey) for (const k of ROW_KEYS) p.delete(k);
       if (!hadPct(prev)) for (const k of COLOR_KEYS) p.delete(k);
     } else {
       // into a session without units: what belonged to the units is kept aside for the next session that has them (a spikes
       // lane given a column its file does not have, or made a drum lane for a moment, comes back with its settings)
-      if (raster(prev)) S.unitsAside = { key: prev.unitsKey, pct: hadPct(prev), params: all.filter((k) => p.has(k)).map((k) => [k, p.get(k)]) };
+      if (raster(prev)) S.unitsAside = { key: prev.unitsKey, rows: prev.rowsKey, clusters: prev.clustersKey, pct: hadPct(prev), params: all.filter((k) => p.has(k)).map((k) => [k, p.get(k)]) };
       for (const k of all) p.delete(k);
       if (raster(next) && S.unitsAside) {
-        const A = S.unitsAside;
-        for (const [k, v] of A.params) if ((RASTER_KEYS.includes(k) || A.key === next.unitsKey) && (A.pct || !COLOR_KEYS.includes(k))) p.set(k, v);
+        const A = S.unitsAside, same = (k) => (ROW_KEYS.includes(k) ? A.rows === next.rowsKey : CLUSTER_KEYS.includes(k) ? A.clusters === next.clustersKey : A.key === next.unitsKey);
+        for (const [k, v] of A.params) if ((RASTER_KEYS.includes(k) || same(k)) && (A.pct || !COLOR_KEYS.includes(k))) p.set(k, v);
         S.unitsAside = null;
       }
     }
@@ -307,31 +312,34 @@ const DropPage = (() => {
     u.col = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of times", title: "Which column holds the times, when the file has several (1 is the first)" });
     u.unitCol = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of unit numbers" });
     u.timeCol = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of times" });
-    u.sound = h("select", { "aria-label": "Instrument or drum sound" });
-    u.noteMs = h("input", { type: "number", min: "1", max: "5000", step: "any", "aria-label": "Note length in ms" });
-    u.velocity = h("input", { type: "number", min: "1", max: "127", step: "1", "aria-label": "Loudness from 1 to 127" });
-    u.low = h("input", { type: "number", min: "0", max: "127", step: "1", "aria-label": "Lowest note, a MIDI note number" });
-    u.lowName = h("small", {});
-    u.on = h("input", { type: "checkbox", "aria-label": "This lane sounds" });
+    // a spikes lane's own: how its units are sorted, how many clusters (tracks) at most, and the mean rate above which a unit is left out
+    u.sortBy = h("select", { "aria-label": "How the units are sorted", title: "Units that fire alike next to each other, on the first axis of a classical multidimensional scaling of a distance between their 0.1 s spike counts: correlation (cosine with each unit's average subtracted), cosine, or earth mover's (how far in time the spikes of one would have to move to become the other's). Or by unit number, the lowest on top." },
+      [["correlation", "by correlation"], ["cosine", "by cosine"], ["emd", "by earth mover's"], ["number", "by unit number"]].map(([v, t]) => h("option", { value: v, text: t })));
+    u.clusters = h("select", { "aria-label": "Most clusters", title: "K-means on the similarity axis cuts the units into this many clusters at most; each is a track with its own color, and, in the Clusters menu, its own instrument, sound switch, volume, octave and number of notes." },
+      Array.from({ length: B.MAX_CLUSTERS }, (_, i) => h("option", { value: String(i + 1), text: String(i + 1) })));
+    u.oneUnit = h("select", { "aria-label": "Units playing each note", title: "All: every unit that shares a note plays it. One: only the most typical of them (the one most like the others, by the sort's distance; by correlation when sorted by unit number); the others are neither drawn nor heard." },
+      [["all", "all units"], ["one", "one unit (the most typical)"]].map(([v, t]) => h("option", { value: v, text: t })));
+    u.maxRate = h("select", { "aria-label": "Max mean firing rate in spikes a second", title: "Units whose mean rate over the file is above this are left out of the picture and play no notes; the notes of the others do not change." },
+      [[0, "none"], ...B.MAX_RATES.map((v) => [v, String(v)])].map(([v, t]) => h("option", { value: String(v), text: t })));
     const lab = (text, ...els) => h("label", {}, text, ...els);
     u.rowTime = lab("Time unit ", u.unit, u.rateBox);
     u.rowOffset = lab("Offset (s) ", u.offset);
     u.rowCol = lab("Time column ", u.col);
     u.rowCols = lab("Unit column ", u.unitCol, " time column ", u.timeCol);
-    u.rowSound = lab("Sound ", u.sound);
-    u.rowSound.className = "wide";
-    u.rowLen = lab("Note length (ms) ", u.noteMs);
-    u.rowVel = lab("Loudness ", u.velocity);
-    u.rowLow = lab("Lowest note ", u.low, u.lowName);
-    u.rowOn = lab(u.on, " Sound on");
+    u.rowSort = lab("Sort units ", u.sortBy);
+    u.rowClusters = lab("Clusters, at most ", u.clusters);
+    u.rowOne = lab("Each note played by ", u.oneUnit);
+    u.rowOne.className = "wide";
+    u.rowMaxRate = lab("Max mean firing rate (spikes/s) ", u.maxRate);
+    u.rowMaxRate.className = "wide";
     u.msgs = h("div", {});
     u.el = h("div", { class: "card slot", "data-id": String(slot.id) },
       h("div", { class: "head" }, u.handle, u.name, u.type, u.up, u.down, u.remove), u.rule, u.filebox,
-      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowSound, u.rowLen, u.rowVel, u.rowLow, u.rowOn), u.msgs);
+      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowSort, u.rowClusters, u.rowOne, u.rowMaxRate), u.msgs);
 
     // --- what a person does
     u.name.addEventListener("change", () => edit(slot, () => { slot.name = u.name.value; slot.nameEdited = true; }));
-    u.type.addEventListener("change", () => edit(slot, () => { slot.type = u.type.value; Object.assign(slot, soundDefaults(slot.type)); }, { reparse: true, dirty: ["program", "drumNote", "noteMs", "sound"] }));
+    u.type.addEventListener("change", () => edit(slot, () => { slot.type = u.type.value; Object.assign(slot, soundDefaults(slot.type)); }, { reparse: true, dirty: ["program", "drumNote", "drumPick", "noteMs", "volume", "sound"] }));
     u.up.addEventListener("click", () => edit(slot, () => moveSlot(slot, -1)));
     u.down.addEventListener("click", () => edit(slot, () => moveSlot(slot, +1)));
     u.remove.addEventListener("click", () => edit(slot, () => { S.slots = S.slots.filter((s) => s !== slot); u.el.remove(); }));
@@ -341,11 +349,11 @@ const DropPage = (() => {
     u.col.addEventListener("change", () => edit(slot, () => { slot.col = u.col.value; }, { reparse: true }));
     u.unitCol.addEventListener("change", () => edit(slot, () => { slot.unitCol = u.unitCol.value; }, { reparse: true }));
     u.timeCol.addEventListener("change", () => edit(slot, () => { slot.timeCol = u.timeCol.value; }, { reparse: true }));
-    u.sound.addEventListener("change", () => edit(slot, () => { if (slot.type === "drum") slot.drumNote = Number(u.sound.value); else slot.program = Number(u.sound.value); }, { dirty: ["program", "drumNote"] }));
-    u.noteMs.addEventListener("change", () => edit(slot, () => { slot.noteMs = Number(u.noteMs.value); }, { dirty: ["noteMs"] }));
-    u.velocity.addEventListener("change", () => edit(slot, () => { slot.velocity = Number(u.velocity.value); }));
-    u.low.addEventListener("change", () => edit(slot, () => { slot.low = Number(u.low.value); }));
-    u.on.addEventListener("change", () => edit(slot, () => { slot.sound = u.on.checked; }, { dirty: ["sound"] }));
+    // a spikes lane's units: new clusters are new tracks, so a track's own instrument and switch (Sound settings) go back to the lane's
+    u.sortBy.addEventListener("change", () => edit(slot, () => { slot.sortBy = u.sortBy.value; slot.trackProg = null; slot.trackOn = null; }));
+    u.clusters.addEventListener("change", () => edit(slot, () => { slot.clusters = Number(u.clusters.value); slot.trackProg = null; slot.trackOn = null; }));
+    u.maxRate.addEventListener("change", () => edit(slot, () => { slot.maxRate = Number(u.maxRate.value); }));
+    u.oneUnit.addEventListener("change", () => edit(slot, () => { slot.oneUnit = u.oneUnit.value === "one"; }));
     let offTimer = 0;
     const offsetNow = () => { clearTimeout(offTimer); offsetChanged(slot); };
     u.offset.addEventListener("input", () => { clearTimeout(offTimer); offTimer = setTimeout(offsetNow, 120); });
@@ -403,15 +411,6 @@ const DropPage = (() => {
     }
   }
 
-  function instrumentOptions(slot) {
-    if (slot.type === "drum") return DRUMS.map((n, i) => [35 + i, n]);
-    return S.template ? S.template.soundfont.presets : [[0, "Acoustic Grand Piano"], [117, "Melodic Tom"]];
-  }
-  const setOptions = (sel, entries) => {
-    if (sel.dataset.kind === entries.length + ":" + entries[0][1] + ":" + entries[entries.length - 1][1]) return;
-    sel.dataset.kind = entries.length + ":" + entries[0][1] + ":" + entries[entries.length - 1][1];
-    sel.replaceChildren(...entries.map(([v, t]) => h("option", { value: String(v), text: t })));
-  };
   const setVal = (el, v) => { const s = String(v); if (el.value !== s && document.activeElement !== el) el.value = s; };
 
   // Brings a slot's element in line with its state (never while a field is being typed in)
@@ -420,17 +419,13 @@ const DropPage = (() => {
     const u = slot.ui, T = TYPES[slot.type], multi = slot.data && slot.data.nCols > 1 && !slot.data.singleRow;
     setVal(u.name, slot.name); setVal(u.type, slot.type); setVal(u.unit, slot.unit); setVal(u.rate, slot.rate);
     setVal(u.offset, slot.offset); setVal(u.col, slot.col); setVal(u.unitCol, slot.unitCol); setVal(u.timeCol, slot.timeCol);
-    setOptions(u.sound, instrumentOptions(slot));
-    setVal(u.sound, slot.type === "drum" ? slot.drumNote : slot.program);
-    setVal(u.noteMs, slot.noteMs); setVal(u.velocity, slot.velocity); setVal(u.low, slot.low);
-    u.on.checked = !!slot.sound;
-    u.lowName.textContent = Number.isInteger(slot.low) && slot.low >= 0 && slot.low <= 127 ? ` ${noteName(slot.low)}` : "";
+    setVal(u.sortBy, slot.sortBy); setVal(u.clusters, slot.clusters); setVal(u.maxRate, slot.maxRate); setVal(u.oneUnit, slot.oneUnit ? "one" : "all");
+    u.clusters.disabled = slot.sortBy === "number";
+    for (const row of [u.rowSort, u.rowClusters, u.rowOne, u.rowMaxRate]) row.style.display = slot.type === "spikes" ? "" : "none";
     u.rule.textContent = T.rule;
     u.rateBox.style.display = slot.unit === "samples" ? "" : "none";
     u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
     u.rowCols.style.display = slot.type === "spikes" ? "" : "none";
-    u.rowLow.style.display = slot.type === "pulse" ? "" : "none";
-    u.rowSound.firstChild.textContent = slot.type === "drum" ? "Drum sound " : "Instrument ";
     u.el.classList.toggle("has", !!slot.file);
     u.filebox.classList.toggle("has", !!slot.file);
     u.fname.textContent = slot.reading ? `Reading ${slot.fileName}…` : slot.file ? slot.fileName : "Drop a file here, or choose one.";
@@ -640,9 +635,10 @@ const DropPage = (() => {
   function laneSpec(s) {
     const base = { id: s.id, type: s.type, name: s.name, file: s.dataFile || s.fileName, offset: s.offset === "" ? 0 : Number(s.offset), sound: s.sound,
                    noteMs: Number(s.noteMs), velocity: Number(s.velocity), times: s.data.times };
-    if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote) };
-    if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low) };
-    return { ...base, program: Number(s.program), unitIds: s.data.unitIds, unitIdx: s.data.unitIdx };
+    if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote), drumPick: s.drumPick };
+    if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume };
+    return { ...base, program: Number(s.program), unitIds: s.data.unitIds, unitIdx: s.data.unitIdx,
+             sortBy: s.sortBy, clusters: Number(s.clusters), maxRate: Number(s.maxRate), oneUnit: !!s.oneUnit, trackPrograms: s.trackProg, trackOn: s.trackOn };
   }
   const pulseSettings = () => ({ rows: $("rows").value, rateLo: $("rateLo").value, rateHi: $("rateHi").value, maxUnits: gpuMaxUnits() });
   // The most units the viewer can draw in this browser: it draws the units in view as the rows of one GPU texture (viewer.js
@@ -713,19 +709,30 @@ const DropPage = (() => {
     // the units' identity (carriedHash): the spikes slot and the numbers of the units it shows
     const sp = res.built.find((l) => l.type === "spikes");
     res.unitsKey = sp ? unitsKeyOf(sp.id, sp.unitIdsKept || sp.unitIds) : null;
+    res.rowsKey = sp ? `${res.unitsKey}:${sp.an.n}:${sp.an.picks ? "one" : "all"}` : null;
+    res.clustersKey = sp ? `${res.unitsKey}:${sp.an.sortUsed}:${sp.an.K}` : null;
     for (const l of res.info.lanes) {
       const s = slotById(l.id);
       if (!s) continue;
       s.summary = summaryOf(l, s);
-      if (l.unitsWithoutPercentiles)
-        s.notes.push(`${num(l.unitsWithoutPercentiles)} of these units ${l.unitsWithoutPercentiles === 1 ? "has" : "have"} the same 5th and 95th percentile firing rate in 1 s bins (both are 0 for a unit that fires in fewer than 1 second in 20), so no unit is colored on its own scale: the picture uses the plain firing rate colors.`);
+      if (l.type !== "spikes") continue;
+      if (l.unitsLeftOut) {
+        const ids = l.leftOutIds.slice(0, 8).join(", ") + (l.unitsLeftOut > 8 ? ", …" : "");
+        s.notes.push(`${num(l.unitsLeftOut)} of the ${num(l.unitsInFile)} units ${l.unitsLeftOut === 1 ? "is" : "are"} left out of the picture and the sound: ${l.unitsLeftOut === 1 ? "its" : "their"} 95th percentile firing rate in 1 s bins is 0 (it fires in fewer than 1 second in 20). Unit ${ids}.`);
+      }
+      if (l.unitsOverRate) s.notes.push(`${num(l.unitsOverRate)} ${l.unitsOverRate === 1 ? "unit fires" : "units fire"} faster than ${l.maxRate} spikes/s on average and ${l.unitsOverRate === 1 ? "is" : "are"} left out of the picture and the sound; the notes of the others do not change.`);
+      if (l.rateIgnored) s.notes.push(`Every unit fires faster than ${l.maxRate} spikes/s on average, so that setting is not used.`);
+      const plays = l.oneUnitAsked && !l.oneUnit ? " Every unit plays: which one is most typical cannot be worked out." : "";
+      if (l.tooBig) s.notes.push((l.tooBig.tooMany
+        ? `This file has ${num(l.tooBig.units)} units, and this page sorts at most ${num(l.tooBig.maxUnits)} by similarity: the units stay in the order of their numbers.`
+        : `Sorting these ${num(l.tooBig.units)} units by similarity takes about ${(l.tooBig.work / 1e9).toFixed(1)} billion steps, and this page stops at ${(l.tooBig.limit / 1e9).toFixed(0)} billion: the units stay in the order of their numbers.`) + plays);
     }
     const hash = carriedHash(prev, res), keep = viewerKeep();        // (read from the viewer before it is replaced)
     S.built = res;
     const sets = (window.__DROP && window.__DROP.sets) || {};
     sets[res.version] = res.files;
     for (const k of Object.keys(sets)) if (+k < res.version - 2) delete sets[k];         // (a viewer is given its build's files by number: drop_shim.js)
-    window.__DROP = { sets, drums: DRUMS, version: res.version };
+    window.__DROP = { sets, version: res.version };
     updateRangeNote(res);
     syncAll();
     loadView(hash, keep);
@@ -733,7 +740,10 @@ const DropPage = (() => {
   function summaryOf(l, s) {
     const d = s.data;
     const span = `${fmt(d.first + l.offset)} to ${fmt(d.last + l.offset)} s`;
-    if (l.type === "spikes") return `${num(l.events)} spikes of ${num(l.units)} units · ${span}${l.beforeZero ? ` · ${num(l.beforeZero)} before time 0 left out` : ""}`;
+    if (l.type === "spikes") {
+      const shown = l.units < l.unitsInFile ? `${num(l.notes)} of ${num(l.events)} spikes, ${num(l.units)} of ${num(l.unitsInFile)} units shown` : `${num(l.events)} spikes of ${num(l.units)} units`;
+      return `${shown}${l.clusters > 1 ? ` · ${l.clusters} clusters of ${l.clusterSizes.join(", ")} units` : ""}${l.oneUnit ? " · one unit plays each note" : ""} · ${span}${l.beforeZero ? ` · ${num(l.beforeZero)} before time 0 left out` : ""}`;
+    }
     const left = l.beforeZero ? ` · ${num(l.beforeZero)} before time 0 left out` : "";
     return l.type === "pulse" ? `${num(l.events)} events, ${num(l.notes)} notes · ${span}${left}` : `${num(l.events)} events · ${span}${left}`;
   }
@@ -862,6 +872,6 @@ const DropPage = (() => {
   }
 
   start();
-  return { S, DRUMS, view, addFiles, newSlot, renderSlots, rebuild, scheduleBuild, whenIdle, parseSlot, setVideo, clearVideo, tryLive, slotById, live,
+  return { S, edit, view, addFiles, newSlot, renderSlots, rebuild, scheduleBuild, whenIdle, parseSlot, setVideo, clearVideo, tryLive, slotById, live,
            setQuery: (q) => { S.query = q; }, absorbFromViewer, syncAll, laneSpec, makeSlotEl, TYPES };
 })();
