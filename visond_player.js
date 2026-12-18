@@ -1855,6 +1855,7 @@ const VisondPlayer = (() => {
         cfg.songOn = false; cfg.spikesOn = true; cfg.sniffOn = true; cfg.speed = 0.2; cfg.on.fill(true); cfg.rollOn.fill(true);
         for (const e of VISOND.events) cfg[evOn(e)] = true;
         rollPitch = rolls().map((r) => lanePitches(r, cfg));
+        const none = count(TS, TE) === 0;        // no note anywhere (before the M key adds one)
         // 30% into the session; a session with few notes may have none there, so on from there to a stretch with
         // notes both in the loop of check 1 and where check 4 starts to play
         let t0 = Math.min(TE - 20, TS + 0.3 * (TE - TS));
@@ -1878,7 +1879,7 @@ const VisondPlayer = (() => {
         const markNotes = notes.filter((x) => (markSample ? x.ch === SAMPLE_CHANNEL && x.pitch === markSample.key : x.ch === DRUM_CHANNEL && x.pitch === markSound));
         const wantFirst = count(loop.a, loop.b) - 1, wantSecond = count(loop.a, loop.b);
         ok("page, loop: each pass hands over exactly the notes inside the loop, the picture holds still and the line stays inside",
-           !moved && outside === 0 && inPass(0) === wantFirst && inPass(1) === wantSecond && wantSecond > 1,
+           !moved && outside === 0 && inPass(0) === wantFirst && inPass(1) === wantSecond && (wantSecond > 1 || none),
            `pass 1 ${inPass(0)} of ${wantFirst}, pass 2 ${inPass(1)} of ${wantSecond}, view moved ${moved}, ${outside} frames outside`);
         ok("page, M key: a mark at the line, drawn on the Marks lane, sounding once from the next pass",
            added.length === 1 && Math.abs(m - pressed) < 0.2 * (1 / 30) + 1e-6 && Traces.debug.lanes.some((l) => l.tr.key === "my_marks" && l.tr.n === marks.length) &&
@@ -1903,7 +1904,7 @@ const VisondPlayer = (() => {
         const from = A.tH; run(2);
         const upTo = from + (60 / 30 + LOOK_S - LEAD_S) * 0.2;
         ok("page, plain Play: the notes handed over are the session's own up to just ahead of the line",
-           notes.length === count(from, upTo) && notes.length > 0, `${notes.length} handed over, ${count(from, upTo)} in the session`);
+           notes.length === count(from, upTo) && (notes.length > 0 || none), `${notes.length} handed over, ${count(from, upTo)} in the session`);
         // 5. Shift + drag while the picture scrolls: the loop is the stretch inside the box
         {
           const stage = document.getElementById("stage"), r = stage.getBoundingClientRect(), y = r.top + layout.axisY - 5;
@@ -2062,7 +2063,7 @@ const VisondPlayer = (() => {
     if (rolls().length) {
       const list = rolls();
       for (const [speed, stalls] of [[0.2, false], [1, true]]) {
-        const t0 = Math.min(TE - 20, 100), a = makeAnchor(t0, t0 + 10, 700, t0, 0, speed, TE * FS);
+        const t0 = Math.max(TS, Math.min(TE - 20, 100)), a = makeAnchor(t0, t0 + 10, 700, t0, 0, speed, TE * FS);
         const until = t0 + 6, idx = list.map((r) => lowerBound(r.times_s, t0)), got = list.map(() => []);
         let t = 0;
         for (let s = 0; t < audioTime(a, until); s++) {
@@ -2081,7 +2082,7 @@ const VisondPlayer = (() => {
           if (got[l].length < want.length) bad++;
         });
         ok(`lanes: every note due is handed over once, at its audio time, with its own pitch, loudness and length, and silent rows hand over nothing (${speed} x real time${stalls ? ", with stalled frames" : ""})`,
-           bad === 0 && n > 0, `${n} notes, ${quiet} silent, ${bad} wrong`);
+           bad === 0 && (n > 0 || (list.every((r) => r.pitch.every((p) => p < 0)) && quiet > 0 && got.every((g) => !g.length))), `${n} notes, ${quiet} silent, ${bad} wrong`);
       }
       if (!scaled()) {
         // lanes of named pitches: a tag that is a note name, as Live names them (C3 = 60), is the pitch its row plays
@@ -2089,7 +2090,7 @@ const VisondPlayer = (() => {
         let named = 0, bad = 0;
         for (const r of list) r.row_tags.forEach((t, i) => { const p = num(t); if (p !== null) { named++; if (p !== r.pitch[i]) bad++; } });
         ok("lanes: each row plays the pitch its name says (Live's names, C3 = 60), and there is no Scale control",
-           named > 0 && bad === 0 && !document.querySelector('#vsound [data-key="laneScale"]') && list.every((r) => lanePitches(r, cfg) === r.pitch),
+           (named > 0 || list.every((r) => r.pitch.every((p) => p < 0))) && bad === 0 && !document.querySelector('#vsound [data-key="laneScale"]') && list.every((r) => lanePitches(r, cfg) === r.pitch),
            `${named} rows named, ${bad} wrong`);
       } else {
         // the Scale control: the page's pitches against webview.py's, and what is handed over under a chosen scale

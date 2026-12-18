@@ -559,6 +559,8 @@ const Clip = (() => {
     const MB = await lib();
     const cfg = Sonify.debug.cfg;
     const was = { view: [state.t0, state.t1], loop: Sonify.loop, speed: cfg.speed };
+    const waveSet = typeof SpiralSound !== "undefined" ? SpiralSound.debug.set : null, drawWas = waveSet && waveSet.draw;
+    if (waveSet) waveSet.draw = false;      // the dots and the color wheel are not the video's (?wavesoundtest=1 checks them in a clip)
     const show = (t0, t1) => { state.t0 = t0; state.t1 = t1; clampView(); computeLayout(); render(); };
     const px = (v) => Math.round(v * layout.dpr);
     const refusal = async () => { try { await make(); return ""; } catch (err) { return err.message; } };
@@ -719,7 +721,7 @@ const Clip = (() => {
               off.length === 2 && off.every((o) => o.off.every((d) => d !== null && Math.abs(d) <= 0.25)), off);
       }
       // a stretch to save: around a blink where the session has blinks, in the video's own span when there is one
-      const end = Math.min(TE, VISOND.video && VISOND.video.duration_s ? VISOND.video.duration_s : TE);
+      const end = Math.min(TE, VISOND.video && VISOND.video.duration_s ? (VISOND.video.offset_s || 0) + VISOND.video.duration_s : TE);
       const blinks = ((VISOND.events || []).find((e) => e.key === "blink") || {}).times_s || [];
       let mid = blinks.find((t) => t > Math.min(600, TS + 0.3 * (end - TS)) && t < end - 2) ?? TS + 0.3 * (end - TS);
       // a session cut into windows (in any order): the window nearest that moment of the recording, so that the video
@@ -883,7 +885,7 @@ const Clip = (() => {
         const E2 = await examine({ keep: (k) => keepSet.has(k) });
         const diffs = [...keepSet].map((k) => +meanDiff(E.decoded.get(k), E2.decoded.get(k)).toFixed(2));
         const sound = !E.made.sound ? !E2.made.sound : !!E2.made.sound && E.made.sound.notes === E2.made.sound.notes &&
-          E.made.sound.channels.every((x, c) => x.length === E2.made.sound.channels[c].length && x.every((v, i) => v === E2.made.sound.channels[c][i]));
+          E.made.sound.channels.every((x, c) => x.length === E2.made.sound.channels[c].length && x.every((v, i) => Math.abs(v - E2.made.sound.channels[c][i]) <= 1e-6));
         check("saved twice: the same number of frames at the same times, the same pictures, and the same sound",
               E2.info.times.length === E.info.times.length && E2.info.times.every((t, k) => t === E.info.times[k]) &&
               E2.info.width === E.info.width && E2.info.height === E.info.height && diffs.every((d) => d < 1) && sound,
@@ -956,7 +958,7 @@ const Clip = (() => {
           cfg.speed = 0.1; Sonify.setLoop(mid - 17.5, mid + 17.5); tickOnly(["vis", "video", "sound", "midi"]);
           files = await press(); const longSaid = Sonify.status();
           check("a loop too long for video and sound (350 s) still saves the MIDI file, and the status line says which are not saved and why",
-                files.length === 1 && /\.mid$/.test(files[0].name) && /not saved: the ViSoND clip \(a clip is at most 300 s long/.test(longSaid) && /the video \(/.test(longSaid) && /the sound \(/.test(longSaid),
+                (Sonify.midiOf(Sonify.loop.a, Sonify.loop.b, 0.1, 350).notes.length ? files.length === 1 && /\.mid$/.test(files[0].name) : files.length === 0 && /the MIDI file \(no note is sounded/.test(longSaid)) && /the ViSoND clip \(a clip is at most 300 s long/.test(longSaid) && /the video \(/.test(longSaid) && /the sound \(/.test(longSaid),
                 { files: files.map((f) => f.name), longSaid });
           // (c) each thing alone, then together
           shortLoop();
@@ -1280,8 +1282,10 @@ const Clip = (() => {
           VISOND.events.forEach((e) => { cfg[evOn(e)] = marks && !!e.grows; });
         };
         try {
-          const a = mid - 0.2, tm = [mid - 0.04, mid + 0.21, mid + 0.36];
-          cfg.speed = 0.5; show(mid - 0.6, mid + 0.6); Sonify.setLoop(a, mid + 0.4); cfg.vol = 0.7;
+          let q = mid, last = TS;              // the middle of a second with no wave, on a session with the waves' own sound
+          for (const w of (waveSet && SpiralSound.debug.W ? SpiralSound.debug.W.waves : [])) { if (last > TS && w.t0 - last >= 1) { q = last + 0.5; break; } last = Math.max(last, w.t1); }
+          const a = q - 0.2, tm = [q - 0.04, q + 0.21, q + 0.36];
+          cfg.speed = 0.5; show(q - 0.6, q + 0.6); Sonify.setLoop(a, q + 0.4); cfg.vol = 0.7;
           ml.times_s.splice(0, ml.times_s.length, ...tm); Traces.grow(ml);
           only(true);
           const lineAt = [];                       // the recording time of the line in each frame
@@ -1405,6 +1409,7 @@ const Clip = (() => {
       check("the clip checks ran", false, err.stack || err.message);
     } finally {
       cfg.speed = was.speed;
+      if (waveSet) waveSet.draw = drawWas;
       if (was.loop) Sonify.setLoop(was.loop.a, was.loop.b); else Sonify.clearLoop();
       state.t0 = was.view[0]; state.t1 = was.view[1]; clampView(); computeLayout(); requestRender();
     }

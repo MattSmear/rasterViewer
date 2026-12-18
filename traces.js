@@ -1433,7 +1433,7 @@ const Traces = (() => {
     const same = (a, b) => a.mn === b.mn && a.mx === b.mx && a.cnt === b.cnt &&
       Math.abs(a.sum - b.sum) <= 1e-9 * (1 + Math.abs(b.sum));
 
-    const series = list.filter((t) => !t.events && !t.blocks && !t.spec && !t.labels);   // the traces of traces.json that hold samples (blocks: audioTest)
+    const series = list.filter((t) => !t.events && !t.blocks && !t.spec && !t.image && !t.labels);   // the traces of traces.json that hold samples (blocks: audioTest)
     // 1. the files: counts and sums recorded by prep_traces.py
     for (const tr of series) {
       const b = brute(tr.v, 0, tr.n), d = tr.info;
