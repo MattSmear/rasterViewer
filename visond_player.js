@@ -2415,7 +2415,9 @@ const VisondPlayer = (() => {
         cfg.songOn = false; cfg.spikesOn = true; cfg.sniffOn = true; cfg.on.fill(true); cfg.rollOn.fill(true);
         for (const e of VISOND.events) cfg[evOn(e)] = true;
         rollPitch = rolls().map((r) => lanePitches(r, cfg)); map = pitchMap(cfg);
-        marks.splice(lowerBound(marks, c0 + 0.4), 0, c0 + 0.4);
+        // (0.4 s at speed 0.25 is audio time 1.6 s, exactly render block 600: which block the note falls in then depends on the
+        // last digits of c0, so the mark is 0.4 ms of audio time, 0.1 ms of recording, off the block's edge)
+        marks.splice(lowerBound(marks, c0 + 0.4001), 0, c0 + 0.4001);
         const runs = [[c0, c0 + 1, 0.2], [c0 + 0.1, c0 + 7, 1], [c0, c0 + 12, 2]];
         const all = runs.map(([a, b, speed]) => [handed(a, b, speed), fromData(a, b, speed)]);
         ok("clip sound: for 3 loops and speeds, the notes handed over are the loop's own, once each, at their times, with their pitches, loudness and lengths",
