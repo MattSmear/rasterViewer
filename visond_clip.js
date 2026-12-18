@@ -646,9 +646,12 @@ const Clip = (() => {
         if (probe.during) probe.during(k);
       });
       const x0 = px(layout.x) - 4, x1 = px(layout.x + layout.w) + 4, decoded = new Map(), codes = [];
+      // the line is looked for between the units' own edges: with no lanes the row is inside the units' box, and the box's outline
+      // (one screen pixel, drawn by viewer.js just outside the units on each side) crosses it as two marks that are not the line
+      const xi0 = px(layout.x), xi1 = px(layout.x + layout.w);
       const info = await read(made.buffer, (k, g) => {
         const f = frames[k];
-        f.head = darkRuns(g.getImageData(x0, headY, x1 - x0, 1).data).map((r) => ({ x: r.x + x0, n: r.n }));
+        f.head = darkRuns(g.getImageData(xi0, headY, xi1 - xi0, 1).data).map((r) => ({ x: r.x + xi0, n: r.n }));
         f.gap = g.getImageData(x0, gapY, x1 - x0, 1).data;
         f.bar = g.getImageData(x0, px(layout.axisY) + 2, x1 - x0, 1).data;
         if (keep.has(k)) decoded.set(k, g.getImageData(0, 0, g.canvas.width, g.canvas.height).data);

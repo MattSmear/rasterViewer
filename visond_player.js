@@ -2641,13 +2641,15 @@ const VisondPlayer = (() => {
       const mid = ticks[ticks.length >> 1] / FS;        // where the spikes are (the middle one)
       {   // hiding areas: their rows leave the picture, the rest stay in order; ticking brings them back
         cfg.show = cfg.show.map(() => true); cfg.maxRate = 0;
-        cfg.show[0] = false; cfg.show[6] = false;
+        const hide = [0, 6].filter((a) => a < nA);        // areas 0 and 6 where the session has them; one area always stays
+        if (hide.length >= nA) hide.pop();
+        for (const a of hide) cfg.show[a] = false;
         showTracks(cfg.show, 0);
         const L = LAY.visond, want = [];
         for (let a = 0; a < nA; a++) if (cfg.show[a]) for (let r = rowsOf[a][0]; r < rowsOf[a][1]; r++) want.push(r);
-        const hidden = L.order.length === want.length && want.every((r, k) => L.order[k] === r) && L.Y === want.length && L.areaSegs.length === nA - 2;
+        const hidden = L.order.length === want.length && want.every((r, k) => L.order[k] === r) && L.Y === want.length && L.areaSegs.length === nA - hide.length;
         cfg.show = cfg.show.map(() => true); showTracks(cfg.show, 0);
-        ok("hiding two areas leaves their rows out of the picture, the others in order; ticking them brings every row back",
+        ok(`hiding ${hide.length} of the ${nA} areas leaves the rows of the hidden areas out of the picture, the others in order; ticking them brings every row back`,
            hidden && LAY.visond.order.length === n && LAY.visond.areaSegs.length === nA, { rowsHidden: n - want.length });
         restore(); showTracks(cfg.show, cfg.maxRate);
       }
@@ -2723,7 +2725,7 @@ const VisondPlayer = (() => {
            sniffChannel() > 15 && kicks.every((k) => k.rms > 0.005 && k.differsFromTom), { kicks, tom: +rmsOf(tom).toFixed(4) });
         restore();
       }
-      {   // channels past 16: an area on one of them is heard, from the synth the page builds
+      if (Array.from({ length: nA }, (_, i) => channelOf(i)).some((c) => c > 15)) {   // channels past 16: an area on one of them is heard, from the synth the page builds (only a session with 16 or more areas has one)
         const late = Array.from({ length: nA }, (_, i) => i).filter((i) => channelOf(i) > 15).sort((x, y) => TP.notes[y][0].length - TP.notes[x][0].length)[0];
         const channels = lastChannelUsed() + 1;
         cfg.on = cfg.on.map((_, i) => i === late); cfg.sniffOn = false; for (const e of VISOND.events || []) cfg[evOn(e)] = false;
@@ -2735,20 +2737,24 @@ const VisondPlayer = (() => {
         restore();
       }
       {   // the address keeps Show, Octave and Notes
-        cfg.show[2] = false; cfg.oct[3] = 6; cfg.nmax[4] = 36;
+        const [s, o, m] = [2, 3, 4].map((a) => a % nA);       // areas 2, 3 and 4 where the session has them
+        cfg.show[s] = false; cfg.oct[o] = 6; cfg.nmax[m] = 36;
         const q = new URLSearchParams(); toHash(q); restore(); readSettings(q);
-        const got = [cfg.show[2], cfg.oct[3], cfg.nmax[4]];
+        const got = [cfg.show[s], cfg.oct[o], cfg.nmax[m]];
         restore();
         ok("the address keeps each area's Show, Octave and Notes", got[0] === false && got[1] === 6 && got[2] === 36, { got });
       }
       {   // MIDI file: at most 16 channels, one per instrument, every note kept when they fit
         cfg.on = cfg.on.map(() => true); cfg.maxRate = 0; cfg.sniffProg = 117;
         const one = midiOf(mid, mid + 1, 1, 1), count = one.notes.length;
-        cfg.prog[0] = 12;
+        // area 0 is given an instrument no area and not the sniffs play; if another area played its old one, that is a channel more
+        const shared = cfg.prog.some((p, i) => i !== 0 && p === cfg.prog[0]);
+        let fresh = 12; while (cfg.prog.includes(fresh) || fresh === cfg.sniffProg) fresh++;
+        cfg.prog[0] = fresh;
         const two = midiOf(mid, mid + 1, 1, 1);
         const ok16 = [one, two].every((m) => m.channels.length <= 16 && m.channels.every((c) => c.ch >= 0 && c.ch < 16) && m.notes.every((x) => m.channels.some((c) => c.ch === x[2])));
         ok("MIDI file: channels 0 to 15 only, one for each instrument the areas play, and every note on one of them",
-           ok16 && one.skipped.notes === 0 && two.channels.length === one.channels.length + 1 && two.notes.length === count,
+           ok16 && one.skipped.notes === 0 && two.channels.length === one.channels.length + (shared ? 1 : 0) && two.notes.length === count,
            { notes: count, channels: two.channels.map((c) => [c.ch, c.name]) });
         restore();
       }
