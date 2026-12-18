@@ -6,13 +6,16 @@
 //
 // The slots are the truth. Whenever one changes the page builds the session again (drop_build.js, in this tab, from the files'
 // numbers) and loads it into the viewer in the frame on the right (drop_view.html, which is index.html with the scripts of
-// drop_shim.js: the viewer is the one every ViSoND page uses). The view and the sound settings are carried across in the viewer's
-// address; a lane's own sound (instrument, drum, on or off) is read back from the viewer first, so a change made in its Sound
-// settings is not lost. An offset does not build the page again: the lane's times are changed where they are (DropLive.setLane).
+// drop_shim.js: the viewer is the one every ViSoND page uses). Which note each event plays, and how the units are sorted and
+// clustered, is ViSoND's own Python (standard.py), run in a worker of this tab (drop_worker.js), so a build can take some
+// seconds on a big file; a newer change replaces a build still on its way. The view and the sound settings are carried across
+// in the viewer's address; a lane's own sound (instrument, drum, on or off) is read back from the viewer first, so a change
+// made in its Sound settings is not lost. An offset does not build the page again: the lane's times are changed where they are
+// (DropLive.setLane).
 //
 // Nothing is sent anywhere. A file is read with File.text(); the numbers stay in this tab; the viewer takes its five files from
 // window.__DROP (this tab's memory) through drop_shim.js. The page asks its own server for the code, the scale tables
-// (drop_template.json) and the instrument file, and for nothing else.
+// (drop_template.json), Python (pyodide/ and py.zip) and the instrument file, and for nothing else.
 "use strict";
 
 const DropPage = (() => {
@@ -54,9 +57,10 @@ const DropPage = (() => {
   // elements a file drag is over (the overlay is shown while it is above 0).
   // parked: the build whose viewer was taken down because no lane could be made for a moment (carriedHash judges against it).
   // loopAside, marksHidden: a loop that does not fit the session now, and whether the Marks lane was hidden, kept for later.
+  // buildToken: the number of the newest build begun; building: how many are on their way (Python works them out).
   const S = { slots: [], video: null, nextId: 1, template: null, built: null, version: 0, viewerReady: false, viewToken: 0,
-              buildTimer: 0, busy: 0, query: "", drag: null, pickTarget: null, loadHash: "", loadKeep: null, marksAside: [], dragDepth: 0,
-              parked: null, loopAside: null, loopShown: null, marksHidden: false, unitsAside: null, oldVideoUrls: [] };
+              buildTimer: 0, buildToken: 0, building: 0, busy: 0, query: "", drag: null, pickTarget: null, loadHash: "", loadKeep: null,
+              marksAside: [], dragDepth: 0, parked: null, loopAside: null, loopShown: null, marksHidden: false, unitsAside: null, oldVideoUrls: [] };
   const slotById = (id) => S.slots.find((s) => s.id === id) || null;
   const view = $("view");
 
@@ -67,6 +71,73 @@ const DropPage = (() => {
              problem: "", summary: "", dirty: new Set(), ui: null, ...soundDefaults(type) };
   }
   const baseName = (f) => f.replace(/\.[^.]*$/, "");
+
+  // ------------------------------------------------------------ ViSoND's Python, in a worker of this tab (drop_worker.js)
+  // The rules buildSession asks for (drop_build.js "the note rules"). The worker gets one request at a time; a request of a
+  // build that a newer build has replaced is not sent. A spike file's arrays are big: they are sent once for each file read
+  // ("load"), and let go of when its lane is gone ("forget").
+  const Rules = (() => {
+    let worker = null, ready = false, current = null, newest = 0, nextId = 1;
+    const queue = [], held = new Map();                  // held: slot -> the version of the file the worker has
+    // this worker cannot go on (Python did not start, or the worker failed): what waits for it fails, and the next request
+    // starts a new one
+    function fail(error) {
+      if (worker) worker.terminate();
+      worker = null; ready = false; held.clear();
+      const waiting = (current ? [current] : []).concat(queue.splice(0));
+      current = null;
+      for (const job of waiting) job.reject(error);
+    }
+    function open() {
+      worker = new Worker("drop_worker.js", { type: "module" });
+      worker.onmessage = (e) => {
+        if (!current || e.data.id !== current.msg.id) return;
+        const job = current; current = null;
+        if (e.data.ok) job.resolve(e.data.out); else job.reject(new Error(e.data.error));
+        pump();
+      };
+      worker.onerror = (e) => fail(new Error(e.message || "Python could not start"));
+      // the first thing a new worker is asked, ahead of what waits: whether Python started
+      queue.unshift({ msg: { id: nextId++, type: "hello" }, build: null, transfer: [], resolve: () => { ready = true; }, reject: fail });
+    }
+    function pump() {
+      if (!current && queue.length && !worker) open();
+      while (!current && queue.length) {
+        const job = queue.shift();
+        if (job.build !== null && job.build < newest) { job.reject(Object.assign(new Error("replaced by a newer build"), { stale: true })); continue; }
+        current = job;
+        worker.postMessage(job.msg, job.transfer);
+      }
+    }
+    const send = (msg, build = null, transfer = []) => new Promise((resolve, reject) => {
+      queue.push({ msg: { id: nextId++, ...msg }, build, transfer, resolve, reject });
+      pump();
+    });
+    return {
+      start() { if (!worker) open(); pump(); },
+      ready: () => ready,
+      newBuild: (n) => { newest = n; },
+      // the lanes of spikes there are now: the files of the others are let go of
+      keep(slots) {
+        const gone = [...held.keys()].filter((k) => !slots.includes(k));
+        if (!gone.length) return;
+        for (const k of gone) held.delete(k);
+        send({ type: "forget", keep: [...held.keys()] }).catch(() => {});
+      },
+      forBuild: (build) => ({
+        pulse: (times, rows, rateLo, rateHi) => send({ type: "pulse", times, rows, rateLo, rateHi }, build),
+        spikes(l, settings) {
+          if (held.get(l.id) !== l.dataVersion) {        // (kept even if a newer build replaces this one)
+            held.set(l.id, l.dataVersion);
+            const times = l.times.slice(), unitIdx = l.unitIdx.slice();
+            send({ type: "load", slot: l.id, version: l.dataVersion, times, unitIdx, unitIds: l.unitIds }, null, [times.buffer, unitIdx.buffer])
+              .catch(() => held.delete(l.id));
+          }
+          return send({ type: "spikes", slot: l.id, version: l.dataVersion, offset: l.offset, i0: l.i0, settings }, build);
+        },
+      }),
+    };
+  })();
 
   // ------------------------------------------------------------ the status line, the placeholder
   function setStatus(text, kind = "") { const s = $("status"); s.textContent = text; s.className = kind; }
@@ -137,7 +208,10 @@ const DropPage = (() => {
       // each cluster of the units is a track with an instrument and a sound switch of its own in Sound settings (as many as this build
       // has tracks); the lane's own menu and box stand for all of them, and say so when the tracks differ
       const nT = S.built.player.tracks.length, progs = snd.spikes.progs, ons = snd.spikes.ons;
-      if (Array.isArray(progs) && progs.length === nT && Array.isArray(ons) && ons.length === nT) {
+      // the viewer's tracks are clusters of the sort it was built with: after a change of sort or of the number of clusters
+      // (a build still on its way), their instruments and switches are not the new clusters'
+      if (sp.sortBy !== s.sortBy || Number(sp.clusters) !== Number(s.clusters)) { /* (only the note length, below) */ }
+      else if (Array.isArray(progs) && progs.length === nT && Array.isArray(ons) && ons.length === nT) {
         if (!s.dirty.has("program") && progs.every((p) => Number.isInteger(p))) { s.trackProg = progs.every((p) => p === progs[0]) ? null : progs.slice(); take("program", progs[0]); }
         if (!s.dirty.has("sound")) { s.trackOn = ons.every((x) => x === ons[0]) ? null : ons.slice(); take("sound", ons.some(Boolean)); }
       } else {
@@ -214,9 +288,11 @@ const DropPage = (() => {
       const L = liveOf();                       // (null until the document of this build is there)
       if (L && L.error) { clearInterval(iv); hideBusy(); showPlaceholder("The viewer could not open this: " + L.error); setStatus(L.error, "err"); }
       else if (L && L.ready) {
-        clearInterval(iv); S.viewerReady = true; hideBusy(); hidePlaceholder();
+        clearInterval(iv); S.viewerReady = true; hidePlaceholder();
+        if (!S.building) hideBusy();             // (a newer build on its way keeps the cover: this viewer is to be replaced)
         restoreKeep(L, keep);
-        L.onSound = () => { absorbFromViewer(); syncAll(); };        // a change in Sound settings shows in the column at once
+        // a change in Sound settings shows in the column at once; one made while a build is on its way builds again after it
+        L.onSound = () => { absorbFromViewer(); syncAll(); if (S.building) scheduleBuild(); };
         for (const u of S.oldVideoUrls.splice(0)) if (!S.video || u !== S.video.url) URL.revokeObjectURL(u);
         const n = S.built.info.lanes.length;
         setStatus(`${n === 1 ? "1 lane" : n + " lanes"}, ${num(S.built.info.lanes.reduce((a, l) => a + l.notes, 0))} notes.`);
@@ -628,7 +704,7 @@ const DropPage = (() => {
   // or was): the session is what a fresh build of the slots gives (drop_build.js sessionEnd), without building again.
   function videoOffsetChanged() {
     const L = live(), b = S.built;
-    if (L && S.viewerReady && !S.buildTimer && !L.saving && b && b.version === S.viewerVersion && b.player.video) {
+    if (L && S.viewerReady && !S.buildTimer && !S.building && !L.saving && b && b.version === S.viewerVersion && b.player.video) {
       const end = B.sessionEnd(b.built, { ...b.player.video, offset_s: S.video.offset });
       if (!(end * B.FS < B.TIME_LIMIT)) { scheduleBuild(); return; }             // (the build says what is wrong with it)
       L.setVideoOffset(S.video.offset);
@@ -644,7 +720,7 @@ const DropPage = (() => {
   }
   function laneSpec(s) {
     const base = { id: s.id, type: s.type, name: s.name, file: s.dataFile || s.fileName, offset: s.offset === "" ? 0 : Number(s.offset), sound: s.sound,
-                   noteMs: Number(s.noteMs), velocity: Number(s.velocity), times: s.data.times };
+                   noteMs: Number(s.noteMs), velocity: Number(s.velocity), times: s.data.times, dataVersion: s.dataVersion };
     if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote), drumPick: s.drumPick };
     if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume };
     return { ...base, program: Number(s.program), unitIds: s.data.unitIds, unitIdx: s.data.unitIdx,
@@ -673,33 +749,56 @@ const DropPage = (() => {
     return `${id}:${ids.length}:${h >>> 0}`;
   }
 
-  function rebuild() {
+  async function rebuild() {
     const Lsave = live();
     if (Lsave && Lsave.saving) {         // a clip is being saved from this viewer: building now would take it away; build after
       setStatus("A clip is being saved: the page is built again when it is done.");
       scheduleBuild(500);
       return;
     }
-    for (const s of S.slots) { s.problem = ""; s.notes = []; }
-    if (S.video) S.video.problem = "";
     // a slot's numbers count when they are of its kind (a kind just changed is read again first)
     const ready = S.slots.filter((s) => s.data && !s.parseError && (s.data.kind === "spikes") === (s.type === "spikes"));
     if (!S.template) { setStatus("Waiting for the scale tables from the server…"); return; }
+    const build = ++S.buildToken;
+    Rules.newBuild(build);
+    Rules.keep(S.slots.filter((s) => s.type === "spikes" && s.data).map((s) => s.id));
     if (!ready.length) {
+      for (const s of S.slots) { s.problem = ""; s.notes = []; }
+      if (S.video) S.video.problem = "";
       unloadView(); S.built = null;
       showPlaceholder(DEFAULT_PLACEHOLDER);
       syncAll(); setStatus(S.slots.some((s) => s.parseError) ? "Nothing to show yet: see the messages on the lanes." : "");
       return;
     }
-    let res;
-    try { res = B.buildSession({ title: "ViSoND, your data", lanes: ready.map(laneSpec), video: videoSpec(), settings: pulseSettings(), template: S.template }); }
-    catch (e) {
+    const lanes = ready.map(laneSpec), video = videoSpec(), settings = pulseSettings();
+    // Python works out the notes: on a big file it takes seconds, so the viewer is covered and says so
+    const wait = ready.some((s) => s.type !== "drum") ? setTimeout(() => {
+      const L = live();                       // (a clip being saved shows its own progress in the viewer)
+      if (build === S.buildToken && !(L && L.saving)) showBusy(Rules.ready() ? "Working out the notes…" : "Starting Python (a few seconds, the first time)…");
+    }, 150) : 0;
+    let res, failed = null;
+    S.building++;
+    try { res = await B.buildSession({ title: "ViSoND, your data", lanes, video, settings, template: S.template, rules: Rules.forBuild(build) }); }
+    catch (e) { failed = e; }
+    finally { S.building--; clearTimeout(wait); }
+    // a newer change, or one still waiting to be built: its build is what the page shows
+    if (build !== S.buildToken || S.buildTimer) return;
+    hideBusy();
+    const Lnow = live();
+    if (Lnow && Lnow.saving) {                // a clip begun while Python worked: the page is built again after it
+      setStatus("A clip is being saved: the page is built again when it is done.");
+      scheduleBuild(500);
+      return;
+    }
+    for (const s of S.slots) { s.problem = ""; s.notes = []; }
+    if (S.video) S.video.problem = "";
+    if (failed) {
       // (buildSession names every problem of a lane or the video; a throw is a fault of the page. No viewer is left showing an
       // older build than the column: the next change builds again from the slots.)
-      console.error(e);
+      console.error(failed);
       unloadView(); S.built = null;
-      showPlaceholder(`The page could not be built: ${e.message || e}`);
-      syncAll(); setStatus(`Could not build the page (${e.message || e}).`, "err");
+      showPlaceholder(`The page could not be built: ${failed.message || failed}`);
+      syncAll(); setStatus(`Could not build the page (${failed.message || failed}).`, "err");
       return;
     }
     for (const p of res.problems) {
@@ -781,7 +880,8 @@ const DropPage = (() => {
   }
   function tryLive(slot) {
     const L = live(), b = S.built;
-    if (!L || !b || !S.viewerReady || b.version !== S.viewerVersion || !slot.data || S.buildTimer || L.saving) return false;     // (a viewer still loading will not have this change; one saving a clip waits)
+    // (a viewer still loading will not have this change, nor will a build on its way; one saving a clip waits)
+    if (!L || !b || !S.viewerReady || b.version !== S.viewerVersion || !slot.data || S.buildTimer || S.building || L.saving) return false;
     const bl = b.built.find((l) => l.id === slot.id);
     if (!bl || bl.type === "spikes") return false;
     const { i0, t } = B.laneEvents(slot.data.times, slot.offset, bl.type);
@@ -855,6 +955,7 @@ const DropPage = (() => {
 
   async function start() {
     wire();
+    Rules.start();                       // (Python starts while the person finds their files)
     try {
       const r = await fetch("drop_template.json");
       if (!r.ok) throw new Error("HTTP " + r.status);
@@ -875,7 +976,7 @@ const DropPage = (() => {
       const t0 = performance.now();
       const iv = setInterval(() => {
         const L = liveOf();
-        const settled = !S.busy && !S.buildTimer && !(S.video && S.video.reading) && (S.built ? (S.viewerReady || (L && L.error)) : true);
+        const settled = !S.busy && !S.buildTimer && !S.building && !(S.video && S.video.reading) && (S.built ? (S.viewerReady || (L && L.error)) : true);
         if (settled) { clearInterval(iv); resolve(); }
         else if (performance.now() - t0 > timeoutMs) { clearInterval(iv); reject(new Error("the page did not settle")); }
       }, 40);
@@ -884,5 +985,5 @@ const DropPage = (() => {
 
   start();
   return { S, edit, view, addFiles, newSlot, renderSlots, rebuild, scheduleBuild, whenIdle, parseSlot, setVideo, clearVideo, tryLive, slotById, live,
-           setQuery: (q) => { S.query = q; }, absorbFromViewer, syncAll, laneSpec, makeSlotEl, TYPES };
+           setQuery: (q) => { S.query = q; }, absorbFromViewer, syncAll, laneSpec, makeSlotEl, TYPES, rules: Rules };
 })();
