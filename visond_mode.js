@@ -191,7 +191,8 @@ const VisondMode = {
   <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) open on ${open} in C: each fish's rows are shifted up by
   its own number of semitones, then each note moves to a note of the scale and key inside its own octave, the way
   Ableton Live's Scale effect does it, so with a scale of fewer than twelve notes neighboring rows often play the same note,
-  and each fish keeps its range. No row is silent. The picture does not change.<br><br>
+  and each fish keeps its range. No row is silent. Under each fish in <b>Sound settings</b> are its range now, <b>Notes</b> (its rows,
+  in rate order, cut into that many equal runs, each a note of the scale from its lowest${VISOND.default_lane_notes ? `; ${VISOND.default_lane_notes} when the page opens` : ""}) and <b>Octave</b>. The picture does not change.<br><br>
   <b>Video:</b> above the lanes. It shows the frame at the time under the pointer, otherwise at the middle of the view;
   while playing it follows the playhead. Drag the bar under it to change its height (double-click: back).<br>
   The view and the sound settings are saved in the address, so they can be bookmarked.`;
@@ -397,7 +398,8 @@ const VisondMode = {
   be switched off, given another instrument${VISOND.lane_volume ? ` or turned up or down with its own small slider` : ""}.<br><br>
   <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) open on ${esc(open)} in C: each lane's rows are shifted up by its own
   number of semitones, then each note moves to a note of the scale and key inside its own octave, the way Ableton Live's Scale
-  effect does it, so with a scale of fewer than twelve notes neighboring rows often play the same note. The picture does not change.<br><br>
+  effect does it, so with a scale of fewer than twelve notes neighboring rows often play the same note. Under each sounding lane are its range now, <b>Notes</b> (its rows cut into that many equal
+  runs, each a note of the scale from its lowest) and <b>Octave</b>. The picture does not change.<br><br>
   <b>Video:</b> above the lanes. It shows the frame at the time under the pointer, otherwise at the middle of the view;
   while playing it follows the playhead. Drag the bar under it to change its height (double-click: back).<br>
   Right-click a lane to hide it; its room goes to the video, until the video fills the window's width.<br>
@@ -431,7 +433,9 @@ const VisondMode = {
   at once. <b>Scale</b> and <b>Key</b> (in <b>Sound settings</b>) are shared by all areas. A notice over the picture warns when
   there are more notes than the synth can hold. Hiding an area does not silence it.` : `${VISOND.pitch_by === "order" ? "Units next to each other in the order of the picture share a note" : "Units that fire alike share a note"}; <b>Notes</b> (in <b>Sound settings</b>) sets how
   many notes the units are shared among${VISOND.cuts ? "; in this view the units' order can come from its windows alone while their notes come from the whole recording, so a unit higher up can be lower in pitch" : VISOND.pitch_order === "none" ? "; units are put on the picture in the order of their numbers, not by how alike they fire, so a unit higher up can be lower in pitch" : ", and a unit higher on the picture is never lower in pitch" + (VISOND.pitch_order === "track" ? " (within its track: each track runs through the notes from its own bottom unit)" : "")}.`}
-  Each track has its own instrument.${sn ? " Each inhalation plays one note, higher for faster sniffing: each step of sniffing rate is the next note of the units' <b>Scale</b> and <b>Key</b>, from the sniffs' own <b>Lowest note</b> up (<b>Sniffs</b> in <b>Sound settings</b>)." : ""}${evs.length ? " " +
+  <b>Flip note order</b> (in <b>Sound settings</b>) turns the notes over${VISOND.track_pitch ? " within each area" : ""}: a unit that played
+  the highest note plays the lowest. The picture does not change.${VISOND.track_pitch ? "" : " Under each track there are its range now, its own <b>Notes</b> and its <b>Octave</b>."}
+  Each track has its own instrument.${sn ? " Each inhalation plays one note, higher for faster sniffing: the rows of sniffing rate, in equal runs, take the sniffs' <b>Notes</b> (12 when the page opens), counted up the units' <b>Scale</b> and <b>Key</b> from the sniffs' own <b>Lowest note</b> (<b>Sniffs</b> in <b>Sound settings</b>)." : ""}${evs.length ? " " +
     evs.map((e) => e.silent ? `Each ${e.noun} is marked on its lane (${e.label}), with no sound.<br>` : `Each ${e.noun} plays one drum sound (${e.label}: note ${e.drum_note} of the standard drum kit${VISOND.drum_samples && (VISOND.drum_samples.sounds || []).some((s) => (s.gm || []).includes(e.drum_note)) ? `, played by the sample <b>${VISOND.drum_samples.sounds.find((s) => (s.gm || []).includes(e.drum_note)).name}</b>, which stands for it` : ""}; <b>Drums</b> in <b>Sound settings</b> switches it off or changes it).`).join(" ") : ""}${evs.length && VISOND.drum_samples ? ` The <b>Drums</b> menus also offer the drum samples <b>${VISOND.drum_samples.name}</b>: a sample plays once, to its own end, at its own pitch.` : ""}${sn && VISOND.drum_samples && (VISOND.drum_samples.instruments || []).length ? ` The sniffs' <b>Instrument</b> menu also offers the ${VISOND.drum_samples.instruments.length} samples of ${[...new Set(VISOND.drum_samples.instruments.map((q) => q.group || VISOND.drum_samples.name))].map((g) => `<b>${g}</b>`).join(" and ")}: each sniff plays the sample at its note's pitch (faster for a higher note), once, to its end.` : ""}
   All spikes sound, whichever the picture shows.${audio ? ` In <b>Sound settings</b>, <b>Song</b> (off when the page opens) plays
   the recording's own sound along with the picture, at the Speed you chose, as a tape does: slower is also lower in pitch.

@@ -6,9 +6,11 @@
 //    per second of listening); zoom does not change it.
 //  - Pitch. Units are lumped into notes by ViSoND/webview.py (K-means on the similarity axis);
 //    note number i plays the i-th pitch of the chosen scale from the lowest note up, from pitch
-//    tables that visond.py wrote.
-//  - Each track plays on its own MIDI channel with its own instrument; sniffs on one more, each step of
-//    sniffing rate the next note of the units' Scale and Key from the sniffs' lowest note (Matt, 2026-12-10).
+//    tables that visond.py wrote; with the Flip note order box ticked, the i-th from the top of the
+//    notes in use down.
+//  - Each track plays on its own MIDI channel with its own instrument; sniffs on one more, their rows of
+//    sniffing rate (in equal runs) the sniffs' Notes, 12 (Matt, 2026-12-19), of the units' Scale and Key from
+//    the sniffs' lowest note (Matt, 2026-12-10).
 //  - Lanes of events (player.json "events": blinks, gaze shifts) play one General MIDI drum note
 //    each (a hand clap, a bass drum), all on channel 9, the drum channel; each lane can be switched
 //    off and given another drum sound. A session with drum samples (player.json "drum_samples", Matt,
@@ -61,13 +63,16 @@ const VisondPlayer = (() => {
 
   // The opening settings. Matt, 2026-12-03: speed 1/5; sniffs on the Melodic Tom (program 117); ring 127
   // (the most a MIDI controller can say; he asked for 128); "a new note cuts the same note" off.
-  const DEF = { speed: 0.2, vol: 0.7, scale: "Pentatonic Major", root: "C", notes: 15, low: 48,
+  // Matt, 2026-12-19: the sniffs open on 12 notes ("default to 12"; a lane of a session may open on a number of its own,
+  // player.json "default_lane_notes": the fish, 12).
+  const DEF = { speed: 0.2, vol: 0.7, scale: "Pentatonic Major", root: "C", notes: 15, low: 48, flip: false,
                 len: 10, ring: 127, retrig: false, cap: 350, reverb: false, sniffOn: true,
-                sniffProg: 117, sniffLow: 36, sniffVol: 0.7, songOn: false, spikesOn: true, songVol: 0.7,
+                sniffProg: 117, sniffLow: 36, sniffNotes: 12, sniffVol: 0.7, songOn: false, spikesOn: true, songVol: 0.7,
                 laneScale: "", laneRoot: "C" };       // piano-roll lanes of rates: setup() opens them on the session's default_lane_scale; "" is no Scale control (lanes of named pitches)
   const cfg = { ...DEF, on: [], prog: [] };
+  let opening = {};          // the Notes the page opens on (an address keeps them only when they differ)
 
-  let S = null;              // { ctx, synth, master }
+  let S = null;             // { ctx, synth, master }
   let loading = null, failed = "";
   let playing = false, A = null, raf = 0, suspendTimer = 0, flushTimer = 0, frames = 0;
   let loop = null;                  // { a, b }: the stretch Play repeats, in recording seconds, or null
@@ -179,6 +184,33 @@ const VisondPlayer = (() => {
   // lanes of rates have a Scale control (player.json "scale_maps"); lanes of named pitches play them as they are
   const scaled = () => !!VISOND.scale_maps && Object.keys(VISOND.scale_maps).length > 0;
   const hasUnits = () => VISOND.raster !== false;
+  // The Flip note order box (Matt, 2026-12-19: "I want the flip box in the bespoke pages"): each unit's note counted from
+  // the other end of the notes in use, within its area in an area session, as the drop-in page does within each cluster.
+  // Not on the drop-in page (VISOND.drop), which has its own box and sends the player its notes already turned over.
+  const canFlip = () => hasUnits() && !VISOND.drop;
+  // Each track (cluster) of a units picture with its own Notes and Octave, on the pages whose tracks share the notes
+  // (an area page has its own octave and notes for each area, in the Areas menu)
+  const perTrack = () => hasUnits() && !areas();
+  const OCT_OFFSETS = [-4, -3, -2, -1, 0, 1, 2, 3, 4];
+  // pitches moved k octaves, as far as they stay MIDI notes (0 to 127); -1 (a silent row) stays
+  function shiftOctaves(pitches, k) {
+    const p = pitches.filter((x) => x >= 0);
+    if (!k || !p.length) return pitches;
+    const by = 12 * Math.max(-Math.floor(Math.min(...p) / 12), Math.min(Math.floor((127 - Math.max(...p)) / 12), k));
+    return pitches.map((x) => (x < 0 ? x : x + by));
+  }
+  // The units' axis title can say which end of the picture has which note (Niell: "99 the lowest note"; area sessions:
+  // "highest note on top"), so it turns over with the box. True when a title changed.
+  function turnAxisTitles() {
+    let turned = false;
+    for (const L of Object.values(LAY)) {
+      if (!L.axis) continue;
+      if (L.axisAsMade === undefined) L.axisAsMade = L.axis;
+      const t = cfg.flip ? L.axisAsMade.replace(/\b(highest|lowest)(?= note)/g, (w) => (w === "highest" ? "lowest" : "highest")) : L.axisAsMade;
+      if (t !== L.axis) { L.axis = t; turned = true; }
+    }
+    return turned;
+  }
   const rollChannel = (l) => channelOf((hasUnits() ? nTracks() + 1 : 0) + l);
 
   // ------------------------------------------------------------ pitch
@@ -194,8 +226,32 @@ const VisondPlayer = (() => {
     while (top > ladder.length) { k = Math.min(k - 1, ladder.length); g = VISOND.groups[k]; top = Math.max(...g) + 1; }
     let start = lowerBound(ladder, c.low), moved = false;
     if (start + top > ladder.length) { start = ladder.length - top; moved = true; }
-    return { pitch: Int16Array.from(g, (i) => ladder[start + i]), notes: top, fewer: k < asked,
-             moved, low: ladder[start], high: ladder[start + top - 1] };
+    const pitch = Int16Array.from(g, (i) => ladder[start + (c.flip ? top - 1 - i : i)]);
+    const per = trackPitches(c, ladder, pitch);
+    return { pitch, per, notes: top, fewer: k < asked, moved, low: ladder[start], high: ladder[start + top - 1] };
+  }
+  // Each track's own Notes and Octave (Matt, 2026-12-19: "for all the ephys, I want independent control of the note range
+  // and octave offset for all clusters"): with Notes set, the track's units are lumped into that many notes by K-means on
+  // their own part of the axis (player.json "track_notes", webview.track_notes), counted up the scale from the track's
+  // lowest note under the shared Notes; then the track moves by its Octave. pitch (one for each row) is changed in place;
+  // returns each track's number of notes and its range.
+  function trackPitches(c, ladder, pitch) {
+    const per = [];
+    for (let t = 0; t < nTracks(); t++) {
+      const rows = [];
+      for (let r = 0; r < pitch.length; r++) if (VISOND.row_track[r] === t) rows.push(r);
+      if (!rows.length) { per.push({ notes: 0 }); continue; }
+      const own = c.trackNotes && VISOND.track_notes ? c.trackNotes[t] : 0;
+      if (own) {
+        const sets = VISOND.track_notes[t], idx = sets[Math.min(own, sets.length) - 1], top = Math.max(...idx) + 1;
+        const from = Math.min(lowerBound(ladder, Math.min(...rows.map((r) => pitch[r]))), ladder.length - top);
+        rows.forEach((r, j) => { pitch[r] = ladder[from + (c.flip ? top - 1 - idx[j] : idx[j])]; });
+      }
+      const mine = shiftOctaves(rows.map((r) => pitch[r]), c.trackOct ? c.trackOct[t] || 0 : 0);
+      rows.forEach((r, j) => { pitch[r] = mine[j]; });
+      per.push({ notes: new Set(mine).size, low: Math.min(...mine), high: Math.max(...mine) });
+    }
+    return per;
   }
   // An area session: each area's units (rows, top to bottom) are lumped into at most c.nmax[a] notes (the session's
   // similarity groups for that number), and play that many steps of the Scale and Key, counted from the Key's note in
@@ -213,7 +269,7 @@ const VisondPlayer = (() => {
       while (top > ladder.length) { k--; g = sets[k - 1]; top = Math.max(...g) + 1; }
       let start = lowerBound(ladder, 12 * (c.oct[a] + 1) + ROOTS.indexOf(c.root)), moved = false;
       if (start + top > ladder.length) { start = ladder.length - top; moved = true; }
-      for (let j = 0; j < g.length; j++) pitch[row + j] = ladder[start + g[j]];
+      for (let j = 0; j < g.length; j++) pitch[row + j] = ladder[start + (c.flip ? top - 1 - g[j] : g[j])];
       if (plays) for (const j of TP.picks[a][k - 1]) plays[row + j] = 1;
       row += g.length;
       per.push({ notes: top, low: ladder[start], high: ladder[start + Math.max(0, top - 1)], moved });
@@ -227,20 +283,24 @@ const VisondPlayer = (() => {
   // spikes' tuning). If the steps do not all fit above it, the lowest note moves down, as the units' does. A session
   // with no scale tables (no units) steps by semitones from the lowest note, as before.
   function sniffMap(c) {
-    const sn = VISOND.sniff, n = sn ? sn.n_bins || sn.bins.reduce((m, b) => Math.max(m, b + 1), 0) : 0;
+    const sn = VISOND.sniff, n = sniffBins();
+    // the sniffs' Notes (Matt, 2026-12-19: "everything is too damn rangey"): the rate rows cut into that many runs as
+    // equal as can be, run i playing the i-th note from the Lowest note (0: a note for each row)
+    const m = sn && c.sniffNotes ? Math.min(c.sniffNotes, n) : n, step = (b) => Math.floor((b * m) / n);
     const ladder = VISOND.ladders && VISOND.ladders[c.scale] && VISOND.ladders[c.scale][c.root];
     if (!ladder) {
-      const pitch = Int16Array.from({ length: n }, (_, b) => Math.min(127, Math.max(0, c.sniffLow + b)));
-      return { pitch, n, low: pitch[0], high: pitch[n - 1], moved: false };
+      const pitch = Int16Array.from({ length: n }, (_, b) => Math.min(127, Math.max(0, c.sniffLow + step(b))));
+      return { pitch, n, notes: m, low: pitch[0], high: pitch[n - 1], moved: false };
     }
     let start = lowerBound(ladder, c.sniffLow), moved = false;
-    if (start + n > ladder.length) { start = Math.max(0, ladder.length - n); moved = true; }
-    const pitch = Int16Array.from({ length: n }, (_, b) => ladder[Math.min(ladder.length - 1, start + b)]);
-    return { pitch, n, low: pitch[0], high: pitch[n - 1], moved };
+    if (start + m > ladder.length) { start = Math.max(0, ladder.length - m); moved = true; }
+    const pitch = Int16Array.from({ length: n }, (_, b) => ladder[Math.min(ladder.length - 1, start + step(b))]);
+    return { pitch, n, notes: m, low: pitch[0], high: pitch[n - 1], moved };
   }
+  const sniffBins = () => (VISOND.sniff ? VISOND.sniff.n_bins || VISOND.sniff.bins.reduce((m, b) => Math.max(m, b + 1), 0) : 0);
   let sniffMemo = { key: null, m: null };
   const sniffPitch = (c, bin) => {
-    const key = `${c.scale}|${c.root}|${c.sniffLow}`;
+    const key = `${c.scale}|${c.root}|${c.sniffLow}|${c.sniffNotes}`;
     if (sniffMemo.key !== key) sniffMemo = { key, m: sniffMap(c) };
     return sniffMemo.m.pitch[bin];
   };
@@ -553,10 +613,21 @@ const VisondPlayer = (() => {
     const map = c.laneScale && VISOND.scale_maps[c.laneScale];
     if (!map) return r.pitch;
     const root = ROOTS.indexOf(c.laneRoot);
-    return Array.from({ length: r.n_rows }, (_, row) => {
+    let pitch = Array.from({ length: r.n_rows }, (_, row) => {
       const incoming = row + 1 + r.shift, above = ((incoming - root) % 12 + 12) % 12;
       return incoming - above + map[above];
     });
+    // the lane's own Notes and Octave (Matt, 2026-12-19, of the fish page: "What is the note range across the scale? can I
+    // set that please?"): with Notes set, the lane's rows, in rate order, are cut into that many runs as equal as can be
+    // (as rate bins that much wider would), run i playing the i-th note of the Scale and Key from the lane's lowest note;
+    // then the lane moves by its Octave
+    const l = rolls().indexOf(r), own = c.rollNotes ? c.rollNotes[l] || 0 : 0;
+    if (own) {
+      const ladder = VISOND.ladders[c.laneScale][c.laneRoot], n = Math.min(own, r.n_rows);
+      const from = Math.min(lowerBound(ladder, pitch[0]), ladder.length - n);
+      pitch = pitch.map((_, row) => ladder[from + Math.floor((row * n) / r.n_rows)]);
+    }
+    return shiftOctaves(pitch, c.rollOct ? c.rollOct[l] || 0 : 0);
   }
   // A lane of notes made at several rates (player.json rolls[].rates, and .rate, the one it opens on; Matt, 2026-12-17, on the Datta page: "give an option to
   // adjust the note resolution ... I'd like to hear em with more notes", "note rate"). The lane's own lists are the rate it opens on; another rate's are worked
@@ -1170,14 +1241,28 @@ const VisondPlayer = (() => {
     return ` · playing at ${speedText()} · ${S.synth.voiceCount} sounds now` + sources.map((x) => (x.status ? x.status() : "")).join("") +
       (song ? " · song" : "") + (au && au.failed ? ` · song audio could not load: ${au.failed}` : "") + loopText + noteText;
   }
+  // each track's or lane's range now, as the label of its Notes and Octave line
+  function showRanges() {
+    const els = document.querySelectorAll("#vsound [data-range]");
+    if (!els.length) return;
+    const said = (lo, hi, k) => `${noteName(lo)} to ${noteName(hi)}, ${k} note${k === 1 ? "" : "s"}`;
+    const m = perTrack() ? pitchMap(cfg) : null;
+    for (const el of els) {
+      const [, kind, i] = el.dataset.range.match(/^(track|lane)(\d+)$/);
+      if (kind === "track") { const x = m.per[+i]; el.textContent = x.notes ? said(x.low, x.high, x.notes) : ""; continue; }
+      const p = lanePitches(rolls()[+i], cfg).filter((q) => q >= 0);
+      el.textContent = p.length ? said(Math.min(...p), Math.max(...p), new Set(p).size) : "";
+    }
+  }
   function showNow() {
+    showRanges();
     const el = document.getElementById("vnow");
     if (!el) return;
     if (areas()) {
       el.textContent = `Each ${noun()}'s octave${areas().volume === undefined ? " and number of notes" : ", number of notes and volume"}: the ${Noun()}s menu.` +
         (playing ? ` Sounds playing now: ${S.synth.voiceCount} of at most ${cfg.cap}.` : "");
       const sn = document.getElementById("vsniffnow");
-      if (sn && VISOND.sniff) { const q = sniffMap(cfg); sn.textContent = `${q.n} notes, ${noteName(q.low)} to ${noteName(q.high)}, in the Scale and Key above`; }
+      if (sn && VISOND.sniff) { const q = sniffMap(cfg); sn.textContent = `${q.notes} notes, ${noteName(q.low)} to ${noteName(q.high)}, in the Scale and Key above`; }
       return;
     }
     const m = pitchMap(cfg);
@@ -1188,7 +1273,7 @@ const VisondPlayer = (() => {
     const sn = document.getElementById("vsniffnow");
     if (sn && VISOND.sniff) {
       const s = sniffMap(cfg);
-      sn.textContent = `${s.n} notes, ${noteName(s.low)} to ${noteName(s.high)}, in the Scale and Key above` +
+      sn.textContent = `${s.notes} notes, ${noteName(s.low)} to ${noteName(s.high)}, in the Scale and Key above` +
         (s.moved ? " (lowest note moved down so they fit)" : "");
     }
   }
@@ -1203,6 +1288,7 @@ const VisondPlayer = (() => {
     if (S) S.spikes.gain.setTargetAtTime(outGain(cfg), S.ctx.currentTime, 0.02);
     if (S && song) song.bus.gain.setTargetAtTime(cfg.songVol, S.ctx.currentTime, 0.02);
     map = pitchMap(cfg);
+    if (canFlip() && turnAxisTitles()) { computeLayout(); requestRender(); }
     applyRollRates();
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
     if (areas() && typeof showTracks === "function") showTracks(cfg.show, cfg.maxRate, false, drawnOnly(map));
@@ -1331,11 +1417,19 @@ const VisondPlayer = (() => {
     cfg.rollProg = rolls().map((r) => r.program);
     cfg.rollVol = rolls().map((r) => r.volume_cc);       // each lane's MIDI volume (the sliders of a session with lane_volume start on these)
     cfg.rollRate = rolls().map((r) => (r.rates ? r.rate : null));      // each lane's notes a second, for a lane that has rates
+    // each lane's own Notes (0: all its rows) and Octave; the sniffs' Notes, at most one for each rate row
+    cfg.rollNotes = rolls().map((r) => Math.min(VISOND.default_lane_notes || 0, r.n_rows));
+    cfg.sniffNotes = Math.min(DEF.sniffNotes, sniffBins());
+    opening = { sniffNotes: cfg.sniffNotes, rollNotes: cfg.rollNotes.join(".") };
+    cfg.rollOct = rolls().map(() => 0);
+    cfg.trackNotes = Array(nTracks()).fill(0);           // each track's (0: the shared Notes, no octave)
+    cfg.trackOct = Array(nTracks()).fill(0);
     if (scaled()) cfg.laneScale = openingLaneScale();    // lanes of rates play in a scale from the start
     cfg.ring = VISOND.ring ?? DEF.ring;                  // a session may open on another release
     if (Array.isArray(VISOND.speeds) && VISOND.speeds.length) SPEEDS = VISOND.speeds.map(([v, t]) => [+v, String(t)]);
     if (VISOND.default_speed > 0) cfg.speed = VISOND.default_speed;     // ... and on another speed
     readSettings(pendingHash);
+    if (canFlip()) turnAxisTitles();     // (the viewer lays the page out after this)
     applyRollRates();
     rollPitch = rolls().map((r) => lanePitches(r, cfg));
 
@@ -1391,6 +1485,12 @@ const VisondPlayer = (() => {
       return bind(c, key, i, (e) => e.checked);
     };
     const instruments = VISOND.soundfont.presets.map(([p, n]) => [p, n]);
+    const flipRow = () => {
+      if (!canFlip()) return;
+      // (no noun(): the public pages' older players do not have it)
+      row("Flip note order", box("flip")).title = `Ticked: ${areas() ? `within each ${areas().noun || "area"}, ` : ""}each unit's note is counted from the other end, ` +
+        "so a unit that played the highest note plays the lowest. The picture does not change.";
+    };
 
     // Speed: in the bar next to Play, where it is in reach while playing. It takes effect at once.
     const speed = document.createElement("label");
@@ -1407,6 +1507,10 @@ const VisondPlayer = (() => {
     } else {
       row(hasSniffs() ? "Spike volume" : "Volume", range("vol", 0, 1.5, 0.05));
     }
+    // a line under a track's or lane's row: its range (the label, showRanges fills it), its Notes and its Octave
+    const octaves = OCT_OFFSETS.map((v) => [v, v ? `${v > 0 ? "+" : "−"}${Math.abs(v)} octave${Math.abs(v) > 1 ? "s" : ""}` : "0 octaves"]);
+    const counts = (most, first) => [[0, first], ...Array.from({ length: most }, (_, k) => [k + 1, `${k + 1} note${k ? "s" : ""}`])];
+    const rangeRow = (key, ...els) => { const r = row("", ...els); r.firstChild.dataset.range = key; };
     if (rolls().length) {
       if (scaled()) {
         head2("Pitch");
@@ -1427,6 +1531,8 @@ const VisondPlayer = (() => {
         const rw = row(r.label, ...els);
         if (VISOND.lane_volume) rw.firstChild.style.flex = "0 0 52px";       // (the lanes' names are short)
         if (r.rates) row(`${r.label} a second`, select(r.rates.map((q) => [q.per_s, `${q.per_s}`]), "rollRate", l, (e) => +e.value));
+        if (scaled() && !VISOND.drop) rangeRow(`lane${l}`, select(counts(r.n_rows, "all rows"), "rollNotes", l, (e) => +e.value),
+                                               select(octaves, "rollOct", l, (e) => +e.value));
       });
     }
     if (hasUnits()) {
@@ -1436,11 +1542,17 @@ const VisondPlayer = (() => {
     if (!areas()) {               // an area session sets these per area, in the Areas menu
     row("Notes", number("notes", 1, VISOND.n_units, 1));
     row("Lowest note", select(Array.from({ length: 85 }, (_, i) => [i + 12, noteName(i + 12)]), "low", undefined, (e) => +e.value));
+    flipRow();
     const now = document.createElement("div"); now.id = "vnow"; panel.appendChild(now);
     head2("Spikes");
-    for (let i = 0; i < nTracks(); i++)
+    for (let i = 0; i < nTracks(); i++) {
       row(`${trackName(i)} (${VISOND.tracks[i].units} units)`, box("on", i), select(instruments, "prog", i, (e) => +e.value));
+      // (a session without the tracks' note tables has the Octave alone)
+      const own = VISOND.track_notes ? [select(counts(VISOND.track_notes[i].length, "as above"), "trackNotes", i, (e) => +e.value)] : [];
+      rangeRow(`track${i}`, ...own, select(octaves, "trackOct", i, (e) => +e.value));
+    }
     } else {
+      flipRow();
       const now = document.createElement("div"); now.id = "vnow"; panel.appendChild(now);
       // a track's volume slider (i undefined: the top row's, for every track)
       const slider = (i) => {
@@ -1483,6 +1595,7 @@ const VisondPlayer = (() => {
       }
       row("Instrument", box("sniffOn"), s);
       if (hasSniffs()) row("Sniff volume", range("sniffVol", 0, 1.5, 0.05));
+      row("Notes", select(counts(sniffBins(), `${sniffBins()}, one per rate`), "sniffNotes", undefined, (e) => +e.value));
       row("Lowest note", select(Array.from({ length: 85 }, (_, i) => [i + 12, noteName(i + 12)]), "sniffLow", undefined, (e) => +e.value));
       if (hasUnits()) {           // (styled as #vnow, here: index.html is left as it is)
         const now = document.createElement("div"); now.id = "vsniffnow"; now.style.cssText = "margin-top:4px;font-size:12px";
@@ -1508,6 +1621,11 @@ const VisondPlayer = (() => {
   let pendingHash = null;
   function toHash(p) {
     for (const k of KEYS) p.set("v" + k, typeof cfg[k] === "boolean" ? +cfg[k] : cfg[k]);
+    if (canFlip() && cfg.flip) p.set("vflip", 1);                  // (written only when ticked: other addresses are as before)
+    // (the Notes of the sniffs and lanes when not the ones the page opens on; the others only when set)
+    if (cfg.sniffNotes !== opening.sniffNotes) p.set("vsniffNotes", cfg.sniffNotes);
+    if (cfg.rollNotes.join(".") !== opening.rollNotes) p.set("vrollNotes", cfg.rollNotes.join("."));
+    for (const k of ["trackNotes", "trackOct", "rollOct"]) if (cfg[k] && cfg[k].some((x) => x)) p.set("v" + k, cfg[k].join("."));
     for (const e of VISOND.events || []) if (!e.silent) { p.set("v" + evOn(e), +cfg[evOn(e)]); p.set("v" + evNote(e), cfg[evNote(e)]); }
     p.set("von", cfg.on.map((x) => +x).join(""));
     p.set("vprog", cfg.prog.join("."));
@@ -1534,6 +1652,15 @@ const VisondPlayer = (() => {
     if (Object.hasOwn(VISOND.ladders, p.get("vscale") || "")) cfg.scale = p.get("vscale");
     if (ROOTS.includes(p.get("vroot"))) cfg.root = p.get("vroot");
     for (const k of ["retrig", "reverb", "sniffOn", "songOn", "spikesOn"]) if (p.has("v" + k)) cfg[k] = p.get("v" + k) === "1";
+    if (canFlip() && p.has("vflip")) cfg.flip = p.get("vflip") === "1";
+    const sniffN = p.has("vsniffNotes") ? Number(p.get("vsniffNotes")) : NaN;       // (0: one for each rate row)
+    if (Number.isInteger(sniffN) && sniffN >= 0 && sniffN <= sniffBins()) cfg.sniffNotes = sniffN;
+    const each = (k, lo, hi) => {       // a list with a number for each track or lane
+      const a = (p.get("v" + k) || "").split(".").map(Number);
+      if (p.has("v" + k) && a.length === cfg[k].length && a.every((x) => Number.isInteger(x) && x >= lo && x <= hi)) cfg[k] = a;
+    };
+    if (perTrack()) { each("trackNotes", 0, 36); each("trackOct", OCT_OFFSETS[0], OCT_OFFSETS[OCT_OFFSETS.length - 1]); }
+    if (rolls().length && !VISOND.drop) { each("rollNotes", 0, 256); each("rollOct", OCT_OFFSETS[0], OCT_OFFSETS[OCT_OFFSETS.length - 1]); }
     for (const e of VISOND.events || []) {
       if (e.silent) continue;
       if (p.has("v" + evOn(e))) cfg[evOn(e)] = p.get("v" + evOn(e)) === "1";
@@ -1582,9 +1709,13 @@ const VisondPlayer = (() => {
          (has ? inst && inst.name === o : cfg.sniffProg === (Number.isInteger(o) ? o : 117)) && cfg.sniffLow === (kick ? KICK_C_LOW : 36),
          `program ${cfg.sniffProg}${inst ? " (" + inst.name + ")" : ""}, lowest note ${cfg.sniffLow}`);
     }
+    if (!/[#&]v(sniffNotes|rollNotes)=/.test(location.hash))       // (an address that sets them is a saved view)
+      ok("the sniffs open on 12 notes, and each lane on the session's own number (all its rows when it names none)",
+         cfg.sniffNotes === Math.min(12, sniffBins()) && cfg.rollNotes.every((x, l) => x === Math.min(VISOND.default_lane_notes || 0, rolls()[l].n_rows)),
+         `sniffs ${cfg.sniffNotes}, lanes ${cfg.rollNotes.join(" ")}`);
 
     for (const c of VISOND.checks) {
-      const m = pitchMap({ ...cfg, scale: c.scale, root: c.root, notes: c.notes, low: c.low });
+      const m = pitchMap({ ...cfg, flip: false, trackNotes: null, trackOct: null, scale: c.scale, root: c.root, notes: c.notes, low: c.low });
       ok(`pitches equal visond.py's: ${c.scale}, ${c.root}, ${c.notes} notes from ${c.low}`,
          !m.moved && !m.fewer && c.pitch_by_row.every((p, r) => m.pitch[r] === p));
     }
@@ -1592,7 +1723,7 @@ const VisondPlayer = (() => {
       let bad = 0, tried = 0;
       const up = !!(areas() && areas().flip);      // (notes that rise down each track: the drop-in page's "flip note order")
       for (const scale of Object.keys(VISOND.ladders)) for (const notes of [1, 7, 15, n]) for (const low of [12, 48, 96]) {
-        const m = pitchMap({ ...cfg, scale, root: "A", notes, low });
+        const m = pitchMap({ ...cfg, flip: false, trackNotes: null, trackOct: null, scale, root: "A", notes, low });
         tried++;
         if (m.pitch.length !== n || [...m.pitch].some((p) => !(p >= 0 && p <= 127))) bad++;
         for (let r = 1; r < n; r++)       // (tracks that are not bands of the similarity axis: within a track)
@@ -1601,19 +1732,106 @@ const VisondPlayer = (() => {
       ok(`every scale and note count: pitches 0 to 127${VISOND.pitch_order === "none" ? " (the rows are in no pitch order: units sorted by number)" : `, never ${up ? "falling" : "rising"} down the picture` + (VISOND.pitch_order === "track" ? " (within each track)" : "")}`,
          bad === 0, `${bad} of ${tried} bad`);
     }
+    ok("Flip note order: a box in Sound settings where there are units, and not on the drop-in page (which has its own)",
+       !!document.querySelector('#vsound [data-key="flip"]') === canFlip(), `box wanted: ${canFlip()}`);
+    if (canFlip()) {
+      // ticked, each row's note is the mirror of its note unticked: its step of the scale counted from the other end of
+      // the notes in use (of its area's, in an area session). Unticked and ticked use the same notes
+      let bad = 0, tried = 0;
+      for (const scale of Object.keys(VISOND.ladders)) for (const notes of [1, 7, 15, n]) for (const low of [12, 48, 96]) {
+        const c = { ...cfg, trackNotes: null, trackOct: null, scale, root: "A", notes, low }, lad = VISOND.ladders[scale].A;
+        const a = pitchMap({ ...c, flip: false }).pitch, b = pitchMap({ ...c, flip: true }).pitch;
+        const part = (r) => (areas() ? VISOND.row_track[r] : 0), ends = new Map();     // the lowest and highest step in use
+        for (let r = 0; r < n; r++) { const s = lad.indexOf(a[r]), e = ends.get(part(r)) || [s, s]; ends.set(part(r), [Math.min(e[0], s), Math.max(e[1], s)]); }
+        tried++;
+        if (b.length !== n || [...b].some((p, r) => lad.indexOf(a[r]) + lad.indexOf(p) !== ends.get(part(r))[0] + ends.get(part(r))[1])) bad++;
+      }
+      ok(`Flip note order: in every scale and note count, each unit's note is counted from the other end of the notes in use${areas() ? ", within its area" : ""}`,
+         bad === 0, `${bad} of ${tried} bad`);
+      const was = cfg.flip, q = new URLSearchParams();
+      cfg.flip = true; toHash(q); cfg.flip = false; readSettings(q);
+      const kept = cfg.flip;
+      cfg.flip = was;
+      ok("Flip note order: the address keeps it (vflip=1)", q.get("vflip") === "1" && kept === true, `${q.get("vflip")}, read back ${kept}`);
+      // a units' axis title that names the highest or lowest note names the other when ticked, and reads as before unticked
+      const titles = () => Object.values(LAY).filter((L) => L.axis).map((L) => L.axis);
+      cfg.flip = false; changed(); const off = titles();
+      cfg.flip = true; changed(); const on = titles();
+      cfg.flip = false; changed(); const again = titles();
+      cfg.flip = was; changed();
+      const names = (t) => /(highest|lowest) note/.test(t);
+      ok("Flip note order: a units' axis title that names the highest or lowest note names the other when ticked, and reads as before unticked",
+         on.every((t, i) => (names(off[i]) ? t !== off[i] && names(t) : t === off[i])) && again.join() === off.join(), JSON.stringify([off, on]));
+    }
     // the sniffs follow the units' Scale and Key (Matt, 2026-12-10)
     if (VISOND.sniff && hasUnits()) {
       const n_ = sniffMap(cfg).n;
       let bad = 0, tried = 0;
       for (const scale of Object.keys(VISOND.ladders)) for (const root of ROOTS) for (const low of [12, 36, 61, 96]) {
-        const c = { ...cfg, scale, root, sniffLow: low }, m = sniffMap(c), lad = VISOND.ladders[scale][root], s0 = lad.indexOf(m.pitch[0]);
+        const c = { ...cfg, scale, root, sniffLow: low, sniffNotes: 0 }, m = sniffMap(c), lad = VISOND.ladders[scale][root], s0 = lad.indexOf(m.pitch[0]);
         tried++;
         if (m.pitch.length !== n_ || s0 < 0 || [...m.pitch].some((p, b) => p !== lad[s0 + b] || p !== sniffPitch(c, b)) ||
             (m.moved ? m.pitch[n_ - 1] !== lad[lad.length - 1] : m.pitch[0] !== lad[lowerBound(lad, low)])) bad++;
       }
-      const chrom = VISOND.ladders["Chromatic (12-tone)"] ? sniffMap({ ...cfg, scale: "Chromatic (12-tone)", root: "C", sniffLow: 36 }) : null;
+      const chrom = VISOND.ladders["Chromatic (12-tone)"] ? sniffMap({ ...cfg, scale: "Chromatic (12-tone)", root: "C", sniffLow: 36, sniffNotes: 0 }) : null;
       ok(`sniffs: in every scale, key and lowest note, rate step b plays the b-th note of the scale and key from the first at or above the lowest note (moved down when the ${n_} steps do not fit); Chromatic from C2 is C2 + b`,
          bad === 0 && (!chrom || [...chrom.pitch].every((p, b) => p === 36 + b)), `${bad} of ${tried} bad`);
+    }
+
+    // each track's, lane's and the sniffs' own Notes and Octave (Matt, 2026-12-19: "too damn rangey")
+    {
+      const runs = (list, notes) => { const k = notes.map((p) => list.filter((q) => q === p).length); return Math.max(...k) - Math.min(...k) <= 1; };
+      const rising = (list) => list.every((p, i) => i === 0 || p >= list[i - 1]);
+      const uniq = (list) => [...new Set(list)].sort((a, b) => a - b);
+      const only = (list, i, v) => list.map((_, j) => (j === i ? v : 0));
+      if (perTrack()) {
+        const c = { ...cfg, flip: false, scale: "Pentatonic Major", root: "C", notes: VISOND.default_notes, low: 48, trackNotes: null, trackOct: null };
+        const lad = VISOND.ladders[c.scale].C, base = pitchMap(c).pitch, zero = cfg.trackOct.map(() => 0);
+        const t = VISOND.tracks.reduce((b, x, i) => (x.units > VISOND.tracks[b].units ? i : b), 0);
+        const mine = [], rest = [];
+        for (let r = 0; r < n; r++) (VISOND.row_track[r] === t ? mine : rest).push(r);
+        const up = pitchMap({ ...c, trackOct: only(zero, t, 1) }).pitch;
+        ok(`a track's Octave moves its own units, an octave up, and no others (${trackName(t)})`,
+           rest.every((r) => up[r] === base[r]) && mine.every((r) => up[r] === base[r] + 12), `${mine.length} units`);
+        if (VISOND.track_notes) {
+          const k = Math.min(3, VISOND.track_notes[t].length), idx = VISOND.track_notes[t][k - 1];
+          const own = pitchMap({ ...c, trackNotes: only(zero, t, k) }).pitch, got = mine.map((r) => own[r]);
+          const from = lad.indexOf(Math.min(...mine.map((r) => base[r])));
+          ok(`a track's Notes lumps its own units into that many notes of the scale from its lowest, and no others (${trackName(t)}, ${k} notes)`,
+             rest.every((r) => own[r] === base[r]) && got.every((p, j) => p === lad[from + idx[j]]) && uniq(got).length === new Set(idx).size &&
+             (VISOND.pitch_order === "none" || rising([...got].reverse())), `notes ${uniq(got).join(", ")}`);
+        }
+      }
+      if (scaled() && !VISOND.drop) {
+        const c = { ...cfg, laneScale: "Pentatonic Major", laneRoot: "C", rollNotes: null, rollOct: null }, lad = VISOND.ladders[c.laneScale].C;
+        const base = rolls().map((r) => lanePitches(r, c)), zero = rolls().map(() => 0);
+        const own = rolls().map((r) => lanePitches(r, { ...c, rollNotes: only(zero, 0, 5) })), up = lanePitches(rolls()[0], { ...c, rollOct: only(zero, 0, 1) });
+        const want = lad.slice(lad.indexOf(base[0][0]), lad.indexOf(base[0][0]) + Math.min(5, rolls()[0].n_rows));
+        ok("a lane's Notes: its rows, in rate order, play that many notes of the scale from its lowest, in equal runs; other lanes as before",
+           uniq(own[0]).join() === want.join() && rising(own[0]) && runs(own[0], want) && own.slice(1).every((x, i) => x.join() === base[i + 1].join()),
+           `${own[0].join(" ")}`);
+        ok("a lane's Octave moves it an octave up", up.join() === base[0].map((p) => p + 12).join(), `${up.join(" ")}`);
+      }
+      if (VISOND.sniff && hasUnits()) {
+        const c = { ...cfg, scale: "Pentatonic Major", root: "C", sniffLow: 36, sniffNotes: 0 }, lad = VISOND.ladders[c.scale].C;
+        const k = Math.min(5, sniffBins()), got = Array.from(sniffMap({ ...c, sniffNotes: k }).pitch), want = lad.slice(lad.indexOf(36), lad.indexOf(36) + k);
+        ok("the sniffs' Notes: the rate rows play that many notes from the Lowest note, in equal runs, higher for faster sniffing",
+           uniq(got).join() === want.join() && rising(got) && runs(got, want), `${got.join(" ")}`);
+      }
+      const kinds = ["sniffNotes", "trackNotes", "trackOct", "rollNotes", "rollOct"], lanes = scaled() && !VISOND.drop;
+      const keep = kinds.map((k) => cfg[k]);
+      cfg.sniffNotes = VISOND.sniff && hasUnits() ? 4 : 0;          // set only what this page has a control for
+      cfg.trackNotes = only(cfg.trackNotes, 0, perTrack() && VISOND.track_notes ? 1 : 0);
+      cfg.trackOct = only(cfg.trackOct, 0, perTrack() ? -1 : 0);
+      cfg.rollNotes = only(cfg.rollNotes, 0, lanes ? 2 : 0);
+      cfg.rollOct = only(cfg.rollOct, 0, lanes ? -1 : 0);
+      const set = JSON.stringify(kinds.map((k) => cfg[k])), q = new URLSearchParams();
+      toHash(q);
+      cfg.sniffNotes = 0; for (const k of kinds.slice(1)) cfg[k] = cfg[k].map(() => 0);
+      readSettings(q);
+      const got = JSON.stringify(kinds.map((k) => cfg[k]));
+      kinds.forEach((k, i) => { cfg[k] = keep[i]; });
+      ok("the address keeps each track's, lane's and the sniffs' Notes and Octave", got === set, got);
     }
 
     const sim = (name, t0, span, W, speed, stalls) => {
@@ -2652,7 +2870,9 @@ const VisondPlayer = (() => {
     if (!TP) return { passed: 0, total: 0, checks, error: "not an area session" };
     const keep = JSON.parse(JSON.stringify(cfg)), n = VISOND.n_units, nA = nTracks();
     const rowsOf = []; { let r = 0; for (let a = 0; a < nA; a++) { const m = TP.notes[a][0].length; rowsOf.push([r, r + m]); r += m; } }
-    const restore = () => { for (const k of Object.keys(cfg)) delete cfg[k]; Object.assign(cfg, JSON.parse(JSON.stringify(keep))); };
+    // (these checks are of the notes unflipped; test() checks the Flip note order box. It is put back at the end)
+    const restore = () => { for (const k of Object.keys(cfg)) delete cfg[k]; Object.assign(cfg, JSON.parse(JSON.stringify(keep)), { flip: false }); };
+    cfg.flip = false;
     try {
       {   // the page's pitches against visond.py's own rule, for the session's settings
         const bad = [];
@@ -2811,7 +3031,7 @@ const VisondPlayer = (() => {
     } catch (err) {
       ok("the area self-test ran", false, String(err && err.stack || err));
     } finally {
-      restore(); showTracks(cfg.show, cfg.maxRate); map = pitchMap(cfg); syncUI(); requestRender(); scheduleHash();     // (the address too)
+      restore(); cfg.flip = keep.flip; showTracks(cfg.show, cfg.maxRate); map = pitchMap(cfg); syncUI(); requestRender(); scheduleHash();     // (the address too)
     }
     return { passed: checks.filter((c) => c.pass).length, total: checks.length, checks };
   }
