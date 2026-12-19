@@ -126,6 +126,7 @@ const DropPage = (() => {
       },
       forBuild: (build) => ({
         pulse: (times, rows, rateLo, rateHi) => send({ type: "pulse", times, rows, rateLo, rateHi }, build),
+        session: (json) => send({ type: "session", json }, build),
         spikes(l, settings) {
           if (held.get(l.id) !== l.dataVersion) {        // (kept even if a newer build replaces this one)
             held.set(l.id, l.dataVersion);

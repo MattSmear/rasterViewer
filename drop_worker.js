@@ -1,7 +1,8 @@
 // browser_visond, drop-in page: ViSoND's Python, run in a worker of this tab (drop_page.js starts it).
 //
-// The note rules of the drop-in page (which note each event plays; which units are shown, in what order and clusters) are
-// ViSoND's own Python, ViSoND/standard.py with webview.py and builders/, run here by Pyodide (Python built for browsers).
+// The note rules of the drop-in page (which note each event plays; which units are shown, in what order and clusters) and
+// the writing of the session's files are ViSoND's own Python, ViSoND/standard.py with webview.py and builders/, run here by
+// Pyodide (Python built for browsers).
 // Pyodide and the Python files come from this page's own server (pyodide/ and py.zip: ViSoND/tools/serve_drop.py), and
 // nothing is asked of any other server. A dropped file's numbers stay in this tab: a spike file is kept in Python's
 // memory here ("load") while its lane is there. A module worker: Pyodide refuses a classic one.
@@ -42,7 +43,7 @@ self.onmessage = async (e) => {
       // (a box left empty is None in Python: null would arrive as a value of its own)
       out = plain(standard.pulse_of(python.toPy(m.times), m.rows, m.rateLo ?? undefined, m.rateHi ?? undefined));
       for (const l of out.lanes) if (l.rows) { l.rows = l.rows.slice(); transfer.push(l.rows.buffer); }
-    }
+    } else if (m.type === "session") out = plain(standard.session_json(m.json));
     self.postMessage({ id: m.id, ok: true, out }, transfer);
   } catch (err) {
     self.postMessage({ id: m.id, ok: false, error: String((err && err.message) || err) });

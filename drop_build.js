@@ -1,8 +1,8 @@
 // browser_visond, drop-in page: what is done with the files a person drops in.
 //
-// No page, no network: reading the files (text in, numbers out), checking the lanes, and writing the session. Which note
-// each event plays, and how the units are ordered and clustered, is worked out by ViSoND's own Python (ViSoND/standard.py),
-// given to buildSession as spec.rules. The drop page (drop_page.js) calls this in the person's own browser tab, and
+// No page, no network: reading the files (text in, numbers out) and checking the lanes. Which note each event plays, how the
+// units are ordered and clustered, and the session's files are ViSoND's own Python (ViSoND/standard.py), given to
+// buildSession as spec.rules. The drop page (drop_page.js) calls this in the person's own browser tab, and
 // tools/test_drop_build.js calls it in deno. Nothing here reads or sends a file anywhere.
 //
 // Three kinds of lane (Matt, 2026-12-09, "straight event->drum, and pulse interval plot to pitch", and the neurons-as-notes
@@ -27,8 +27,8 @@
 // into note groups, the units' similarity) is said in the page's Help.
 //
 // buildSession() turns the lanes into the five files the viewer fetches (player.json, meta.json, ticks.u32, rows.u16,
-// orderings.json), in memory, in the form ViSoND/webview.py writes them (export_rolls for lanes alone, export for a
-// units raster); the viewer is not changed. tools/test_drop_build.js checks the result against what Python writes.
+// orderings.json), in memory; standard.session writes the three JSON files with webview.py's own pieces, so the viewer is
+// not changed. tools/test_drop_build.js checks the result against what Python writes.
 "use strict";
 
 const DropBuild = (() => {
@@ -393,6 +393,7 @@ const DropBuild = (() => {
   //   rules.pulse(times, rows, rateLo, rateHi)   times: each pulse lane's; standard.pulse's answer
   //   rules.spikes(lane, settings)               lane: the spikes lane (times, unitIdx, unitIds, offset, i0);
   //                                              standard.spikes' answer
+  //   rules.session(json)                        what the session is written from; standard.session's three files
   // In the page they run in a worker of this tab (drop_worker.js); in the tests, in Python on this Mac.
   // What the spikes lane asks for, with the page's starting values where nothing is chosen
   function spikeSettings(l) {
@@ -425,12 +426,6 @@ const DropBuild = (() => {
   }
 
   // ------------------------------------------------------------ the session
-  const range = (n) => Array.from({ length: n }, (_, i) => i);
-  const bincount = (ticks, minlength) => {
-    const out = new Array(minlength).fill(0);
-    for (let i = 0; i < ticks.length; i++) { const b = Math.floor(ticks[i] / FS); if (b >= 0 && b < minlength) out[b]++; }
-    return out;
-  };
   const inRange = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
   // The viewer holds time as whole samples of 1/30000 s in 32 bits (2^32 samples: 39.8 hours); a lane or a video must end a
   // million samples (33 s) before that, so that a note's length or a spike's last sample still fits.
@@ -620,77 +615,37 @@ const DropBuild = (() => {
     const tEnd = sessionEnd(lanes, video);
     if (!(tEnd * FS < 2 ** 32)) throw new Error("the session's end is past what the viewer holds");     // (each part was checked above)
 
-    // --- the hidden rows (lanes alone) or the units (a spikes lane): what meta.json, ticks.u32 and rows.u16 describe
+    // --- what the page's Python writes the session from (standard.session): the pulse and drum lanes, and either the units a
+    // spikes lane made (standard.spikes) or, for a page of lanes alone, its hidden rows
     const labelOf = (l, i) => shortLabel(l.name, `Lane ${i + 1}`);
-    const rolls = pulseLanes.map((l) => {
-      const label = shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), n = l.kept;
-      const rows = Array.from(l.rowsOf.subarray(l.i0 - 1));    // event i (from 1) has the rate of the gap before it: rates[i - 1]
-      const pitch = range(rowsN).map((r) => r + l.low);        // chromatic: each row a half step up from the lowest note
-      return { key: l.key, label, noun: "event", n_rows: rowsN, edges_hz: pulseInfo.edges, times_s: Array.from(l.t), rows,
-               velocity: new Array(n).fill(l.velocity), dur_ms: new Array(n).fill(Number(l.noteMs)), pitch, silent: 0,
-               program: l.program, shift: l.low - 1, note_map: range(12), volume_db: 0, volume_cc: inRange(l.volume, 0, 127) ? l.volume : 127, pan: 0, pan_cc: 64 };
-    });
+    const rolls = pulseLanes.map((l) => ({
+      key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), n_rows: rowsN, edges: pulseInfo.edges, low: l.low,
+      program: l.program, volume: inRange(l.volume, 0, 127) ? l.volume : 127, note_ms: Number(l.noteMs), velocity: l.velocity,
+      times_s: Array.from(l.t), rows: Array.from(l.rowsOf.subarray(l.i0 - 1)) }));   // event i (from 1) has the rate of the gap before it: rates[i - 1]
     const events = drumLanes.map((l) => ({ key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), noun: "event",
       times_s: Array.from(l.t), drum_note: l.drumNote, note_ms: Number(l.noteMs), velocity: l.velocity }));
     const laneOrder = lanes.filter((l) => l.type !== "spikes").map((l) => (l.type === "pulse" ? "roll_" : "events_") + l.key);
 
-    let ticks, rows, n, meta, player;
-    const baseMeta = { dataset: spec.title || "browser_visond, your data", fs: FS, t_start: 0.0 };
-    const palette = (k) => (T.state_palette && T.state_palette[String(k)]) || Array.from({ length: k }, () => "#4C72B0");
-    let spikesTrackOn = null;
+    let ticks, rows, n, raster = null, hidden = null, spikesTrackOn = null;
     if (spikesLane) {
-      // a units raster: one row for every unit shown, from the top in the order standard.py made, each cluster a band of rows and a
-      // track (the segments, the colors and the Sound settings' rows)
-      const l = spikesLane, an = l.an;
-      ticks = an.ticks; rows = an.rows; n = an.n;
-      const K = an.K, track = an.label, segments = [], segStart = new Array(n), segEnd = new Array(n);
-      for (let a = 0; a < n;) {
-        let z = a + 1;
-        while (z < n && track[z] === track[a]) z++;
-        segments.push({ probe: track[a], shank: 0, start: a, end: z });
-        for (let q = a; q < z; q++) { segStart[q] = a; segEnd[q] = z; }
-        a = z;
-      }
-      meta = { ...baseMeta, n_rows: n, n_spikes: ticks.length, t_end: tEnd, rate_percentile_bin_s: 1.0, rate_percentile_bins: an.pctBins,
-        rows: { cluster: an.unitNumber.slice(), probe: track.slice(), shank: new Array(n).fill(0), y_um: new Array(n).fill(0.0),
-                r0: an.r0, seg_start: segStart, seg_end: segEnd, rate_p05: an.p05, rate_p95: an.p95 },
-        segments, probe_hues: palette(K),
-        pop_rate_1s: bincount(ticks, Math.ceil(tEnd) + 1), colormaps: T.colormaps };
-      const at = lanes.indexOf(l) + 1;
+      // a units raster: one row for every unit shown, from the top in the order standard.py made, each cluster a band of rows and a track
+      const l = spikesLane, { ticks: t, rows: r, ...an } = l.an;
+      ticks = t; rows = r; n = an.n;
+      const K = an.K, at = lanes.indexOf(l) + 1;
       const names = K === 1 ? [shortLabel(l.name, `Lane ${at}`, TRACK_LABEL_MAX)]
         : Array.from({ length: K }, (_, i) => { const sfx = ` ${i + 1}`; return shortLabel(l.name, `Lane ${at}`, TRACK_LABEL_MAX - sfx.length) + sfx; });
       // each track opens on the lane's instrument and sound switch, unless the person's own settings for these tracks are given
       const progs = Array.isArray(l.trackPrograms) && l.trackPrograms.length === K && l.trackPrograms.every((p) => inRange(p, 0, 127))
         ? l.trackPrograms.slice() : new Array(K).fill(l.program);
       spikesTrackOn = Array.isArray(l.trackOn) && l.trackOn.length === K ? l.trackOn.map(Boolean) : new Array(K).fill(l.sound !== false);
-      const bySimilarity = an.sortUsed !== "number";
-      player = { format: "browser_visond-1", title: baseMeta.dataset, n_units: n, raster: true,
-        tracks: names.map((name, i) => ({ id: i, units: an.sizes[i], name, program: progs[i] })),
-        row_track: track.slice(), similarity_by_row: an.place.map((p) => Math.round(p * 1e6) / 1e6), pitch_order: "track",
-        pitch_by: bySimilarity ? "similarity" : "order", groups: {}, default_notes: Math.min(DEFAULTS.notes, n),
-        // each cluster is a track with a volume, an octave and a number of notes of its own, as each area of the area page: the
-        // viewer's Areas menu (visond_player.js), here named Clusters, with a volume for each (the max mean firing rate stays in
-        // the left column; a saved MIDI file keeps a channel for each cluster and lane)
-        track_pitch: { noun: "cluster", max_notes: MAX_CLUSTER_NOTES, default_notes: DEFAULTS.notes, default_octave: DEFAULT_OCTAVE,
-          volume: 127, max_rate_row: false, merge_midi: false, notes: an.notes, ...(an.flip ? { flip: true } : {}),
-          ...(an.picks ? { picks: an.picks, ...(an.showUnplayed ? { show_unplayed: true } : {}) } : {}) },
-        note_ms: Number(l.noteMs), velocity: l.velocity };
+      raster = { ...an, names, programs: progs, note_ms: Number(l.noteMs), velocity: l.velocity };
     } else {
       // lanes alone: the page draws no units; every event is a "spike" of a hidden row so that the page has a clock and a count
       const hr = hiddenRows(lanes);
       ticks = hr.ticks; rows = hr.rows; n = hr.n;
-      const names = pulseLanes.map((l) => shortLabel(l.name, "Lane")).concat(drumLanes.length ? ["Drums"] : []);
-      meta = { ...baseMeta, n_rows: n, n_spikes: ticks.length, t_end: tEnd,
-        rows: { cluster: range(n), probe: range(n), shank: new Array(n).fill(0), y_um: new Array(n).fill(0.0),
-                r0: hr.counts.map((c) => c / tEnd), seg_start: range(n), seg_end: range(n).map((i) => i + 1) },
-        segments: range(n).map((i) => ({ probe: i, shank: 0, start: i, end: i + 1 })), probe_hues: palette(n),
-        pop_rate_1s: bincount(ticks, Math.ceil(tEnd) + 1), colormaps: T.colormaps };
-      const g = {};
-      for (let k = 1; k <= n; k++) g[String(k)] = range(n).map((i) => Math.min(n - 1 - i, k - 1));
-      player = { format: "browser_visond-1", title: baseMeta.dataset, n_units: n, raster: false,
-        tracks: names.map((name, i) => ({ id: i, units: 1, name })), row_track: range(n), similarity_by_row: range(n).map((i) => n - 1 - i),
-        pitch_order: "none", pitch_by: "similarity", groups: g, default_notes: n,
-        note_ms: pulseLanes.length ? Number(pulseLanes[0].noteMs) : DEFAULTS.pulse.noteMs, velocity: DEFAULTS.pulse.velocity };
+      hidden = { names: pulseLanes.map((l) => shortLabel(l.name, "Lane")).concat(drumLanes.length ? ["Drums"] : []),
+                 ticks: Array.from(ticks), rows: Array.from(rows),
+                 note_ms: pulseLanes.length ? Number(pulseLanes[0].noteMs) : DEFAULTS.pulse.noteMs, velocity: DEFAULTS.pulse.velocity };
     }
 
     const info = {
@@ -705,36 +660,18 @@ const DropBuild = (() => {
           unitsOverRate: l.an.overRate, maxRate: l.an.maxRate, rateIgnored: l.an.rateIgnored, tooBig: l.an.tooBig ?? null,
           oneUnit: !!l.an.picks, oneUnitAsked: l.an.oneUnit, showUnplayed: !!l.an.picks && l.an.showUnplayed, flip: l.an.flip } : {}) })),
       pulse: pulseInfo, tEnd, hiddenRows: spikesLane ? 0 : n, spikes: !!spikesLane };
-    Object.assign(player, {
-      rolls: rolls.length ? rolls : null, events: events.length ? events : null, sniff: null, breathing: false, audio: null, spectrogram: null,
-      ladders: pentatonic(T.ladders), scale_maps: rolls.length ? pentatonic(T.scale_maps, [LANE_OPENING]) : {}, lane_checks: [], soundfont: T.soundfont, video: videoInfo(video),
-      checks: [], view_s: 0, lane_order: laneOrder,
-      // as on the other pages (Matt, 2026-12-17: "a sound settings panel exactly the same as the other pages"): the Fischer TR-808 samples
-      // in the Drums menus, when the server has them (serve_drop.py), and a volume slider for each pulse lane (the fish page's)
-      ...(T.drum_samples ? { drum_samples: T.drum_samples } : {}), lane_volume: rolls.length > 0,
+
+    // --- the files: player.json, meta.json and orderings.json are written by ViSoND's Python (standard.session, with
+    // webview.py's own pieces); ticks.u32 and rows.u16 are the arrays in hand
+    const written = await spec.rules.session(JSON.stringify({
+      title: spec.title || "browser_visond, your data", t_end: tEnd, template: T, video, rolls, events, lane_order: laneOrder, raster, lanes: hidden,
       drop: { version: 1, lanes: info.lanes, pulse: pulseInfo && { rows: pulseInfo.rows, lo: pulseInfo.lo, hi: pulseInfo.hi, widened: pulseInfo.widened,
               userLo: pulseInfo.userLo, userHi: pulseInfo.userHi }, spikes: !!spikesLane, unmuted: lanes.filter((l) => l.sound !== false).map((l) => l.key),
-              trackOn: spikesTrackOn } });
-    const bySim = !!spikesLane && spikesLane.an.sortUsed !== "number";
-    const files = {
-      "player.json": JSON.stringify(player), "meta.json": JSON.stringify(meta),
-      "ticks.u32": ticks.buffer, "rows.u16": rows.buffer,
-      "orderings.json": JSON.stringify({ orderings: [{ key: "visond", label: bySim ? "ViSoND similarity" : "ViSoND",
-        axis: !spikesLane ? "lanes" : bySim ? `Units in ViSoND similarity order${spikesLane.an.K > 1 ? "; color = track" : ""}` : "Units in the order of their numbers", isort: range(n) }] }),
-    };
+              trackOn: spikesTrackOn } }));
+    const player = JSON.parse(written.player), meta = JSON.parse(written.meta);
+    const files = { "player.json": written.player, "meta.json": written.meta, "ticks.u32": ticks.buffer, "rows.u16": rows.buffer,
+                    "orderings.json": written.orderings };
     return { ok: true, problems, files, player, meta, laneOrder, info, ticks, rows, built: lanes };
-  }
-  // The scales the page's Scale menus offer: the five-note ones (Matt, 2026-12-17: "just the pentatonic ones in the menu", then "I want
-  // the chinese and ethiopian"): those visond.py names "Pentatonic ...", "Chinese ..." and "Ethiopian ...". The pulse lanes' menu keeps
-  // the half steps they open on.
-  const LANE_OPENING = "Chromatic (12-tone)";
-  const pentatonic = (scales, keep = []) => Object.fromEntries(Object.entries(scales || {}).filter(([name]) => /^(Pentatonic|Chinese|Ethiopian) /.test(name) || keep.includes(name)));
-  // what the page needs to know about the video
-  function videoInfo(v) {
-    if (!v) return null;
-    const o = { url: v.url, name: v.name, bytes: v.bytes, offset_s: Number(v.offset_s || 0), codec: v.codec || null,
-                width: v.width, height: v.height, fps: v.fps || null, duration_s: v.duration_s };
-    return o;
   }
 
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
