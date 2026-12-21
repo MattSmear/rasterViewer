@@ -4,7 +4,7 @@
 // What is saved: the plot area as on screen (video, lanes and their names, units, axes, color bar, the line), without
 // the menu bar, the panels, the status line, readouts or the loop's own lines, at the screen's pixels (trimmed to even
 // numbers, as H.264 needs). 30 frames a second; frame k stands for recording time a + k x speed / 30 in the loop
-// [a, b), so the clip is (b - a) / speed long, at most 300 s (Matt, 2026-12-12: "expand the max length of a Visond save to 5 min"; it was 60 s). The sound is one pass of the loop as Play sounds it: the
+// [a, b), so the clip is (b - a) / speed long, at most 1800 s (Matt, 2026-12-20: "30 minutes"; 2026-12-12: "expand the max length of a Visond save to 5 min"; it was 60 s). The sound is one pass of the loop as Play sounds it: the
 // notes, instruments, volumes and limiter of Sound settings, and the recording's own sound only when Song is checked.
 //
 // How: each frame is drawn by the page's own drawing (visond_player.js pose: the picture holds still or scrolls as
@@ -14,7 +14,7 @@
 // (rendered off line by visond_player.js renderSound) as AAC, or as Opus where the browser cannot make AAC (Firefox;
 // Matt, 2026-12-08: "Use Opus"), held in memory and then saved by the browser to its downloads. Play stops, and the
 // page takes no clicks or keys while saving. ?cliptest=1 checks it; ?cliptest=coded also reads the coded frame numbers
-// of the made-up test video.
+// of the made-up test video; ?cliptest=long adds a real 300 s clip, ?cliptest=longest one of the longest a save may be (MAX_S).
 //
 // Zoom in first (Matt, 2026-12-14: "before playback starts you are all the way zoomed out, and then zoom in to the
 // specified window over a user selectable duration"): ticked in the menu, the video starts with 1 s on the whole
@@ -30,7 +30,11 @@
 "use strict";
 
 const Clip = (() => {
-  const FPS = 30, MAX_S = 300, MAX_MIDI_S = 4 * 3600, SOUND_BITRATE = 192000;
+  const FPS = 30, MAX_S = 1800, MAX_MIDI_S = 4 * 3600, SOUND_BITRATE = 192000;
+  // The picture and the sound of a clip are made in the tab's memory (the sound as 48 kHz stereo floats, about 23 MB a minute, held
+  // twice while it is cut for the encoder): a browser that cannot give it more says so in words, not as a RangeError.
+  const noMemory = (err) => !!err && /Array buffer allocation failed|out of memory|allocation size overflow|Invalid array length/i.test(String((err && err.message) || err));
+  const memoryError = (err, seconds) => (noMemory(err) ? new Error(`this browser ran out of memory making a clip of ${seconds.toFixed(0)} s (the picture and the sound are made in the tab's memory): shorten the loop or raise the Speed`) : err);
   const HOLD_S = 1, MAX_ZOOM_S = 30;       // a zoom in: HOLD_S on the whole recording, then the zoom (at most MAX_ZOOM_S)
   const zoomLead = (zoom) => (zoom > 0 ? HOLD_S + Math.min(MAX_ZOOM_S, zoom) : 0);        // s before the loop plays
   // the stretch shown at share u (0 to 1) of the way from stretch a to stretch b inside it: the span shrinks by the same
@@ -296,6 +300,8 @@ const Clip = (() => {
       await output.finalize();
       done = true;
       return { buffer: output.target.buffer, name: fileName(lp.a, lp.b, speed, withSound ? "mp4" : "video"), frames: k, seconds: k / FPS, width: W, height: H, sound, rendered, withSound };
+    } catch (err) {
+      throw memoryError(err, total / FPS);
     } finally {
       try {
         if (output && !done) await output.cancel().catch(() => {});
@@ -327,11 +333,13 @@ const Clip = (() => {
     try {
       const s = await Sonify.renderSound(lp.a, lp.b, speed, P.seconds);
       return { ...s, name: fileName(lp.a, lp.b, speed, "sound"), seconds: P.seconds };
+    } catch (err) {
+      throw memoryError(err, P.seconds);
     } finally { block(false); Sonify.setSaving(false); busy = false; Sonify.say("", 0); }
   }
   // The notes of the loop as a MIDI file, for the MIDI file box: { bytes, name, notes, tracks, seconds, skipped }. The notes are the
   // ones the sound is made of (Sonify.midiOf), at the Speed chosen, one track for each instrument with notes. Nothing is
-  // drawn or played, so it needs no cover; it has no 300 s limit (a MIDI file of the notes is small), only MAX_MIDI_S.
+  // drawn or played, so it needs no cover; it has no MAX_S limit (a MIDI file of the notes is small), only MAX_MIDI_S.
   function makeMidi(lead = 0) {       // lead: s of silence before the notes (the zoom in of a video saved with it)
     const lp = Sonify.loop;
     if (!lp) throw new Error("make a loop first (Shift + drag): the Save menu saves the loop");
@@ -451,7 +459,7 @@ const Clip = (() => {
     menuNote.textContent = !lp ? "Shift + drag across the lanes to choose the loop to save."
       : `Loop ${lp.a.toFixed(3)} to ${lp.b.toFixed(3)} s at ${speedWords()}: ${s.toFixed(1)} s long.` +
         (zoomed ? ` With the zoom in: ${(s + zoomed).toFixed(1)} s, silent until the loop plays.` : "") +
-        (tooLong && pictureTicked ? ` Video and sound are at most ${MAX_S} s: shorten the loop or raise the Speed.` : "") +
+        (tooLong && pictureTicked ? ` Video and sound are at most ${MAX_S / 60} minutes (${MAX_S} s): shorten the loop or raise the Speed.` : "") +
         (WAYS.filter(([k]) => choose[k]).length > 1 ? " Several files: the browser may ask once to allow several downloads; choose Allow." : "");
     menuNote.style.color = !lp || (tooLong && pictureTicked) ? "#b45309" : "";
     menuGo.disabled = busy;
@@ -530,7 +538,7 @@ const Clip = (() => {
     if (!play || button) return;
     button = document.createElement("button");
     button.id = "vclip"; button.textContent = "Save menu";
-    button.title = `Open the Save menu: the loop (Shift + drag) as video with sound, video only, sound only or a MIDI file, at the Speed chosen. Video and sound at most ${MAX_S} s.`;
+    button.title = `Open the Save menu: the loop (Shift + drag) as video with sound, video only, sound only or a MIDI file, at the Speed chosen. Video and sound at most ${MAX_S / 60} minutes.`;
     // in a narrow window (a phone) it is behind View, so that layout is as before; a page of lanes only has no View
     // button there (visond_mode.js applyLanesOnly), so there it stays in the bar
     button.className = VISOND.raster === false ? "" : "vmore";
@@ -738,17 +746,27 @@ const Clip = (() => {
       }
       // 2. refusals change nothing
       {
+        // (at speed 1/100, the lowest the address takes, a loop of 18 s is a clip of 1,800 s: the session need not be 3 hours long)
+        const sp = 0.01, loopCap = MAX_S * sp, frames = MAX_S * FPS;
         Sonify.clearLoop(); show(mid - 1, mid + 1);
         const none = await refusal();
-        cfg.speed = 0.1; Sonify.setLoop(mid - 17.5, mid + 17.5);
+        cfg.speed = sp; Sonify.setLoop(mid - (loopCap + 0.5) / 2, mid + (loopCap + 0.5) / 2);
         const before = [state.t0, state.t1].join(), long = await refusal();
-        Sonify.setLoop(mid - 15, mid + 15.0015);
+        Sonify.setLoop(mid - loopCap / 2, mid + loopCap / 2 + 0.00015);
         const before2 = [state.t0, state.t1].join(), justOver = await refusal();
-        const exact = plan(0, 30, 0.1), over = plan(0, 30.0015, 0.1);
-        check("no loop, or a clip over 300 s (350 s, and just over): refused with the reason, and nothing changes; 300 s exactly (9,000 frames) is not over",
-              /loop/.test(none) && /at most 300 s/.test(long) && /350\.0 s/.test(long) && /300\.03 s/.test(justOver) && [state.t0, state.t1].join() === before2 &&
-              before === [state.t0, state.t1].join() && !Sonify.playing && !document.getElementById("vsaving") && exact.n === 9000 && exact.seconds === 300 && over.n === 9001,
+        const exact = plan(0, loopCap, sp), over = plan(0, loopCap + 0.00015, sp);
+        check(`no loop, or a clip over ${MAX_S} s (${MAX_S + 50} s, and just over): refused with the reason, and nothing changes; ${MAX_S} s exactly (${frames.toLocaleString("en-US")} frames) is not over`,
+              /loop/.test(none) && new RegExp(`at most ${MAX_S} s`).test(long) && new RegExp(`${MAX_S + 50}\\.0 s`).test(long) && new RegExp(`${MAX_S}\\.03 s`).test(justOver) && [state.t0, state.t1].join() === before2 &&
+              before === [state.t0, state.t1].join() && !Sonify.playing && !document.getElementById("vsaving") && exact.n === frames && exact.seconds === MAX_S && over.n === frames + 1,
               { none, long, justOver, exact: exact.n, over: over.n });
+      }
+      // 2b. a clip the browser has no memory for is refused in words, and the page is left as it was
+      {
+        cfg.speed = 0.2; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.4, mid + 0.35);
+        let said = "";
+        try { await make(() => { throw new RangeError("Array buffer allocation failed"); }); } catch (err) { said = err.message; }
+        check("a clip the browser has no memory for is refused in words (not as a RangeError), and nothing is left over the page",
+              /ran out of memory/.test(said) && /shorten the loop or raise the Speed/.test(said) && !document.getElementById("vsaving") && !Sonify.posing && !busy && !Sonify.playing, { said });
       }
       // 3. a loop that fits in the view, at 1/5 speed
       cfg.speed = 0.2; show(mid - 0.6, mid + 0.6); Sonify.setLoop(mid - 0.4, mid + 0.35); render();
@@ -958,10 +976,11 @@ const Clip = (() => {
           button.click(); const shown = Clip.menu.querySelector(".vsnote").textContent; Clip.closeMenu();
           check("with no loop nothing is saved: the status line says nothing was saved and to make a loop, and the menu itself says to Shift + drag",
                 files.length === 0 && /nothing saved/.test(none) && /make a loop first/.test(none) && /Shift \+ drag/.test(shown), { none, shown });
-          cfg.speed = 0.1; Sonify.setLoop(mid - 17.5, mid + 17.5); tickOnly(["vis", "video", "sound", "midi"]);
+          const tooLongS = MAX_S + 50, tooLongSpeed = 0.01;      // (a loop of 18.5 s at 1/100 speed: 1,850 s)
+          cfg.speed = tooLongSpeed; Sonify.setLoop(mid - tooLongS * tooLongSpeed / 2, mid + tooLongS * tooLongSpeed / 2); tickOnly(["vis", "video", "sound", "midi"]);
           files = await press(); const longSaid = Sonify.status();
-          check("a loop too long for video and sound (350 s) still saves the MIDI file, and the status line says which are not saved and why",
-                (Sonify.midiOf(Sonify.loop.a, Sonify.loop.b, 0.1, 350).notes.length ? files.length === 1 && /\.mid$/.test(files[0].name) : files.length === 0 && /the MIDI file \(no note is sounded/.test(longSaid)) && /the ViSoND clip \(a clip is at most 300 s long/.test(longSaid) && /the video \(/.test(longSaid) && /the sound \(/.test(longSaid),
+          check(`a loop too long for video and sound (${tooLongS} s) still saves the MIDI file, and the status line says which are not saved and why`,
+                (Sonify.midiOf(Sonify.loop.a, Sonify.loop.b, tooLongSpeed, tooLongS).notes.length ? files.length === 1 && /\.mid$/.test(files[0].name) : files.length === 0 && /the MIDI file \(no note is sounded/.test(longSaid)) && new RegExp(`the ViSoND clip \\(a clip is at most ${MAX_S} s long`).test(longSaid) && /the video \(/.test(longSaid) && /the sound \(/.test(longSaid),
                 { files: files.map((f) => f.name), longSaid });
           // (c) each thing alone, then together
           shortLoop();
@@ -1344,30 +1363,38 @@ const Clip = (() => {
           Object.assign(cfg, cfgWere); VISOND.events.forEach((e, i) => { cfg[evOn(e)] = evWere[i]; });
         }
       }
-      if (mode === "long") {
-        // The longest clip a save may be (Matt, 2026-12-12: 5 min): 30 s of the recording at 1/10 speed, 9,000 frames, with its
-        // sound, made for real and read back. Minutes of work: only with ?cliptest=long.
-        cfg.speed = 0.1; show(mid - 20, mid + 20); Sonify.setLoop(mid - 15, mid + 15);
+      if (mode === "long" || mode === "longest") {
+        // A long clip, with its sound, made for real and read back. long: 30 s of the recording at 1/10 speed, 300 s, 9,000 frames (the
+        // longest a save was from 2026-12-12 to 2026-12-20). longest: the longest a save may be (Matt, 2026-12-20: "30 minutes"), MAX_S s,
+        // 54,000 frames: 30 minutes of the recording at its own speed where the session is that long, else the loop that fits at the
+        // speed that makes MAX_S s (1/100 at the slowest). Minutes of work and gigabytes of memory: only with ?cliptest=long or longest.
+        const secs = mode === "longest" ? MAX_S : 300, want = secs * FPS;
+        const sp = mode === "longest" ? Math.max(0.01, Math.min(1, (TE - TS - 2) / secs)) : 0.1, len = secs * sp;
+        const a0 = mode === "longest" ? Math.min(Math.max(TS + 1, mid - len / 2), TE - 1 - len) : mid - len / 2;
+        cfg.speed = sp; show(a0 - 5, a0 + 35); Sonify.setLoop(a0, a0 + len);
         const heap = () => (performance.memory ? performance.memory.usedJSHeapSize : 0);
         let peak = heap(), why = "", made = null, frames = 0, lastT = 0, sampleCount = 0;
         const watch = setInterval(() => { peak = Math.max(peak, heap()); }, 500), t0 = performance.now();
         try { made = await make(); } catch (err) { why = err.message; }
         clearInterval(watch);
         const took = (performance.now() - t0) / 1000;
-        let info = null, snd = null;
+        let info = null, snd = null, counted = 0;
         if (made) {
           const input = new MB.Input({ formats: MB.ALL_FORMATS, source: new MB.BufferSource(made.buffer) });
           const track = await input.getPrimaryVideoTrack();
-          for await (const s of new MB.VideoSampleSink(track).samples()) { frames++; lastT = s.timestamp; s.close(); }
+          counted = (await track.computePacketStats()).packetCount;
+          if (mode === "longest") {         // the frames are counted from the file's packets: decoding 54,000 of them would take minutes more
+            frames = counted; lastT = (await track.computeDuration()) - 1 / FPS;
+          } else for await (const s of new MB.VideoSampleSink(track).samples()) { frames++; lastT = s.timestamp; s.close(); }
           info = { duration: await track.computeDuration(), codec: await track.getCodec(), width: await track.getDisplayWidth(), height: await track.getDisplayHeight() };
           const at = await input.getPrimaryAudioTrack();
           if (at) snd = { codec: await at.getCodec(), duration: await at.computeDuration(), rate: await at.getSampleRate() };
           input.dispose();
         }
         const sounds = await wanted();
-        check(`the longest clip: 30 s of the recording at 1/10 speed makes a 300 s clip, 9,000 frames at 30 a second, H.264 in MP4, with its sound as long as the picture (made in ${took.toFixed(0)} s, ${made ? (made.buffer.byteLength / 1e6).toFixed(0) : "?"} MB file, JS heap peak ${(peak / 1e6).toFixed(0)} MB)`,
-              !!made && made.frames === 9000 && frames === 9000 && Math.abs(info.duration - 300) <= 1 / 30 + 1e-3 && info.codec === "avc" && Math.abs(lastT - 9000 / 30 + 1 / 30) < 1e-3 &&
-              (sounds ? !!snd && Math.abs(snd.duration - 300) < 0.1 : !snd), { why, tookS: +took.toFixed(1), bytes: made && made.buffer.byteLength, heapPeakMB: Math.round(peak / 1e6), frames, info, snd, size: made && [made.width, made.height] });
+        check(`${mode === "longest" ? "the longest clip" : "a long clip"}: ${+len.toFixed(2)} s of the recording at ${+sp.toFixed(4)} × real time makes a ${secs} s clip, ${want.toLocaleString("en-US")} frames at 30 a second, H.264 in MP4, with its sound as long as the picture (made in ${took.toFixed(0)} s, ${made ? (made.buffer.byteLength / 1e6).toFixed(0) : "?"} MB file, JS heap peak ${(peak / 1e6).toFixed(0)} MB)`,
+              !!made && made.frames === want && frames === want && counted === want && Math.abs(info.duration - secs) <= 1 / 30 + 1e-3 && info.codec === "avc" && Math.abs(lastT - want / 30 + 1 / 30) < 1e-3 &&
+              (sounds ? !!snd && Math.abs(snd.duration - secs) < 0.1 : !snd), { why, tookS: +took.toFixed(1), bytes: made && made.buffer.byteLength, heapPeakMB: Math.round(peak / 1e6), frames, counted, info, snd, size: made && [made.width, made.height] });
       }
       // Zoom in first: a 1 s zoom before a short loop. The picture's frames are told by the view each was drawn with.
       {

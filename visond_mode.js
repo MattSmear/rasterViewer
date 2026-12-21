@@ -208,7 +208,7 @@ const VisondMode = {
   <b>Save menu</b> (next to Play) opens a menu at the upper left with a box for each thing it can save from the loop, at the
   Speed chosen, to the browser's downloads. <b>ViSoND (video + sound)</b> is a video file of the plot as Play shows it, with the
   notes Play plays (as set in <b>Sound settings</b>)${VISOND.audio ? ` and, only when <b>Song</b> is checked, the recording's own sound` : ""},
-  at most 300 s long (the loop divided by the Speed); the sound in it is AAC, or Opus where the browser cannot make AAC
+  at most 30 minutes long (the loop divided by the Speed); the sound in it is AAC, or Opus where the browser cannot make AAC
   (Firefox). <b>Video only</b> is the same picture without the sound. <b>Sound only</b> is the sound alone, a WAV file (16 bits,
   48 kHz, stereo). <b>MIDI file</b> is the notes, one track for each instrument with its volume, pan and release, in a Standard
   MIDI File; what is not a MIDI note (a drum sample${VISOND.audio ? `, the recording's own sound` : ""}, the rotating waves' sound) is not in it.
