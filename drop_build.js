@@ -170,7 +170,7 @@ const DropBuild = (() => {
     let bad = 0;
     for (let i = 0; i < n; i++) { const c = text.charCodeAt(i); if (c === 0 || (c < 32 && c !== 9 && c !== 10 && c !== 13)) bad++; }
     if (bad > 0 && (text.indexOf("\u0000") >= 0 && text.indexOf("\u0000") < n || bad >= Math.max(4, 0.02 * n)))
-      throw new DropError("This does not look like a text file of numbers: it holds binary data (a .npy, .mat, .xlsx or .h5 file, or text saved as UTF-16). The page reads text files such as .csv, .tsv and .txt; save the times as text in UTF-8.");
+      throw new DropError("This does not look like a text file of numbers: it holds binary data (a .npy, .mat, .xlsx or .h5 file, or text saved as UTF-16). The page reads text files such as .csv, .tsv and .txt (save the times as text in UTF-8), and a Kilosort folder: spike_times.npy with spike_clusters.npy.");
   }
 
   // What a file looks like, from its first lines: { delimiter, nCols, header (names or null), headerLine, firstDataLine }.
@@ -385,6 +385,92 @@ const DropBuild = (() => {
       warnings.push(`There are ${unique.length.toLocaleString("en-US")} different unit numbers in ${n.toLocaleString("en-US")} lines: unit numbers should repeat. Is column ${pick.unit + 1} really the unit, and column ${pick.time + 1} the time?`);
     return { kind: "spikes", n, times, unitIdx, unitIds: unique, first: times[0], last: times[n - 1], nCols: probe.nCols,
              unitCol: pick.unit + 1, timeCol: pick.time + 1, header: probe.header, wasSorted: sorted, warnings };
+  }
+
+  // ------------------------------------------------------------ Kilosort and Phy output: .npy files
+  // Kilosort's (and Phy's) spike files are NumPy .npy files: spike_times.npy (the time of each spike, in samples), spike_clusters.npy
+  // (its unit, as Phy has curated it) or spike_templates.npy (its unit before any curation), and params.py (sample_rate = 30000.).
+  // Matt, 2026-12-20, of units the sorter calls noise: "many bulb units have weird waveforms but we are confident they real. don't
+  // worry about the noise designation." No unit is left out for its label, whatever cluster_group.tsv or cluster_KSLabel.tsv call it;
+  // the page does not read those files. (The page's other rule, a unit whose 95th percentile firing rate is 0 is left out, still holds.)
+  const NPY_MAGIC = [0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59];        // \x93NUMPY
+  const NPY_TYPES = { "|i1": Int8Array, "|u1": Uint8Array, "<i2": Int16Array, "<u2": Uint16Array, "<i4": Int32Array, "<u4": Uint32Array,
+                      "<i8": BigInt64Array, "<u8": BigUint64Array, "<f4": Float32Array, "<f8": Float64Array };
+  // The header of a .npy file (its first bytes): { descr: "<u8", dims: [3922603, 1], start: where the numbers begin }
+  function npyHeader(u8, name) {
+    const say = (why) => new DropError(`${name} is not a NumPy .npy file the page can read: ${why}.`);
+    if (u8.length < 10 || NPY_MAGIC.some((b, i) => u8[i] !== b)) throw say("it does not start with the .npy mark");
+    const major = u8[6];
+    if (major < 1 || major > 3) throw say(`version ${major}.${u8[7]} is not known`);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const at = major === 1 ? 10 : 12, start = at + (major === 1 ? dv.getUint16(8, true) : dv.getUint32(8, true));
+    if (u8.length < start) throw say("its header is cut short");
+    const head = new TextDecoder(major === 3 ? "utf-8" : "latin1").decode(u8.subarray(at, start));
+    const descr = /'descr'\s*:\s*'([^']*)'/.exec(head), shape = /'shape'\s*:\s*\(([^)]*)\)/.exec(head);
+    if (!descr || !shape) throw say("its header does not say what it holds");
+    const dims = shape[1].split(",").map((s) => s.trim()).filter((s) => s !== "").map(Number);
+    if (dims.some((d) => !Number.isInteger(d) || d < 0)) throw say("its shape cannot be read");
+    return { descr: descr[1], dims, start };
+  }
+  // A .npy file of numbers (an ArrayBuffer) as { dtype, integer, n, values (Float64Array) }. A list, a column (N, 1) or a row (1, N):
+  // the files of some sorters are columns.
+  function readNpy(buf, name = "the file") {
+    const u8 = new Uint8Array(buf), h = npyHeader(u8, name), T = NPY_TYPES[h.descr];
+    if (!T) throw new DropError(`${name} holds numbers of type "${h.descr}", which the page does not read (whole numbers of 1 to 8 bytes and decimals of 4 or 8 bytes, the little-endian way a PC or Mac writes them).`);
+    if (h.dims.filter((d) => d !== 1).length > 1) throw new DropError(`${name} is a table of ${h.dims.join(" x ")} numbers: the page needs one number for each spike, a list or a column.`);
+    const n = h.dims.reduce((a, b) => a * b, 1), bytes = n * T.BYTES_PER_ELEMENT;
+    if (u8.length < h.start + bytes) throw new DropError(`${name} is cut short: its header says ${n.toLocaleString("en-US")} numbers, and the file holds ${Math.max(0, Math.floor((u8.length - h.start) / T.BYTES_PER_ELEMENT)).toLocaleString("en-US")}.`);
+    const view = (u8.byteOffset + h.start) % T.BYTES_PER_ELEMENT === 0 ? new T(u8.buffer, u8.byteOffset + h.start, n) : new T(u8.slice(h.start, h.start + bytes).buffer);
+    const values = new Float64Array(n);
+    if (T === BigInt64Array || T === BigUint64Array) for (let i = 0; i < n; i++) values[i] = Number(view[i]);
+    else for (let i = 0; i < n; i++) values[i] = view[i];
+    return { dtype: h.descr, integer: /^[|<][iu]/.test(h.descr), n, values };
+  }
+  // sample_rate of a params.py (Python: 30000. or 3e4 or 30000), or null
+  function sampleRateOf(text) {
+    const m = text ? /^\s*sample_rate\s*=\s*([^\s#]+)/m.exec(text) : null;
+    const r = m ? Number(m[1]) : NaN;
+    return Number.isFinite(r) && r > 0 ? r : null;
+  }
+  // Spikes from Kilosort's files, the same answer as readSpikes: files = { times, clusters (ArrayBuffers), params (text or null),
+  // timesName, clustersName, labels (true when a cluster_group.tsv or cluster_KSLabel.tsv came with them) }. unit "auto": samples at
+  // the rate of params.py (30,000 without one) where the times are whole numbers, as Kilosort writes them; seconds where they are
+  // decimals (a file of times made by another program). A lane's own unit and rate otherwise.
+  function readKilosort(files, { unit = "auto", rate = null } = {}) {
+    const { times: tBuf, clusters: cBuf, params = null, timesName = "spike_times.npy", clustersName = "spike_clusters.npy", labels = false, others = [] } = files;
+    const ts = readNpy(tBuf, timesName), cs = readNpy(cBuf, clustersName);
+    if (!ts.n) throw new DropError(`${timesName} has no spikes in it.`);
+    if (ts.n !== cs.n) throw new DropError(`${timesName} has ${plural(ts.n, "spike")} and ${clustersName} has ${plural(cs.n, "number")}: there has to be one unit for each spike, in step.`);
+    const warnings = [], fileRate = sampleRateOf(params), auto = unit === "auto";
+    if (auto) { unit = ts.integer ? "samples" : "s"; if (unit === "samples") rate = fileRate || FS; }
+    const div = divisor(unit, rate);
+    const t = ts.values, c = cs.values, n = ts.n;
+    for (let i = 0; i < n; i++) {
+      if (!Number.isFinite(t[i])) throw new DropError(`${timesName} has a time that is not a number (spike ${(i + 1).toLocaleString("en-US")}).`);
+      if (!Number.isInteger(c[i])) throw new DropError(`${clustersName} has the unit "${clip(c[i], 12)}" for spike ${(i + 1).toLocaleString("en-US")}, which is not a whole number: unit numbers are whole numbers.`);
+    }
+    const unique = Array.from(new Set(c)).sort((a, b) => a - b);
+    if (unique.length > 65535)
+      throw new DropError(`${clustersName} has ${unique.length.toLocaleString("en-US")} different unit numbers: the viewer takes at most 65,535 units. Is it really the unit of each spike?`);
+    const rank = new Map(unique.map((u, i) => [u, i]));
+    let times = new Float64Array(n), unitIdx = new Uint32Array(n), sorted = true;
+    for (let i = 0; i < n; i++) { times[i] = t[i] / div; unitIdx[i] = rank.get(c[i]); if (i && times[i] < times[i - 1]) sorted = false; }
+    if (!sorted) {                                           // Kilosort writes the spikes in time order: this is the rare path
+      const order = Uint32Array.from({ length: n }, (_, i) => i).sort((a, b) => times[a] - times[b] || a - b);
+      const t2 = new Float64Array(n), u2 = new Uint32Array(n);
+      for (let i = 0; i < n; i++) { t2[i] = times[order[i]]; u2[i] = unitIdx[order[i]]; }
+      times = t2; unitIdx = u2;
+      warnings.push("The spikes were not in time order: they were sorted by time.");
+    }
+    const where = !auto ? "as set on the lane" : fileRate ? "params.py" : params === null ? "no params.py was dropped: 30,000 assumed" : "params.py has no sample_rate: 30,000 assumed";
+    const how = unit === "samples" ? `${rate.toLocaleString("en-US")} samples a second (${where})` : unit === "ms" ? "times in milliseconds" : auto ? "times in seconds (the numbers are decimals, not whole samples)" : "times in seconds";
+    warnings.unshift(`Read as Kilosort's output: ${timesName} (${ts.dtype}) and ${clustersName}, ${how}.`);
+    if (clustersName === "spike_templates.npy") warnings.push("spike_templates.npy was used: it holds the template of each spike, before any merging or splitting in Phy (spike_clusters.npy was not given).");
+    if (labels) warnings.push("No unit is left out for its label: cluster_group.tsv or cluster_KSLabel.tsv (good, mua, noise) is not used.");
+    if (others.length) warnings.push(`${plural(others.length, "other file")} (${others.slice(0, 3).join(", ")}${others.length > 3 ? ", ..." : ""}) ${others.length === 1 ? "was" : "were"} not read: only the spike times, the units and the sample rate are used.`);
+    if (unit === "samples" && times[n - 1] < 1 && n > 50) warnings.push(`All the spikes are in the first second (the last is at ${fmtS(times[n - 1])} s): is the sample rate right?`);
+    return { kind: "spikes", n, times, unitIdx, unitIds: unique, first: times[0], last: times[n - 1], nCols: 2, unitCol: 0, timeCol: 0, header: null,
+             wasSorted: sorted, warnings, source: "kilosort", unit, rate: unit === "samples" ? rate : null };
   }
 
   // ------------------------------------------------------------ the note rules: ViSoND's Python
@@ -675,7 +761,7 @@ const DropBuild = (() => {
   }
 
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
-           probeTable, readEvents, readSpikes, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
+           probeTable, readEvents, readSpikes, readNpy, readKilosort, sampleRateOf, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
            hiddenRows, sessionEnd, scaleUp, scaleDown, TIME_LIMIT, buildSession, spikeSettings,
            MAX_CLUSTERS, MAX_RATES, SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE };
 })();

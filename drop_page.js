@@ -67,7 +67,7 @@ const DropPage = (() => {
   function newSlot(type) {
     // dirty: the sound fields the column changed since the last build (the viewer does not have them yet: absorbFromViewer leaves them)
     return { id: S.nextId++, type, name: "", nameEdited: false, file: null, fileName: "", dataFile: "", data: null, dataVersion: 0, parseError: "",
-             warnings: [], notes: [], reading: false, parseToken: 0, unit: "s", rate: 30000, col: "", unitCol: "", timeCol: "", offset: 0, sound: true,
+             warnings: [], notes: [], reading: false, parseToken: 0, kilosort: null, unit: "s", rate: 30000, col: "", unitCol: "", timeCol: "", offset: 0, sound: true,
              problem: "", summary: "", dirty: new Set(), ui: null, ...soundDefaults(type) };
   }
   const baseName = (f) => f.replace(/\.[^.]*$/, "");
@@ -328,6 +328,10 @@ const DropPage = (() => {
       throw new B.DropError(`This file is too big for this browser to read as text (${(file.size / 1e6).toFixed(0)} MB; Chrome reads up to about 500 MB). Split it into smaller files, or open the page in Firefox.`);
     return text;
   }
+  async function readBuffer(file) {
+    try { return await file.arrayBuffer(); }
+    catch (e) { throw new B.DropError(e instanceof RangeError ? `${file.name} is too big to read in a browser tab (${(file.size / 1e6).toFixed(0)} MB).` : `${file.name} could not be read: ${String(e.message || e).replace(/\.+$/, "")}.`); }
+  }
   const tick = () => new Promise((r) => setTimeout(r, 0));
   async function parseSlot(slot) {
     if (!slot.file) { slot.data = null; syncSlot(slot); return; }
@@ -336,13 +340,24 @@ const DropPage = (() => {
     syncSlot(slot);
     await tick();
     try {
-      const text = await readText(slot.file);
-      if (token !== slot.parseToken) return;
-      await tick();
-      const r = slot.type === "spikes"
-        ? B.readSpikes(text, { unit: slot.unit, rate: slot.rate, unitCol: slot.unitCol, timeCol: slot.timeCol })
-        : B.readEvents(text, { unit: slot.unit, rate: slot.rate, col: slot.col });
-      if (token !== slot.parseToken) return;
+      let r;
+      if (slot.kilosort) {          // Kilosort's spike_times.npy and spike_clusters.npy (and params.py): one spikes lane
+        const k = slot.kilosort;
+        const [times, clusters, params] = await Promise.all([readBuffer(k.times), readBuffer(k.clusters), k.params ? readText(k.params) : null]);
+        if (token !== slot.parseToken) return;
+        await tick();
+        r = B.readKilosort({ times, clusters, params, timesName: k.times.name, clustersName: k.clusters.name, labels: k.labels, others: k.others }, k.auto ? { unit: "auto" } : { unit: slot.unit, rate: slot.rate });
+        if (token !== slot.parseToken) return;
+        if (k.auto) { slot.unit = r.unit; if (r.rate) slot.rate = r.rate; k.auto = false; }       // (the lane opens on what the files say; a person's change after that is kept)
+      } else {
+        const text = await readText(slot.file);
+        if (token !== slot.parseToken) return;
+        await tick();
+        r = slot.type === "spikes"
+          ? B.readSpikes(text, { unit: slot.unit, rate: slot.rate, unitCol: slot.unitCol, timeCol: slot.timeCol })
+          : B.readEvents(text, { unit: slot.unit, rate: slot.rate, col: slot.col });
+        if (token !== slot.parseToken) return;
+      }
       slot.data = r; slot.dataFile = slot.fileName; slot.dataVersion++; slot.parseError = ""; slot.warnings = r.warnings;
       if (slot.nameFromFile && !slot.nameEdited) slot.name = slot.nameFromFile;
       slot.nameFromFile = "";
@@ -512,7 +527,8 @@ const DropPage = (() => {
     u.rule.textContent = T.rule;
     u.rateBox.style.display = slot.unit === "samples" ? "" : "none";
     u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
-    u.rowCols.style.display = slot.type === "spikes" ? "" : "none";
+    u.rowCols.style.display = slot.type === "spikes" && !slot.kilosort ? "" : "none";          // (Kilosort's files are not columns)
+    u.type.disabled = !!slot.kilosort;                                                          // (and are a spikes lane)
     u.el.classList.toggle("has", !!slot.file);
     u.filebox.classList.toggle("has", !!slot.file);
     u.fname.textContent = slot.reading ? `Reading ${slot.fileName}…` : slot.file ? slot.fileName : "Drop a file here, or choose one.";
@@ -549,30 +565,100 @@ const DropPage = (() => {
     document.body.classList.remove("dragging-files");
     for (const el of document.querySelectorAll(".dropping")) el.classList.remove("dropping");
   }
-  // What a drop holds: its files, and the names of any folders (a folder arrives as a File that cannot be read; the page reads
-  // files, and says so, rather than making a lane that cannot be read)
+  // What a drop holds: files, and folders. A folder is read one level down for what the page needs (a Kilosort output: spike_times.npy
+  // with spike_clusters.npy or spike_templates.npy, and params.py), and says what it holds when that is not there. The drop's items are
+  // asked for now, before this handler returns: they are gone after it.
   function dropped(dt, opts = {}) {
-    const folders = new Set();
+    const folders = [];
     for (const it of (dt && dt.items) || []) {
       if (it.kind !== "file" || typeof it.webkitGetAsEntry !== "function") continue;
       const en = it.webkitGetAsEntry();
-      if (en && en.isDirectory) folders.add(en.name);
+      if (en && en.isDirectory) folders.push(en);
     }
-    const files = [...((dt && dt.files) || [])].filter((f) => !folders.has(f.name));
+    const names = new Set(folders.map((en) => en.name));
+    // (a folder arrives among the drop's files as a File that cannot be read: it is left out, and read as an entry)
+    const files = [...((dt && dt.files) || [])].filter((f) => !names.has(f.name));
+    return takeDrop([...folders.map((entry) => ({ entry, file: null })), ...files.map((file) => ({ entry: null, file }))], opts);
+  }
+  // A folder's top level: { name, files (a File for each file the page reads), names (every file's name), folders (the names of its folders) }
+  const KILOSORT_FILES = new Set(["spike_times.npy", "spike_clusters.npy", "spike_templates.npy", "params.py"]);
+  const LABEL_FILES = ["cluster_group.tsv", "cluster_KSLabel.tsv"];
+  async function listFolder(entry) {
+    const out = { name: entry.name, files: [], names: new Set(), folders: [] };
+    const reader = entry.createReader();
+    for (;;) {
+      const batch = await new Promise((ok, no) => reader.readEntries(ok, no));          // (up to 100 at a time, then an empty batch)
+      if (!batch.length) break;
+      for (const e of batch) {
+        if (e.isDirectory) out.folders.push(e.name);
+        else { out.names.add(e.name); if (KILOSORT_FILES.has(e.name)) out.files.push(await new Promise((ok, no) => e.file(ok, no))); }
+      }
+    }
+    return out;
+  }
+  // The files that are one Kilosort output, or null when there is no spike_times.npy: { times, clusters (null when neither
+  // spike_clusters.npy nor spike_templates.npy came), params (or null), labels (a cluster_group.tsv or cluster_KSLabel.tsv came too), from, used }
+  function kilosortOf(files, from = "", names = null) {
+    const by = new Map(files.map((f) => [f.name, f]));
+    const times = by.get("spike_times.npy");
+    if (!times) return null;
+    const clusters = by.get("spike_clusters.npy") || by.get("spike_templates.npy") || null, params = by.get("params.py") || null;
+    const all = names || new Set(by.keys()), used = [times, clusters, params].filter(Boolean), usedNames = new Set(used.map((f) => f.name));
+    // others: the names of the other files of the folder (they are not read)
+    return { times, clusters, params, labels: LABEL_FILES.some((n) => all.has(n)), from, auto: true, used, others: from ? [...all].filter((n) => !usedNames.has(n) && !LABEL_FILES.includes(n) && !n.startsWith(".")) : [] };
+  }
+  const noClusters = (what) => `${what} has spike_times.npy but neither spike_clusters.npy nor spike_templates.npy: the page needs the unit of each spike.`;
+  async function takeDrop(items, opts = {}) {
+    const files = [], found = [], notes = [];
+    for (const { entry, file } of items) {
+      if (file) { files.push(file); continue; }
+      try {
+        const f = await listFolder(entry), ks = kilosortOf(f.files, f.name, f.names);
+        if (ks && ks.clusters) found.push(ks);
+        else if (ks) notes.push(noClusters(`The folder "${f.name}"`));
+        else if (f.folders.length) notes.push(`"${f.name}" is a folder of ${f.folders.length} ${f.folders.length === 1 ? "folder" : "folders"} (${f.folders.slice(0, 4).join(", ")}${f.folders.length > 4 ? ", ..." : ""}): drop the one that has spike_times.npy in it.`);
+        else notes.push(`"${f.name}" is a folder with no spike_times.npy in it: the page reads a Kilosort folder (spike_times.npy with spike_clusters.npy), and files.`);
+      } catch (e) { notes.push(`The folder "${entry.name}" could not be read (${String(e.message || e)}).`); }
+    }
     const note = $("dropNote");
-    if (folders.size) {
-      const names = [...folders];
-      note.textContent = `${names.length === 1 ? `"${names[0]}" is a folder` : `${names.length} folders were dropped`}: the page reads files, not folders. Open the folder and drop the files that are in it.`;
-      note.style.display = "";
-      setStatus(note.textContent, "err");
-    } else note.style.display = "none";                // (a drop with no folder in it clears the note)
-    if (files.length) addFiles(files, opts);
+    if (notes.length) { note.textContent = notes.join(" "); note.style.display = ""; setStatus(note.textContent, "err"); }
+    else note.style.display = "none";                // (a drop with no problem in it clears the note)
+    let into = opts.into || null;
+    for (const ks of found) { addKilosort(ks, into); into = null; }
+    if (files.length) await addFiles(files, { ...opts, into });
+  }
+  // A Kilosort output becomes a spikes lane (the slot it was dropped on, or a new one at the end)
+  function addKilosort(ks, into = null) {
+    absorbFromViewer();
+    let slot = into;
+    if (!slot) { slot = newSlot("spikes"); S.slots.push(slot); }
+    else if (slot.type !== "spikes") { slot.type = "spikes"; Object.assign(slot, soundDefaults("spikes")); }
+    slot.kilosort = ks; slot.file = ks.times;
+    slot.fileName = `${ks.from ? ks.from + "/" : ""}${ks.used.map((f) => f.name).join(", ")}`;
+    const label = ks.from || "spikes";
+    if (!slot.nameEdited) { if (slot.data) slot.nameFromFile = label; else slot.name = label; }
+    slot.problem = ""; slot.parseError = ""; slot.warnings = []; slot.summary = "";
+    renderSlots();
+    parseSlot(slot);
+    return slot;
   }
   // Files dropped or chosen. A video goes to the video slot. The first other file goes into the slot it was dropped on (filling it,
   // or replacing its file: the slot keeps its kind and its settings); every other file is a new lane, below that slot, or at the
   // end when they were dropped anywhere else. A new lane's kind is guessed from the file (guessType) and can be changed.
   async function addFiles(files, { into = null } = {}) {
     files = files.filter((f) => f && f.name !== undefined);
+    // Kilosort's files among them (dropped or chosen together) are one spikes lane, and no other lane
+    const ks = kilosortOf(files.filter((f) => KILOSORT_FILES.has(f.name) || LABEL_FILES.includes(f.name)), "", new Set(files.map((f) => f.name)));
+    if (ks) {
+      // (a person who chooses a whole Phy folder's files gets one lane, not one that cannot be read for every .npy file: the other .npy files, the
+      // cluster_*.tsv labels and phy.log are not read, and the lane says so)
+      const phy = (f) => /\.npy$/i.test(f.name) || /^cluster_.*\.tsv$/i.test(f.name) || f.name === "phy.log" || f.name.startsWith(".");     // (.DS_Store and the like)
+      const skipped = files.filter((f) => !ks.used.includes(f) && phy(f) && !LABEL_FILES.includes(f.name));
+      files = files.filter((f) => !ks.used.includes(f) && !phy(f));
+      ks.others = skipped.map((f) => f.name).filter((n) => !n.startsWith("."));
+      if (ks.clusters) { addKilosort(ks, into); into = null; }
+      else { const note = $("dropNote"); note.textContent = noClusters("The files"); note.style.display = ""; setStatus(note.textContent, "err"); }
+    }
     const vids = files.filter(isVideo), rest = files.filter((f) => !isVideo(f));
     absorbFromViewer();                                         // before any change of the slots
     if (vids.length > 1) setStatus("There is room for one video: the first one was used.");
@@ -587,7 +673,7 @@ const DropPage = (() => {
         S.slots.splice(after ? S.slots.indexOf(after) + 1 : S.slots.length, 0, slot);
       }
       after = slot;
-      slot.file = f; slot.fileName = f.name;
+      slot.file = f; slot.fileName = f.name; slot.kilosort = null;
       // (a slot given another file keeps its name, as its numbers, until the new file is read: parseSlot)
       if (!slot.nameEdited) { if (slot.data) slot.nameFromFile = baseName(f.name); else slot.name = baseName(f.name); }
       // (a slot given another file keeps the numbers of its last one until the new file is read: a build meanwhile keeps its lane)
@@ -985,6 +1071,6 @@ const DropPage = (() => {
   }
 
   start();
-  return { S, edit, view, addFiles, newSlot, renderSlots, rebuild, scheduleBuild, whenIdle, parseSlot, setVideo, clearVideo, tryLive, slotById, live,
+  return { S, edit, view, addFiles, addKilosort, kilosortOf, listFolder, takeDrop, newSlot, renderSlots, rebuild, scheduleBuild, whenIdle, parseSlot, setVideo, clearVideo, tryLive, slotById, live,
            setQuery: (q) => { S.query = q; }, absorbFromViewer, syncAll, laneSpec, makeSlotEl, TYPES, rules: Rules };
 })();

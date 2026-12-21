@@ -80,6 +80,7 @@
       <pre>unit,time_s
 3,0.03555
 5,0.05516</pre>
+      <p><b>Kilosort (or Phy) output</b>: drop its folder, or its files <code>spike_times.npy</code> and <code>spike_clusters.npy</code> together (<code>spike_templates.npy</code> when there is no spike_clusters.npy). It is one spikes lane. The times are read as samples at the sample rate in <code>params.py</code> (30,000 a second without one), or as seconds when they are decimals; the lane says which, and the unit box changes it. No unit is left out for the sorter's label (good, mua or noise). The folder's other files are not read.</p>
       <p><b>Video</b>: an MP4 or WebM file the browser can play (H.264, VP9 or AV1). To check an offset, point at an event's mark in the viewer: the video shows the frame at that time.</p>
     </details>
 
