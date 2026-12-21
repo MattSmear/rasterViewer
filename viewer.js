@@ -150,6 +150,11 @@ async function load() {
   if (rr.ok) rastermap = await rr.json();
   const ro = await getFile(DATA + "orderings.json");       // optional: further orderings of the neurons
   if (ro.ok) orderings = await ro.json();
+  if (VISOND && VISOND.phase_raster) {         // optional: each unit's phase and amplitude
+    const P = VISOND.phase_raster;
+    phaseData = new Uint16Array(await fetchBinary(DATA + P.file, "phase"));
+    if (phaseData.length !== P.rows * P.times * 2) throw new Error(`${P.file}: ${phaseData.length} values, ${P.rows * P.times * 2} expected`);
+  }
   await raw; await beh;
 }
 
@@ -528,6 +533,149 @@ void main() {
   o = vec4(lut(u_lut, tOf(v)).rgb, alpha);
 }`;
 
+// A ViSoND session with player.json "phase_raster" (ViSoND/builders/mesoscope.py): the units' picture can show each
+// unit's phase (hue) and amplitude (strength of color, white when quiet) in place of its spike rate. The file holds each
+// unit's analytic signal (re, im) as float16, unit after unit in the picture's row order, one value every dt s from t0. A
+// cell of the picture is the mean of the complex values of its units and moments, so what is out of step pales toward
+// white, and is colored as the rotating-waves page: hue of byte floor((phase + pi) / 2pi x 256), saturation
+// (amplitude - lo) / (hi - lo), or log(amplitude / lo) / log(hi / lo) where the table says scale "log" (the rotating-waves
+// page's own two scales). A cell with no phase (the margin at the recording's ends) is gray.
+let phaseData = null;          // Uint16Array (float16 bits): rows x times x 2
+const FS_PHASE = `#version 300 es
+precision highp float; precision highp int; precision highp sampler2D;
+uniform sampler2D u_phase;     // RG16F, times x rows
+uniform sampler2D u_hue;       // 256 x 1: the pure hue of each phase byte
+uniform sampler2D u_cellrows;  // RGBA32F, H x 1, as FS_AGG's (rows / rastermap layouts)
+uniform sampler2D u_order;     // R32F, 1024 wide: row shown at each position
+uniform float u_start, u_step; // column 0's left edge and a column's width, in samples (sample k covers k-0.5 to k+0.5)
+uniform float u_lo, u_hi, u_gray;
+uniform int u_H, u_first, u_last, u_log;
+out vec4 o;
+int orderAt(int p) { return int(texelFetch(u_order, ivec2(p % 1024, p / 1024), 0).r); }
+void main() {
+  int j = int(gl_FragCoord.x);
+  int k = u_H - 1 - int(gl_FragCoord.y);
+  vec4 cr = texelFetch(u_cellrows, ivec2(k, 0), 0);
+  if (cr.x < 0.0) { o = vec4(1.0); return; }
+  float a = u_start + float(j) * u_step, b = a + u_step;
+  int s0 = max(u_first, int(floor(a + 0.5))), s1 = min(u_last, int(ceil(b - 0.5)));
+  int ia = int(cr.x), ib = int(cr.z);
+  float fa = cr.y, fb = cr.w;
+  int iend = fb > 0.0 ? ib + 1 : ib;
+  vec2 num = vec2(0.0);
+  float den = 0.0;
+  for (int p = ia; p < iend; p++) {
+    float ov = (p == ib ? fb : 1.0) - (p == ia ? fa : 0.0);
+    if (ov <= 0.0) continue;
+    int row = orderAt(p);
+    for (int t = s0; t <= s1; t++) {
+      float w = min(b, float(t) + 0.5) - max(a, float(t) - 0.5);
+      if (w <= 0.0) continue;
+      num += ov * w * texelFetch(u_phase, ivec2(t, row), 0).rg;
+      den += ov * w;
+    }
+  }
+  if (den <= 0.0) { o = vec4(vec3(u_gray / 255.0), 1.0); return; }
+  vec2 z = num / den;
+  float amp = length(z), th = amp > 0.0 ? atan(z.y, z.x) : 0.0;
+  int hue = int(mod(floor((th + 3.14159265358979) / 6.28318530717959 * 256.0), 256.0));
+  float sat = clamp(u_log == 1 ? log(max(amp, u_lo) / u_lo) / log(u_hi / u_lo) : (amp - u_lo) / (u_hi - u_lo), 0.0, 1.0);
+  o = vec4(vec3(1.0 - sat) + sat * texelFetch(u_hue, ivec2(hue, 0), 0).rgb, 1.0);
+}`;
+
+function initPhase() {
+  const P = VISOND.phase_raster, hue = new Uint8Array(256 * 4);
+  if (P.rows !== N) throw new Error(`the phase table has ${P.rows} rows, the picture ${N}`);
+  const most = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+  if (P.rows > most || P.times > most) throw new Error(`this browser's largest texture (${most}) cannot hold the phase table`);
+  for (let i = 0; i < 256; i++) hue.set([P.hue[3 * i], P.hue[3 * i + 1], P.hue[3 * i + 2], 255], 4 * i);
+  prog.phase = compile(VS_FULL, FS_PHASE);
+  res.phaseTex = makeTex(P.times, P.rows, gl.RG16F, gl.RG, gl.HALF_FLOAT, phaseData);
+  res.hueTex = makeTex(256, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, hue);
+  res.phaseRows = gl.createTexture();
+}
+
+// a column's left edge and width in samples of the phase table (the grid of computeValues)
+function phaseColumns(v) {
+  const P = VISOND.phase_raster;
+  return { start: ((v.T0 + (v.j0 || 0) * v.dT) / FS - P.t0) / P.dt, step: v.dT / FS / P.dt };
+}
+
+function drawPhase(v, W, H, L = lay()) {
+  if (!L.frac) throw new Error("the phase picture needs the units as rows");
+  const P = VISOND.phase_raster, cr = new Float32Array(4 * H);
+  for (let k = 0; k < H; k++) {
+    const sp = cellSpan(v, H, k, L), [pa, pb] = candidates(L, sp);
+    if (pb <= pa) { cr[4 * k] = -1; continue; }
+    const fa = Math.floor(sp.a), fb = Math.floor(sp.b);
+    cr[4 * k] = fa; cr[4 * k + 1] = sp.a - fa; cr[4 * k + 2] = fb; cr[4 * k + 3] = sp.b - fb;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, W, H);
+  gl.disable(gl.BLEND);
+  const Q = prog.phase; gl.useProgram(Q.p);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, res.phaseTex); gl.uniform1i(Q.u.u_phase, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, res.hueTex); gl.uniform1i(Q.u.u_hue, 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, res.phaseRows);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, H, 1, 0, gl.RGBA, gl.FLOAT, cr);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.uniform1i(Q.u.u_cellrows, 2);
+  gl.activeTexture(gl.TEXTURE4); gl.bindTexture(gl.TEXTURE_2D, L.orderTex); gl.uniform1i(Q.u.u_order, 4);
+  const c = phaseColumns(v);
+  gl.uniform1f(Q.u.u_start, c.start); gl.uniform1f(Q.u.u_step, c.step);
+  gl.uniform1f(Q.u.u_lo, P.lo); gl.uniform1f(Q.u.u_hi, P.hi); gl.uniform1f(Q.u.u_gray, P.gray);
+  gl.uniform1i(Q.u.u_H, H); gl.uniform1i(Q.u.u_first, P.first); gl.uniform1i(Q.u.u_last, P.last);
+  gl.uniform1i(Q.u.u_log, P.scale === "log" ? 1 : 0);
+  gl.bindVertexArray(res.emptyVao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const i0 = lowerBound(ticks, Math.ceil(v.T0 + (v.j0 || 0) * v.dT));
+  const i1 = lowerBound(ticks, Math.ceil(v.T0 + ((v.j0 || 0) + W) * v.dT));
+  return { i0, i1, rlo: 0, R: N, path: "phase" };
+}
+
+// The same cell on the CPU, for the readout: {amp, deg}, or null where there is no phase.
+function phaseCPU(v, H, j, k, L = lay()) {
+  const P = VISOND.phase_raster;
+  const half = (h) => { const e = (h >> 10) & 31, m = h & 1023; return (h & 32768 ? -1 : 1) * (e === 0 ? m * 2 ** -24 : (1024 + m) * 2 ** (e - 25)); };
+  const sp = cellSpan(v, H, k, L), [pa, pb] = candidates(L, sp), c = phaseColumns(v);
+  const a = c.start + j * c.step, b = a + c.step;
+  const s0 = Math.max(P.first, Math.floor(a + 0.5)), s1 = Math.min(P.last, Math.ceil(b - 0.5));
+  let re = 0, im = 0, den = 0;
+  for (let p = pa; p < pb; p++) {
+    const ov = Math.min(sp.b, p + 1) - Math.max(sp.a, p), row = L.order[p];
+    for (let t = s0; ov > 0 && t <= s1; t++) {
+      const w = ov * (Math.min(b, t + 0.5) - Math.max(a, t - 0.5)), at = 2 * (row * P.times + t);
+      if (w > 0) { re += w * half(phaseData[at]); im += w * half(phaseData[at + 1]); den += w; }
+    }
+  }
+  return den > 0 ? { amp: Math.hypot(re, im) / den, deg: Math.atan2(im, re) * 180 / Math.PI } : null;
+}
+
+// The color wheel where the color bar stands: angle = phase (0 at 3 o'clock, rising counterclockwise), radius = amplitude.
+let phaseWheel = null;
+function drawPhaseKey(cx, py, compact) {
+  const P = VISOND.phase_raster, r = compact ? 13 : 34, dpr = layout.dpr, n = Math.round(2 * r * dpr);
+  if (!phaseWheel || phaseWheel.width !== n) {
+    phaseWheel = document.createElement("canvas"); phaseWheel.width = phaseWheel.height = n;
+    const g = phaseWheel.getContext("2d"), id = g.createImageData(n, n);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      const dx = x + 0.5 - n / 2, dy = y + 0.5 - n / 2, rho = Math.hypot(dx, dy) / (n / 2);
+      if (rho > 1) continue;
+      const hue = Math.floor((Math.atan2(-dy, dx) + Math.PI) / (2 * Math.PI) * 256) % 256;
+      for (let c = 0; c < 3; c++) id.data[4 * (y * n + x) + c] = Math.round(255 * (1 - rho) + rho * P.hue[3 * hue + c]);
+      id.data[4 * (y * n + x) + 3] = 255;
+    }
+    g.putImageData(id, 0, 0);
+  }
+  ctx.drawImage(phaseWheel, cx, py, 2 * r, 2 * r);
+  ctx.strokeStyle = "rgba(0,0,0,0.35)"; ctx.beginPath(); ctx.arc(cx + r, py + r, r, 0, 2 * Math.PI); ctx.stroke();
+  if (compact) return;
+  ctx.font = "11px Arial"; ctx.fillStyle = THEME.ink2; ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillText("θ = phase", cx, py + 2 * r + 6);
+  ctx.fillText(P.scale === "log" ? "r = log amplitude" : "r = amplitude", cx, py + 2 * r + 20);
+}
+
 function compile(vs, fs) {
   const p = gl.createProgram();
   for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -588,6 +736,7 @@ function initGL() {
     const o = new Float32Array(1024 * H); o.set(L.order);
     L.orderTex = makeTex(1024, H, gl.R32F, gl.RED, gl.FLOAT, o);
   }
+  if (phaseData) initPhase();
   res.lut = makeTex(256, 1, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, null);
   const ramp = (r, g, b) => {   // black (white when VISOND) to (r, g, b), linear
     const px = new Uint8Array(256 * 4), from = VISOND ? 255 : 0;
@@ -1153,8 +1302,9 @@ function render() {
   clampView();     // the shortest allowed window depends on the current grid width
   const v = viewGrid(), s = state[state.mode];
   const t = performance.now();
-  const r = computeValues(v, layout.W, layout.H, state.mode, state.eps);
-  drawColormapped(layout.W, layout.H, s, RawUnderlay.draw());
+  const phase = state.mode === "phase";
+  const r = phase ? drawPhase(v, layout.W, layout.H) : computeValues(v, layout.W, layout.H, state.mode, state.eps);
+  if (!phase) drawColormapped(layout.W, layout.H, s, RawUnderlay.draw());
   lastDraw = { ...r, ms: performance.now() - t };
   Sonify.afterRender();    // while playing: schedule the sound of the columns just drawn
   if (pinned && pinned.key !== viewKey()) pinned = null;   // a pin lasts until the view changes
@@ -1461,6 +1611,7 @@ function drawOverlay() {
 
   // colorbar
   const cp = compactView(), s = state[state.mode], cx = px + pw + (cp ? 6 : 18), cw = cp ? 8 : 14, over = state.spikes === "overlay";
+  if (state.mode === "phase") { drawPhaseKey(cx, py, cp); Sonify.drawHead(ctx); return; }
   const lut = lutOf(s.cmap);
   for (let i = 0; i < ph; i++) {
     const t = 1 - (i + 0.5) / ph, q = Math.round(t * 255);
@@ -1584,6 +1735,8 @@ function showHover(m) {
   const valTxt = c.value === -1 ? "no samples in this column" : c.value === -2 ? "no neurons in this cell"
     : state.spikes === "overlay" ? `burst ${fmtV(c.value)}, tonic ${fmtV(c.value2)}`
     : `${SPIKE_MODES[state.spikes].label.toLowerCase()}: ${fmtV(c.value)}`;
+  const zc = state.mode === "phase" ? phaseCPU(v, H, j, k, L) : null;
+  const shownTxt = state.mode !== "phase" ? valTxt : zc ? `phase ${zc.deg.toFixed(0)}°, amplitude ${zc.amp.toPrecision(2)} dF/F` : "no phase here";
   const burstTxt = c.burstSpikes === null ? "" :
     ` (${c.burstSpikes} in ${c.onsets} burst${c.onsets === 1 ? "" : "s"}, ${c.spikes - c.burstSpikes} tonic)`;
   if (VISOND && L.frac && L.order.length) {     // unit number, track (a named one by its name) and average firing rate
@@ -1599,7 +1752,7 @@ function showHover(m) {
       : `<span class="k">Time</span> ${t.toFixed(4)} s<br>`) +
     `<span class="k">${VISOND ? "Unit" : "Neuron"}</span> ${neuronTxt}<br>` +
     `<span class="k">Cell</span> ${c.spikes} spikes${burstTxt} over ${c.neurons.toPrecision(3)} ${VISOND ? "units" : "neurons"} × ${fmtDur(c.dtSec)}<br>` +
-    `<span class="k">Value</span> ${valTxt}`;
+    `<span class="k">Value</span> ${shownTxt}`;
   el.style.display = "block";
   const bx = m.x + 16 + el.offsetWidth > layout.sw ? Math.max(4, m.x - el.offsetWidth - 12) : m.x + 16;
   const by = m.y + 16 + el.offsetHeight > layout.sh ? m.y - el.offsetHeight - 12 : m.y + 16;
@@ -1911,7 +2064,8 @@ function readHash() {
     const x = parseFloat(p.get(k)); if (Number.isFinite(x)) state[k] = x;
   }
   const e = parseFloat(p.get("eps")); if (Number.isFinite(e) && e >= 0) state.eps = e;
-  if (p.has("mode")) state.mode = p.get("mode") === "norm" ? "norm" : p.get("mode") === "pct" && state.pct ? "pct" : "abs";
+  if (p.has("mode")) state.mode = p.get("mode") === "norm" ? "norm" : p.get("mode") === "pct" && state.pct ? "pct"
+    : p.get("mode") === "phase" && state.phase ? "phase" : "abs";
   if (p.has("block")) state.block = Math.max(1, parseInt(p.get("block")));
   const s = state[state.mode], lin = state.mode === "pct";
   const a = parseFloat(p.get("vmin")), b = parseFloat(p.get("vmax"));

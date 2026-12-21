@@ -116,7 +116,8 @@ const Traces = (() => {
   const MIN_LANE = 10;       // CSS px: the least height of a lane
   const F = 4;               // each pyramid level summarizes F entries of the level below
   const FRAC_DEFAULT = 0.25, FRAC_MIN = 0.04, FRAC_MAX = 0.8;
-  const fracDefault = () => (VISOND ? 0.3 : FRAC_DEFAULT);   // two lanes above the raster need more room
+  // two lanes above the raster need more room; a session may name its own share (player.json "lanes_frac")
+  const fracDefault = () => (VISOND ? VISOND.lanes_frac || 0.3 : FRAC_DEFAULT);
   const POS = "40,210,90", NEG = "245,60,50", SHADE_MAX = 0.95;
   const FILE = "traces.json", FORMAT = "rasterViewer-traces-1";
 

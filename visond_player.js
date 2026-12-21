@@ -628,6 +628,9 @@ const VisondPlayer = (() => {
   // does (webview.py lane_pitches is the same rule; the self-test compares the two). A lane of named pitches has
   // no Scale control and plays the pitches the session gives it.
   function lanePitches(r, c) {
+    // a lane of one voice for each area (player.json rolls[].row_area, ViSoND tools/make_mesoscope_page.py): a row whose
+    // area has Sound unticked in the Areas menu is silent
+    if (r.row_area) return r.pitch.map((p, row) => (c.on[r.row_area[row]] ? p : -1));
     const map = c.laneScale && VISOND.scale_maps[c.laneScale];
     if (!map) return r.pitch;
     const root = ROOTS.indexOf(c.laneRoot);
@@ -701,7 +704,8 @@ const VisondPlayer = (() => {
 
   // ------------------------------------------------------------ playing
   // what the session sounds, as scheduleTo wants it
-  const sessionLists = () => ({ spikes: hasUnits() ? ticks : null, sniff: VISOND.sniff || null, events: VISOND.events || [],
+  // (player.json "area_voices": each area is sounded by one voice, a lane, and its units are only seen)
+  const sessionLists = () => ({ spikes: hasUnits() && !VISOND.area_voices ? ticks : null, sniff: VISOND.sniff || null, events: VISOND.events || [],
                                 rolls: rolls(), rollOn: cfg.rollOn, rollPitch });
   function anchor(tH) {
     A = makeAnchor(state.t0, state.t1, layout.W, tH, S.ctx.currentTime, cfg.speed, TE * FS);
@@ -991,6 +995,12 @@ const VisondPlayer = (() => {
       if (byProgram.has(program)) to.set(channelOf(i), byProgram.get(program));
     }
     if (VISOND.sniff && !instOf(cfg.sniffProg)) { to.set(sniffChannel(), 15); out.push({ ch: 15, name: "Sniffs", program: cfg.sniffProg, cc: { 72: cfg.ring, ...volumeCc(cfg.sniffVol) } }); }
+    if (VISOND.area_voices) rolls().forEach((r, l) => {        // the area voices' lane keeps a channel of its own
+      if (!free.length) return;
+      const ch = free.shift();
+      to.set(rollChannel(l), ch);
+      out.push({ ch, name: r.label, program: cfg.rollProg[l], cc: { 7: laneVolume(cfg, l, r), 10: r.pan_cc, 72: cfg.ring } });
+    });
     to.set(DRUM_CHANNEL, DRUM_CHANNEL);
     const drums = channels.find((c) => c.ch === DRUM_CHANNEL);
     if (drums) out.push(drums);

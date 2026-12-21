@@ -61,6 +61,11 @@ const VisondMode = {
       state.pct = { vmin: 0, vmax: 1, cmap };
       state.mode = "pct";
     }
+    // a session with each unit's phase and amplitude opens on them (viewer.js drawPhase)
+    if (VISOND.phase_raster) {
+      state.phase = { vmin: 0, vmax: 1, cmap };
+      state.mode = "phase";
+    }
   },
 
   // after the original controls are set up
@@ -80,6 +85,11 @@ const VisondMode = {
     if (state.pct) {
       const sel = document.getElementById("mode"), o = document.createElement("option");
       o.value = "pct"; o.textContent = "Per unit, 5th to 95th percentile";
+      sel.insertBefore(o, sel.firstChild);
+    }
+    if (state.phase) {
+      const sel = document.getElementById("mode"), o = document.createElement("option");
+      o.value = "phase"; o.textContent = "Phase and amplitude";
       sel.insertBefore(o, sel.firstChild);
     }
     for (const o of [...document.querySelectorAll("#ymode option")]) if (!o.value.startsWith("visond")) o.remove();
