@@ -693,6 +693,7 @@ const Traces = (() => {
                                names: r.row_names || null, tags: r.row_tags || null,
                                edgesUnit: r.edges_unit || "Hz",          // what the edges of the rows are (dF/F, for the Datta lane)
                                colorBy: r.color_by || null,              // the name of a labels lane whose colors the marks take
+                               plainInk: !r.color && !r.color_by,        // no color of its own: near-black on white, THEME.rollInk on black
                                durs, dur: durs.reduce((m, x) => Math.max(m, x), 0), vel: r.velocity,
                                share: r.share > 0 ? r.share : 1 });
   }
@@ -1028,7 +1029,7 @@ const Traces = (() => {
     ctx.save();
     ctx.beginPath(); ctx.rect(R.x, R.y, R.w, R.h); ctx.clip();
     ctx.fillStyle = THEME.paper || st.bg; ctx.fillRect(R.x, R.y, R.w, R.h);
-    ctx.fillStyle = st.line;
+    ctx.fillStyle = tr.plainInk && THEME.rollInk ? THEME.rollInk : st.line;
     // (a piano-roll lane's marks are at least 2 x 2 CSS px, so that single pulses are seen as dots)
     const least = tr.roll ? 2 : 1 / dpr, w = Math.max(least, tr.dur / vw.span * R.w), gap = rh >= 4 ? 1 : 0, mh = Math.max(least, rh - gap);
     const last = new Float64Array(n).fill(-Infinity);

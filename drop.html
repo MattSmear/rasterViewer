@@ -8,24 +8,29 @@
 <title>ViSoND: drop in your own data</title>
 <style>
   :root { --bg: #ffffff; --panel: #f4f5f6; --ink: #16191d; --ink2: #3f4650; --ink3: #7a828b; --line: #d5d9de;
-          --accent: #1f6fd0; --err: #b3261e; --warn: #8a5a00; --ok: #1b7a3a; }
+          --accent: #1f6fd0; --err: #b3261e; --warn: #8a5a00; --ok: #1b7a3a;
+          --card: #ffffff; --field: #ffffff; --filebox: #fafbfb; --pre: #f4f5f6; --veil: rgba(255,255,255,0.85); }
+  /* the viewer's Black background box (visond_mode.js blackSwitch) is on: this column follows (drop_page.js loadView) */
+  body.vblack { --bg: #000000; --panel: #141619; --ink: #e6e9ed; --ink2: #b8c0c8; --ink3: #8a939c; --line: #33393f; --accent: #4ea8ff;
+                --err: #ff8a80; --warn: #e0b050; --ok: #6fd08c;
+                --card: #0f1216; --field: #0f1216; --filebox: #0b0d10; --pre: #0b0d10; --veil: rgba(0,0,0,0.85); }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font: 13px/1.4 Arial, Helvetica, sans-serif; }
   #app { display: flex; height: 100%; }
   #left { flex: 0 0 410px; max-width: 46vw; min-width: 300px; height: 100%; overflow-y: auto; background: var(--panel);
           border-right: 1px solid var(--line); padding: 12px 12px 40px; }
-  #right { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; background: #fff; }
-  #view { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
+  #right { position: relative; flex: 1 1 auto; min-width: 0; height: 100%; background: var(--bg); }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--bg); }
   #placeholder, #busy { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center;
-                        padding: 30px; color: var(--ink2); font-size: 15px; line-height: 1.5; background: #fff; }
-  #busy { background: rgba(255,255,255,0.85); display: none; z-index: 3; }
+                        padding: 30px; color: var(--ink2); font-size: 15px; line-height: 1.5; background: var(--bg); }
+  #busy { background: var(--veil); display: none; z-index: 3; }
   #dropOverlay { position: absolute; inset: 0; display: none; z-index: 5; align-items: center; justify-content: center;
                  background: rgba(31,111,208,0.10); border: 3px dashed var(--accent); font-size: 18px; color: var(--accent); }
   body.dragging-files #dropOverlay { display: flex; }
   h1 { font-size: 17px; margin: 0 0 4px; }
   h2 { font-size: 13px; margin: 16px 0 6px; color: var(--ink2); text-transform: none; }
   p { margin: 4px 0; color: var(--ink2); }
-  .card { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 6px 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; margin: 6px 0; }
   .card.dropping { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(31,111,208,0.25); }
   .card.dragging { opacity: 0.45; }
   .card.dropline { box-shadow: 0 -3px 0 var(--accent); }
@@ -34,7 +39,7 @@
   .handle { cursor: grab; color: var(--ink3); user-select: none; padding: 0 3px; font-size: 16px; line-height: 1; }
   .head input.name { flex: 1 1 auto; min-width: 0; font-weight: bold; }
   .head select.type { flex: 0 0 auto; }
-  button, select, input { font: inherit; color: var(--ink); background: #fff; border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; }
+  button, select, input { font: inherit; color: var(--ink); background: var(--field); border: 1px solid var(--line); border-radius: 4px; padding: 2px 5px; }
   button { cursor: pointer; }
   button:hover { border-color: var(--accent); }
   button.icon { padding: 1px 6px; }
@@ -42,8 +47,8 @@
   input[type=checkbox] { width: auto; }
   .rule { color: var(--ink3); font-size: 12px; margin: 5px 0; }
   .filebox { border: 1px dashed var(--line); border-radius: 4px; padding: 6px 8px; margin: 5px 0; color: var(--ink2); display: flex;
-             align-items: center; gap: 8px; background: #fafbfb; }
-  .filebox.has { border-style: solid; background: #fff; }
+             align-items: center; gap: 8px; background: var(--filebox); }
+  .filebox.has { border-style: solid; background: var(--card); }
   .filebox .fname { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; margin-top: 6px; }
   .grid label { display: flex; align-items: center; gap: 5px; color: var(--ink2); flex-wrap: wrap; }
@@ -59,7 +64,7 @@
   #status.err { color: var(--err); }
   small { color: var(--ink3); }
   summary { cursor: pointer; }
-  pre { background: #f4f5f6; border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; margin: 4px 0; font-size: 12px; }
+  pre { background: var(--pre); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; margin: 4px 0; font-size: 12px; }
   .field-invalid { border-color: var(--err) !important; }
   .about { font-size: 12px; color: var(--ink3); margin-top: 18px; }
 </style>
@@ -80,6 +85,12 @@
       <pre>unit,time_s
 3,0.03555
 5,0.05516</pre>
+      <p><b>Traces</b> (photometry, a speed, a coordinate: a signal sampled evenly in time): a text file with the time in one column and the values in another, a header line naming them if you like; or the values alone, one a line, and you say how many samples there are in a second. Set the lane's kind to <i>Trace as notes</i> (a dropped file starts as spikes). It shows the line and plays a note every 1 / (notes a second) s, in 36 equal steps from the trace's 5th to its 99th percentile.
+      <pre>time_s,dFF
+0.00,0.0132
+0.05,0.0141
+0.10,0.0127</pre>
+      </p>
       <p><b>.npy and .mat files</b> (NumPy and MATLAB): an array of numbers is read as the same numbers in a text file. A list is one number to a line; a table's rows are lines and its columns are columns, so the time, unit and value column boxes work as they do for a .csv. Whole numbers (an integer type, such as the sample numbers of spikes) are read as samples at 30,000 a second, and decimals as seconds; the lane says which, and the unit box changes it. A .mat file can hold several variables (and the numeric fields of a struct): the Variable box picks the one the lane reads. MATLAB files saved the usual way or with <code>-v7</code> are read; version 7.3 files (HDF5) are not yet: <code>save('x.mat', 'x', '-v7')</code> writes one the page reads.</p>
       <p><b>Kilosort (or Phy) output, or spike times and unit numbers in two files</b>: drop the folder, or the files together: <code>spike_times.npy</code> with <code>spike_clusters.npy</code> (<code>spike_templates.npy</code> when there is no spike_clusters.npy), or <code>spike_times.mat</code> with <code>cluster_ids.mat</code> (a .npy or .mat file named <code>spike_times</code> with one named <code>clusters</code>, <code>cluster_ids</code>, <code>spike_clusters</code> or <code>unit_ids</code>). It is one spikes lane. The times are read as samples at the sample rate in <code>params.py</code> (30,000 a second without one), or as seconds when they are decimals; the lane says which, and the unit box changes it. No unit is left out for the sorter's label (good, mua or noise). The folder's other files are not read.</p>
       <p><b>Video</b>: an MP4 or WebM file the browser can play (H.264, VP9 or AV1). To check an offset, point at an event's mark in the viewer: the video shows the frame at that time.</p>
@@ -94,6 +105,7 @@
       <button type="button" data-add="drum" title="One hit of a drum sound for every event">+ Drum lane</button>
       <button type="button" data-add="pulse" title="One note for every event, its pitch from the time since the event before it in the same list">+ Pulse interval lane</button>
       <button type="button" data-add="spikes" title="One note for every spike, one row for every unit">+ Spikes lane</button>
+      <button type="button" data-add="trace" title="A signal over time (photometry, a speed): its line, and notes">+ Trace lane</button>
     </div>
     <div id="dropAll">Drop files here: each one becomes a lane (a video goes at the top).<br><button type="button" id="chooseAll">Choose files…</button></div>
     <div id="dropNote" class="msg warn" style="display:none"></div>

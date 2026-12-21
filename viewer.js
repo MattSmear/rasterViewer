@@ -810,8 +810,18 @@ function ensureTarget(t, w, h, ifmt, fmt, type) {
   if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error("framebuffer incomplete: " + st);
 }
 
+// A color map's 256 colors (red, green, blue in a row) as the page draws them. On a ViSoND page switched to black (visond_mode.js
+// blackSwitch) the map runs the other way, so that a cell with no spikes is black (peacock goes white to black on white; this is
+// the "upside-down peacock" of Matt's, 2026-12-16, with its low end black): the picture, the colorbar and the readout agree.
+function lutOf(name) {
+  const src = meta.colormaps[name];
+  if (!(VISOND && THEME === THEMES.black)) return src;
+  const out = new Array(256 * 3);
+  for (let i = 0; i < 256; i++) for (let c = 0; c < 3; c++) out[3 * i + c] = src[3 * (255 - i) + c];
+  return out;
+}
 function setLUT(name) {
-  const src = meta.colormaps[name], px = new Uint8Array(256 * 4);
+  const src = lutOf(name), px = new Uint8Array(256 * 4);
   for (let i = 0; i < 256; i++) {
     px[4 * i] = src[3 * i]; px[4 * i + 1] = src[3 * i + 1]; px[4 * i + 2] = src[3 * i + 2];
     px[4 * i + 3] = 255;
@@ -1451,7 +1461,7 @@ function drawOverlay() {
 
   // colorbar
   const cp = compactView(), s = state[state.mode], cx = px + pw + (cp ? 6 : 18), cw = cp ? 8 : 14, over = state.spikes === "overlay";
-  const lut = meta.colormaps[s.cmap];
+  const lut = lutOf(s.cmap);
   for (let i = 0; i < ph; i++) {
     const t = 1 - (i + 0.5) / ph, q = Math.round(t * 255);
     if (over) {     // burst (magenta) and tonic (green) ramps side by side

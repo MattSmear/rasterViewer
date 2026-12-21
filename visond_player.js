@@ -165,6 +165,10 @@ const VisondPlayer = (() => {
   // the sample 2^((k - pitch)/12) times as fast, so it is held for its length at that speed, to its end.
   const sampleInstruments = () => (VISOND.drum_samples && VISOND.drum_samples.instruments) || [];
   const instOf = (p) => (p >= SAMPLE_BASE ? sampleInstruments()[p - SAMPLE_BASE] || null : null);
+  // The same samples as instruments of a lane of notes (player.json rolls[].sample_instruments; Matt, 2026-12-21, of the drop-in page: "the 808
+  // samples in the pulse and drum lanes"): in that lane's Instrument menu and settings, number SAMPLE_BASE + its place in the list, on the
+  // lane's own channel, as the sniffs have them. A lane that does not say so has the instrument file's instruments alone, as before.
+  const laneInstOf = (l, p) => (rolls()[l] && rolls()[l].sample_instruments ? instOf(p) : null);
   // The sniffs' opening kick (Matt, 2026-12-15: "Make 808 BD C as the default on all sniff pages, default it to C0"): a
   // session that has the sample "BD B 808 Decay C 04" opens its sniffs on it, unless player.json's sniff.opening_instrument
   // names another instrument, and wherever that kick is the opening instrument the Lowest note opens on C0 (MIDI 12).
@@ -492,8 +496,10 @@ const VisondPlayer = (() => {
       synth.controllerChange(ch, 72, c.ring);        // MIDI "release time": 64 = the instrument's own
     }
     if (!c.noRolls) rolls().forEach((r, l) => {      // each piano-roll lane: its instrument, level, pan, release
-      const ch = rollChannel(l);
-      synth.programChange(ch, c.rollProg[l]);
+      const ch = rollChannel(l), inst = laneInstOf(l, c.rollProg[l]);
+      // a lane that may use the samples says its bank each time (the samples' own, or the instrument file's 0 when it is back on one of those)
+      if (r.sample_instruments) synth.controllerChange(ch, 0, inst ? (inst.bank ?? VISOND.drum_samples.bank) : 0);
+      synth.programChange(ch, inst ? inst.program : c.rollProg[l]);
       synth.controllerChange(ch, 7, laneVolume(c, l, r));
       synth.controllerChange(ch, 10, r.pan_cc);
       synth.controllerChange(ch, 72, c.ring);
@@ -606,6 +612,18 @@ const VisondPlayer = (() => {
     if (song) { song.pass = pass; song.bus.gain.value = cfg.songVol; }
   }
 
+  // The pitches of a lane scale in a key, every octave from MIDI 0 to 127, in order: the session's ladder, else worked out from the
+  // scale's map (the drop-in page offers its lanes the Chromatic scale, and its ladders are the five-note scales of the units' menu):
+  // the notes Live's Scale effect moves the notes of that scale and key to are root + 12 k + each offset the map holds.
+  function ladderFromMap(scale, root) {
+    const map = VISOND.scale_maps[scale], r = ROOTS.indexOf(root), offsets = [...new Set(map)], out = new Set();
+    for (let base = r - 12; base <= 127; base += 12) for (const d of offsets) if (base + d >= 0 && base + d <= 127) out.add(base + d);
+    return [...out].sort((a, b) => a - b);
+  }
+  function ladderOf(scale, root) {
+    const given = VISOND.ladders && VISOND.ladders[scale];
+    return given && given[root] ? given[root] : ladderFromMap(scale, root);
+  }
   // The pitch of every row of lane r under settings c: the chosen scale and key applied as Live's Scale effect
   // does (webview.py lane_pitches is the same rule; the self-test compares the two). A lane of named pitches has
   // no Scale control and plays the pitches the session gives it.
@@ -623,7 +641,7 @@ const VisondPlayer = (() => {
     // then the lane moves by its Octave
     const l = rolls().indexOf(r), own = c.rollNotes ? c.rollNotes[l] || 0 : 0;
     if (own) {
-      const ladder = VISOND.ladders[c.laneScale][c.laneRoot], n = Math.min(own, r.n_rows);
+      const ladder = ladderOf(c.laneScale, c.laneRoot), n = Math.min(own, r.n_rows);
       const from = Math.min(lowerBound(ladder, pitch[0]), ladder.length - n);
       pitch = pitch.map((_, row) => ladder[from + Math.floor((row * n) / r.n_rows)]);
     }
@@ -721,7 +739,11 @@ const VisondPlayer = (() => {
         const row = rows[q], tr = VISOND.row_track[row];
         if (spikePlays(cfg, tr) && !overRate(row) && (!pitches.plays || pitches.plays[row])) { handed++; note(synth, channelOf(tr), pitches.pitch[row], VISOND.velocity, at, seconds); }
       },
-      roll: (l, pitch, velocity, at, secs) => note(synth, rollChannel(l), pitch, velocity, at, secs),
+      // (a lane on a sample instrument holds each note to the end of the sample at that pitch, whatever its note length and the Speed: as the sniffs')
+      roll: (l, pitch, velocity, at, secs) => {
+        const inst = laneInstOf(l, cfg.rollProg[l]);
+        note(synth, rollChannel(l), pitch, velocity, at, inst ? heldFor(inst, pitch) : secs);
+      },
       event: (l, at) => {                 // blinks, gaze shifts, marks: one drum note each, at its time
         const e = VISOND.events[l];
         if (e.silent || !cfg[evOn(e)]) return;
@@ -930,8 +952,8 @@ const VisondPlayer = (() => {
   // and a clip's sound), each as [start s, end s, channel, pitch, velocity] in seconds of the file, with recording time a
   // at 0 and the Speed applied, and for each channel that has notes its instrument and controllers (what applySettings sends
   // the instrument: volume 7, pan 10, release 72). What is not a MIDI note is left out and counted: the drum samples and
-  // the sniffs' sample instruments (they play on a channel of their own that has no General MIDI instrument), the
-  // rotating waves' own sound (addSource), and the recording's own sound (Song).
+  // the sample instruments of the sniffs and of a lane of notes (they play on a channel that has no General MIDI instrument),
+  // the rotating waves' own sound (addSource), and the recording's own sound (Song).
   // a channel's controller 11 for a MIDI file: only where Sniff volume and Spike volume differ
   const volumeCc = (v) => (hasSniffs() && expression(v, cfg) < 127 ? { 11: expression(v, cfg) } : {});
   function midiOf(a, b, speed, seconds) {
@@ -945,7 +967,7 @@ const VisondPlayer = (() => {
     const add = (ch, name, program, cc) => { if (used.has(ch) && !channels.some((c) => c.ch === ch)) channels.push({ ch, name, program, cc }); };
     if (hasUnits()) for (let i = 0; i < nTracks(); i++) add(channelOf(i), trackName(i), cfg.prog[i], { ...(cfg.trackVol ? { 7: cfg.trackVol[i] } : {}), 72: cfg.ring, ...volumeCc(cfg.vol) });
     if (hasUnits() && VISOND.sniff && !instOf(cfg.sniffProg)) add(sniffChannel(), "Sniffs", cfg.sniffProg, { 72: cfg.ring, ...volumeCc(cfg.sniffVol) });
-    rolls().forEach((r, l) => add(rollChannel(l), r.label, cfg.rollProg[l], { 7: laneVolume(cfg, l, r), 10: r.pan_cc, 72: cfg.ring }));
+    rolls().forEach((r, l) => { if (!laneInstOf(l, cfg.rollProg[l])) add(rollChannel(l), r.label, cfg.rollProg[l], { 7: laneVolume(cfg, l, r), 10: r.pan_cc, 72: cfg.ring }); });
     if (VISOND.events) add(DRUM_CHANNEL, "Drums", 0, { 72: 64, ...(VISOND.drum_volume !== undefined ? { 7: VISOND.drum_volume } : {}) });
     notes.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
     const unfit = areas() && areas().merge_midi !== false ? fitMidiChannels(notes, channels) : 0;
@@ -1485,6 +1507,21 @@ const VisondPlayer = (() => {
       return bind(c, key, i, (e) => e.checked);
     };
     const instruments = VISOND.soundfont.presets.map(([p, n]) => [p, n]);
+    // An instrument menu with the kits' samples beside the instrument file's instruments, each under its own heading, in the order
+    // drum_samples.menu.instruments names (default: the main file first); a sample is the number SAMPLE_BASE + its place in the list.
+    // The sniffs' menu and the menus of the lanes that say sample_instruments are made so.
+    const withSampleInstruments = (s) => {
+      const main = document.createElement("optgroup"), groups = new Map([["General MIDI", main]]);
+      main.label = "General MIDI";
+      main.append(...s.querySelectorAll("option"));
+      sampleInstruments().forEach((x, i) => {
+        const g = x.group || VISOND.drum_samples.name;
+        if (!groups.has(g)) { const own = document.createElement("optgroup"); own.label = g; groups.set(g, own); }
+        const o = document.createElement("option"); o.value = SAMPLE_BASE + i; o.textContent = x.name; groups.get(g).appendChild(o);
+      });
+      s.append(...((VISOND.drum_samples.menu && VISOND.drum_samples.menu.instruments) || [...groups.keys()]).map((g) => groups.get(g)).filter(Boolean));
+      return s;
+    };
     const flipRow = () => {
       if (!canFlip()) return;
       // (no noun(): the public pages' older players do not have it)
@@ -1522,7 +1559,9 @@ const VisondPlayer = (() => {
       if (sounding.some(Boolean)) head2("Lanes");
       rolls().forEach((r, l) => {
         if (!sounding[l]) return;
-        const els = [box("rollOn", l), select(instruments, "rollProg", l, (e) => +e.value)];
+        const inst = select(instruments, "rollProg", l, (e) => +e.value);
+        if (r.sample_instruments && sampleInstruments().length) withSampleInstruments(inst);      // (the drop-in page's pulse lanes: the 808 samples too)
+        const els = [box("rollOn", l), inst];
         if (VISOND.lane_volume) {        // a small volume slider for each lane, on its own level to start with
           const v = document.createElement("input"); v.type = "range"; v.min = 0; v.max = 127; v.step = 1;
           v.style.cssText = "flex:0 0 64px;width:64px"; v.setAttribute("aria-label", `${r.label} volume`);
@@ -1531,7 +1570,7 @@ const VisondPlayer = (() => {
         const rw = row(r.label, ...els);
         if (VISOND.lane_volume) rw.firstChild.style.flex = "0 0 52px";       // (the lanes' names are short)
         if (r.rates) row(`${r.label} a second`, select(r.rates.map((q) => [q.per_s, `${q.per_s}`]), "rollRate", l, (e) => +e.value));
-        if (scaled() && !VISOND.drop) rangeRow(`lane${l}`, select(counts(r.n_rows, "all rows"), "rollNotes", l, (e) => +e.value),
+        if (scaled()) rangeRow(`lane${l}`, select(counts(r.n_rows, "all rows"), "rollNotes", l, (e) => +e.value),
                                                select(octaves, "rollOct", l, (e) => +e.value));
       });
     }
@@ -1582,17 +1621,7 @@ const VisondPlayer = (() => {
     if (VISOND.sniff) {
       head2("Sniffs");
       const s = select(instruments, "sniffProg", undefined, (e) => +e.value);
-      if (sampleInstruments().length) {    // the main file's instruments and each kit's samples, each under its own heading, in the order drum_samples.menu.instruments names (default: the main file first)
-        const main = document.createElement("optgroup"), groups = new Map([["General MIDI", main]]);
-        main.label = "General MIDI";
-        main.append(...s.querySelectorAll("option"));
-        sampleInstruments().forEach((x, i) => {
-          const g = x.group || VISOND.drum_samples.name;
-          if (!groups.has(g)) { const own = document.createElement("optgroup"); own.label = g; groups.set(g, own); }
-          const o = document.createElement("option"); o.value = SAMPLE_BASE + i; o.textContent = x.name; groups.get(g).appendChild(o);
-        });
-        s.append(...((VISOND.drum_samples.menu && VISOND.drum_samples.menu.instruments) || [...groups.keys()]).map((g) => groups.get(g)).filter(Boolean));
-      }
+      if (sampleInstruments().length) withSampleInstruments(s);
       row("Instrument", box("sniffOn"), s);
       if (hasSniffs()) row("Sniff volume", range("sniffVol", 0, 1.5, 0.05));
       row("Notes", select(counts(sniffBins(), `${sniffBins()}, one per rate`), "sniffNotes", undefined, (e) => +e.value));
@@ -1660,7 +1689,7 @@ const VisondPlayer = (() => {
       if (p.has("v" + k) && a.length === cfg[k].length && a.every((x) => Number.isInteger(x) && x >= lo && x <= hi)) cfg[k] = a;
     };
     if (perTrack()) { each("trackNotes", 0, 36); each("trackOct", OCT_OFFSETS[0], OCT_OFFSETS[OCT_OFFSETS.length - 1]); }
-    if (rolls().length && !VISOND.drop) { each("rollNotes", 0, 256); each("rollOct", OCT_OFFSETS[0], OCT_OFFSETS[OCT_OFFSETS.length - 1]); }
+    if (rolls().length) { each("rollNotes", 0, 256); each("rollOct", OCT_OFFSETS[0], OCT_OFFSETS[OCT_OFFSETS.length - 1]); }
     for (const e of VISOND.events || []) {
       if (e.silent) continue;
       if (p.has("v" + evOn(e))) cfg[evOn(e)] = p.get("v" + evOn(e)) === "1";
@@ -1684,7 +1713,7 @@ const VisondPlayer = (() => {
     const ron = p.get("vrollOn") || "";
     if (rolls().length && ron.length === cfg.rollOn.length) cfg.rollOn = [...ron].map((c) => c === "1");
     const rpr = (p.get("vrollProg") || "").split(".").map(Number);
-    if (rolls().length && p.has("vrollProg") && rpr.length === cfg.rollProg.length && rpr.every((x) => x >= 0 && x < 128)) cfg.rollProg = rpr;
+    if (rolls().length && p.has("vrollProg") && rpr.length === cfg.rollProg.length && rpr.every((x, l) => (x >= 0 && x < 128) || !!laneInstOf(l, x))) cfg.rollProg = rpr;
     const rvl = (p.get("vrollVol") || "").split(".").map(Number);
     if (rolls().length && VISOND.lane_volume && p.has("vrollVol") && rvl.length === cfg.rollVol.length && rvl.every((x) => Number.isInteger(x) && x >= 0 && x <= 127)) cfg.rollVol = rvl;
     const rrt = (p.get("vrollRate") || "").split(".").map(Number);       // each lane's notes a second (0: a lane with no rates)
@@ -1802,7 +1831,7 @@ const VisondPlayer = (() => {
              (VISOND.pitch_order === "none" || rising([...got].reverse())), `notes ${uniq(got).join(", ")}`);
         }
       }
-      if (scaled() && !VISOND.drop) {
+      if (scaled()) {
         const c = { ...cfg, laneScale: "Pentatonic Major", laneRoot: "C", rollNotes: null, rollOct: null }, lad = VISOND.ladders[c.laneScale].C;
         const base = rolls().map((r) => lanePitches(r, c)), zero = rolls().map(() => 0);
         const own = rolls().map((r) => lanePitches(r, { ...c, rollNotes: only(zero, 0, 5) })), up = lanePitches(rolls()[0], { ...c, rollOct: only(zero, 0, 1) });
@@ -1811,6 +1840,18 @@ const VisondPlayer = (() => {
            uniq(own[0]).join() === want.join() && rising(own[0]) && runs(own[0], want) && own.slice(1).every((x, i) => x.join() === base[i + 1].join()),
            `${own[0].join(" ")}`);
         ok("a lane's Octave moves it an octave up", up.join() === base[0].map((p) => p + 12).join(), `${up.join(" ")}`);
+        // a scale's ladder worked out from its map (the lanes' Chromatic scale has none in the session) is the session's own ladder where it has one
+        const same = Object.keys(VISOND.scale_maps).filter((x) => VISOND.ladders && VISOND.ladders[x]).every((x) => ROOTS.every((rt) => ladderFromMap(x, rt).join() === VISOND.ladders[x][rt].join()));
+        const chrom = Object.hasOwn(VISOND.scale_maps, "Chromatic (12-tone)") ? ladderFromMap("Chromatic (12-tone)", "C") : null;
+        ok("a lane scale's ladder worked out from its map is the session's own where it has one; Chromatic is every note from 0 to 127",
+           same && (!chrom || (chrom.length === 128 && chrom.every((x, i) => x === i))), `${chrom ? chrom.length : "no Chromatic"} notes`);
+        // Notes on a lane in the Chromatic scale (which the drop-in page opens its lanes on): the rows in equal runs of semitones from the lane's lowest
+        if (chrom) {
+          const k = Math.min(5, rolls()[0].n_rows), got = lanePitches(rolls()[0], { ...c, laneScale: "Chromatic (12-tone)", rollNotes: only(zero, 0, k) });
+          const b0 = lanePitches(rolls()[0], { ...c, laneScale: "Chromatic (12-tone)" }), from = b0[0];
+          ok("a lane's Notes in the Chromatic scale: that many semitones from its lowest note, in equal runs, rising",
+             uniq(got).join() === Array.from({ length: k }, (_, i) => from + i).join() && rising(got) && runs(got, uniq(got)), `${got.join(" ")}`);
+        }
       }
       if (VISOND.sniff && hasUnits()) {
         const c = { ...cfg, scale: "Pentatonic Major", root: "C", sniffLow: 36, sniffNotes: 0 }, lad = VISOND.ladders[c.scale].C;
@@ -1818,7 +1859,7 @@ const VisondPlayer = (() => {
         ok("the sniffs' Notes: the rate rows play that many notes from the Lowest note, in equal runs, higher for faster sniffing",
            uniq(got).join() === want.join() && rising(got) && runs(got, want), `${got.join(" ")}`);
       }
-      const kinds = ["sniffNotes", "trackNotes", "trackOct", "rollNotes", "rollOct"], lanes = scaled() && !VISOND.drop;
+      const kinds = ["sniffNotes", "trackNotes", "trackOct", "rollNotes", "rollOct"], lanes = scaled();
       const keep = kinds.map((k) => cfg[k]);
       cfg.sniffNotes = VISOND.sniff && hasUnits() ? 4 : 0;          // set only what this page has a control for
       cfg.trackNotes = only(cfg.trackNotes, 0, perTrack() && VISOND.track_notes ? 1 : 0);
@@ -2575,6 +2616,114 @@ const VisondPlayer = (() => {
          res.length > 0 && res.every((q) => q.r >= 0.99 && q.tail > 0.8 && q.tail < 1.25 && q.after < 1e-4), JSON.stringify(res));
     } catch (err) {
       ok("sample instruments: render", false, err.message);
+    }
+    // the drum samples as instruments of a lane of notes (player.json rolls[].sample_instruments; Matt, 2026-12-21, of the drop-in page: "the 808 samples in the
+    // pulse and drum lanes"): the lane's Instrument menu lists the kit's samples under their own heading, and a lane that does not say so has the instrument file's
+    // alone; the address keeps a sample and refuses one the lane cannot have; the lane plays it as the sniffs do, each note held to the end of the sample at its
+    // pitch whatever its note length and the Speed; a saved MIDI file leaves its notes out and counts them; and it is heard as its sample, played that many
+    // semitones from its own pitch, to its end
+    if (rolls().some((r) => r.sample_instruments) && sampleInstruments().length) {
+      const yes = rolls().map((_, l) => l).filter((l) => rolls()[l].sample_instruments), no = rolls().map((_, l) => l).filter((l) => !rolls()[l].sample_instruments);
+      const l0 = yes[0], insts = sampleInstruments(), count = insts.length, wasProg = cfg.rollProg.slice(), wasOn = cfg.rollOn.slice(), wasEv = {};
+      for (const e of VISOND.events || []) wasEv[evOn(e)] = cfg[evOn(e)];
+      const restore = () => { cfg.rollProg = wasProg.slice(); cfg.rollOn = wasOn.slice(); Object.assign(cfg, wasEv); };
+      try {
+        // the menus
+        const menu = (l) => document.querySelector(`#vsound select[data-key="rollProg"][data-i="${l}"]`);
+        const heads = (l) => (menu(l) ? [...menu(l).querySelectorAll("optgroup")].map((g) => `${g.label}:${g.children.length}`).join() : null);
+        const per = new Map(), sampleName = (x) => x.group || VISOND.drum_samples.name;
+        insts.forEach((x) => per.set(sampleName(x), (per.get(sampleName(x)) || 0) + 1));
+        per.set("General MIDI", VISOND.soundfont.presets.length);
+        const wantHeads = ((VISOND.drum_samples.menu && VISOND.drum_samples.menu.instruments) || [...per.keys()]).filter((g) => per.has(g)).map((g) => `${g}:${per.get(g)}`).join();
+        const named = (l) => { const o = [...menu(l).querySelectorAll("option")].filter((x) => +x.value >= SAMPLE_BASE); return o.length === count && o.every((x) => insts[+x.value - SAMPLE_BASE] && insts[+x.value - SAMPLE_BASE].name === x.textContent); };
+        ok(`lane samples: each of the ${yes.length} lanes that may use the ${count} samples lists them in its Instrument menu, each under its heading (${wantHeads}), numbered ${SAMPLE_BASE} on${no.length ? `; the ${no.length} others have the instrument file's alone` : ""}`,
+           yes.every((l) => heads(l) === wantHeads && named(l)) && no.every((l) => heads(l) === ""), JSON.stringify({ wantHeads, lanes: yes.map((l) => heads(l)), others: no.map((l) => heads(l)) }));
+        // the address
+        const pick = SAMPLE_BASE + Math.min(5, count - 1), q = new URLSearchParams();
+        cfg.rollProg = wasProg.map((p, l) => (l === l0 ? pick : p)); toHash(q);
+        cfg.rollProg = wasProg.slice(); readSettings(q);
+        const kept = cfg.rollProg[l0] === pick;
+        cfg.rollProg = wasProg.slice();
+        const past = new URLSearchParams(q); past.set("vrollProg", wasProg.map((p, l) => (l === l0 ? SAMPLE_BASE + count : p)).join(".")); readSettings(past);
+        const refusedPast = cfg.rollProg.join() === wasProg.join();
+        let refusedLane = true;
+        if (no.length) { const o = new URLSearchParams(q); o.set("vrollProg", wasProg.map((p, l) => (l === no[0] ? SAMPLE_BASE : p)).join(".")); readSettings(o); refusedLane = cfg.rollProg.join() === wasProg.join(); }
+        cfg.rollProg = wasProg.slice();
+        ok("lane samples: the address keeps a sample for a lane that may use them (vrollProg), and refuses one past the list and one for a lane that may not", q.get("vrollProg").split(".")[l0] === String(pick) && kept && refusedPast && refusedLane,
+           JSON.stringify({ written: q.get("vrollProg"), kept, refusedPast, refusedLane }));
+        // the notes handed over: this lane alone, three consecutive notes of it
+        const r0 = rolls()[l0], from = Math.max(0, Math.min(r0.times_s.length >> 1, r0.times_s.length - 3));
+        const a0 = Math.max(0, r0.times_s[from] - 0.01), b0 = r0.times_s[Math.min(from + 2, r0.times_s.length - 1)] + 0.01;
+        cfg.rollOn = wasOn.map((_, l) => l === l0);
+        for (const e of VISOND.events || []) cfg[evOn(e)] = false;
+        const holds = (speed) => {
+          const open = new Map(), got = [];
+          const give = passNotes(a0, b0, speed, { noteOn: (ch, p, v, o) => open.set(ch * 128 + p, o.time),
+                                                  noteOff: (ch, p, o) => { const t = open.get(ch * 128 + p); open.delete(ch * 128 + p); if (t !== undefined) got.push({ ch, p, len: o.time - t }); } });
+          for (let k = 0; ; k++) { give(k * CLIP_STEP); if (k * CLIP_STEP >= (b0 - a0) / speed + 0.5) break; }
+          return got.filter((g) => g.ch === rollChannel(l0));
+        };
+        const j0 = count >> 1, gm = wasProg[l0] < SAMPLE_BASE ? wasProg[l0] : VISOND.soundfont.presets[0][0];     // (its own instrument: the one it was on, unless that is a sample)
+        cfg.rollProg[l0] = SAMPLE_BASE + j0;
+        const s1 = holds(1), s2 = holds(0.5);
+        cfg.rollProg[l0] = gm;
+        const g1 = holds(1), g2 = holds(0.5), dur = r0.dur_ms[from] / 1000, constant = r0.dur_ms.every((d) => d === r0.dur_ms[from]);
+        const near_ = (a, b) => Math.abs(a - b) < 1e-6;
+        ok(`lane samples: on ${insts[j0].name} the lane's ${s1.length} notes of the window are each held to the end of the sample at the note's pitch (${s1.slice(0, 3).map((g) => `${noteName(g.p)} ${g.len.toFixed(2)} s`).join(", ")}), the same at 1/2 speed; on its own instrument each is its note length over the Speed`,
+           s1.length > 0 && s1.length === s2.length && s1.every((g, i) => near_(g.len, heldFor(insts[j0], g.p)) && near_(s2[i].len, g.len)) &&
+           g1.length === s1.length && (!constant || (g1.every((g) => near_(g.len, dur)) && g2.every((g) => near_(g.len, dur * 2)))), JSON.stringify({ s1, s2: s2.slice(0, 2), g1: g1.slice(0, 2), g2: g2.slice(0, 2), dur }));
+        // the MIDI file: a lane on a sample has no channel in it and its notes are counted as left out; on its own instrument it has its channel
+        const seconds = b0 - a0 + 0.5;
+        cfg.rollProg[l0] = SAMPLE_BASE + j0;
+        const mS = midiOf(a0, b0, 1, seconds);
+        cfg.rollProg[l0] = gm;
+        const mG = midiOf(a0, b0, 1, seconds);
+        ok("lane samples: a saved MIDI file has no channel for a lane on a sample and counts its notes as left out; on a General MIDI instrument the lane has its channel and nothing is left out",
+           mS.channels.every((c) => c.ch !== rollChannel(l0)) && mS.skipped.notes === s1.length && mG.channels.some((c) => c.ch === rollChannel(l0)) && mG.skipped.notes === 0,
+           JSON.stringify({ sample: [mS.channels.map((c) => c.name), mS.skipped.notes], general: [mG.channels.map((c) => c.name), mG.skipped.notes] }));
+        // the sound: an instrument of the first, middle and last of the list, on the lane, at its own pitch and an octave either side, as the lane hands it over
+        const smpl = smplOf(await loadDrumSamples()), all = fileOrder(), starts = sampleStarts(all), res = [];
+        const rms = (y, lo, hi) => { let e = 0; for (let i = lo; i < hi; i++) e += y[i] * y[i]; return Math.sqrt(e / Math.max(1, hi - lo)); };
+        for (const j of [...new Set([0, j0, count - 1])]) {
+          const inst = insts[j], k = all.findIndex((x) => x.name === inst.name), sm = all[k], rate = sm.rate;
+          const notes = [-12, 0, 12].map((d) => Math.max(0, Math.min(127, Math.round(inst.pitch) + d))), held = notes.map((p) => heldFor(inst, p)), at = [];
+          let end = 0.2;
+          for (const h of held) { at.push(end); end += h + 0.2; }
+          cfg.rollProg[l0] = SAMPLE_BASE + j;
+          const oc = new OfflineAudioContext(1, Math.ceil(end * rate), rate), synth = await buildSynth(oc);
+          synth.connect(oc.destination);
+          applySettings(synth, { ...cfg, reverb: false, retrig: false, cap: 350 });
+          const out = voices(synth, 1, pitchMap(cfg));
+          notes.forEach((p, i) => out.roll(l0, p, 127, at[i], 0.01));
+          await synth.getSnapshot();
+          const x = (await oc.startRendering()).getChannelData(0);
+          try { synth.destroy(); } catch (e) { /* (free the synth's copies of both instrument files) */ }
+          notes.forEach((p, q2) => {
+            const sp = Math.pow(2, (p - inst.pitch) / 12), m = Math.floor((sm.n - 1) / sp), ref = new Float64Array(m);
+            for (let i = 0; i < m; i++) { const u = i * sp, i0 = Math.floor(u), f = u - i0; ref[i] = smpl[starts[k] + i0] * (1 - f) + smpl[starts[k] + i0 + 1] * f; }
+            const t0 = Math.round(at[q2] * rate);
+            let best = { r: -2, lag: 0 };
+            for (let lag = 0; lag <= Math.round(0.006 * rate); lag++) {
+              let xy = 0, xx = 0, yy = 0;
+              for (let i = 0; i < m; i++) { const g = x[t0 + lag + i]; xy += g * ref[i]; xx += g * g; yy += ref[i] * ref[i]; }
+              const r = xy / Math.sqrt(xx * yy || 1);
+              if (r > best.r) best = { r, lag };
+            }
+            const start = t0 + best.lag, last = Math.floor(0.75 * m);
+            const refTail = rms(ref, last, m) / rms(ref, 0, m), outTail = rms(x, start + last, start + m) / rms(x, start, start + m);
+            const tail = refTail > 1e-3 ? outTail / refTail : (outTail < 1e-2 ? 1 : 0);
+            let after = 0;
+            for (let i = start + m + Math.round(0.01 * rate); i < Math.min(x.length, Math.round((at[q2] + held[q2] + 0.15) * rate)); i++) after = Math.max(after, Math.abs(x[i]));
+            res.push({ name: inst.name, note: noteName(p), r: +best.r.toFixed(4), lagMs: +(1000 * best.lag / rate).toFixed(2), tail: +tail.toFixed(3), after: +after.toExponential(1) });
+          });
+        }
+        ok(`lane samples: the lane on the first, middle and last sample, struck at the sample's own pitch and an octave either side as the lane hands the note over, is heard as the sample played that many semitones from its own pitch (a match of 0.99 or more), within 6 ms of its time, to its end, then silence`,
+           res.length > 0 && res.every((y) => y.r >= 0.99 && y.lagMs <= 6 && y.tail > 0.8 && y.tail < 1.25 && y.after < 1e-4), JSON.stringify(res));
+      } catch (err) {
+        ok("lane samples: render", false, err.message);
+      } finally {
+        restore();
+      }
     }
     // a lane of notes at several rates (player.json rolls[].rates; Matt, 2026-12-17: "note rate"): the rate the lane opens on is its own lists; each rate's lists are the
     // notes of its ticks, in order, and are what the lane draws and what is handed over to the instrument; the address keeps the rate

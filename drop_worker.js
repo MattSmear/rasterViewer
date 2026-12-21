@@ -36,6 +36,11 @@ self.onmessage = async (e) => {
     const transfer = [];
     if (m.type === "load") standard.load(m.slot, m.version, m.times, m.unitIdx, m.unitIds);
     else if (m.type === "forget") standard.forget(python.toPy(m.keep));
+    else if (m.type === "load_trace") standard.load_trace(m.slot, m.version, m.values, m.t0, m.dt);
+    else if (m.type === "trace") {
+      out = plain(standard.trace_of(m.slot, m.version, m.offset, python.toPy(m.settings)));
+      if (out.times) { out.times = out.times.slice(); out.rows = out.rows.slice(); out.edges = Array.from(out.edges); transfer.push(out.times.buffer, out.rows.buffer); }
+    }
     else if (m.type === "spikes") {
       out = plain(standard.spikes_of(m.slot, m.version, m.offset, m.i0, python.toPy(m.settings)));
       if (out.ticks) { out.ticks = out.ticks.slice(); out.rows = out.rows.slice(); transfer.push(out.ticks.buffer, out.rows.buffer); }   // (copies of their own)
@@ -43,7 +48,10 @@ self.onmessage = async (e) => {
       // (a box left empty is None in Python: null would arrive as a value of its own)
       out = plain(standard.pulse_of(python.toPy(m.times), m.rows, m.rateLo ?? undefined, m.rateHi ?? undefined));
       for (const l of out.lanes) if (l.rows) { l.rows = l.rows.slice(); transfer.push(l.rows.buffer); }
-    } else if (m.type === "session") out = plain(standard.session_json(m.json));
+    } else if (m.type === "session") {
+      out = plain(standard.session_json(m.json));
+      if (out.trace_files) for (const k of Object.keys(out.trace_files)) { out.trace_files[k] = out.trace_files[k].slice(); transfer.push(out.trace_files[k].buffer); }   // (the lines' float32 files)
+    }
     self.postMessage({ id: m.id, ok: true, out }, transfer);
   } catch (err) {
     self.postMessage({ id: m.id, ok: false, error: String((err && err.message) || err) });

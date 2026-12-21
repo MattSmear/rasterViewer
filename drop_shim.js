@@ -58,7 +58,11 @@ const DropShim = (() => {
   const hz = (x) => String(+Number(x).toPrecision(4));
   const num = (n) => Number(n).toLocaleString("en-US");
   const DRUMS = {};            // filled from the player's own drum list when the viewer is up (see afterReady)
-  const instrumentName = (p) => { const f = (VISOND.soundfont.presets || []).find((x) => x[0] === p); return f ? f[1] : `instrument ${p}`; };
+  // (a number from 128 up is one of the server's drum samples used as an instrument, as the viewer numbers them: 128 + its place in the list)
+  const instrumentName = (p) => {
+    const f = (VISOND.soundfont.presets || []).find((x) => x[0] === p), q = p >= 128 && VISOND.drum_samples ? (VISOND.drum_samples.instruments || [])[p - 128] : null;
+    return f ? f[1] : q ? q.name : `instrument ${p}`;
+  };
 
   function laneHelp(l) {
     const off = l.offset ? ` Moved ${l.offset > 0 ? "later" : "earlier"} by ${hz(Math.abs(l.offset))} s.` : "";
@@ -70,6 +74,8 @@ const DropShim = (() => {
       const p = VISOND.drop.pulse;
       return `<b>${esc(l.label)}</b> (${file}), a pulse interval lane: one note for each event after the first (${num(l.notes)} notes; the first event has no gap before it, so it plays nothing) on <b>${esc(instrumentName(l.program))}</b>. The row, and so the pitch, of an event is 1 over the time since the previous event <b>in this same list</b>, one of ${p.rows} rows in equal steps of the logarithm of that rate, from ${hz(p.lo)} Hz (bottom row, lowest note) to ${hz(p.hi)} Hz (top row). Every pulse lane has the same rows, so a row is one rate whichever lane it is in (and one pitch, in the lanes whose lowest note is the same); a rate outside the range goes in the lowest or the highest row.${p.widened ? " Every gap was the same, so the range was opened to half and twice that rate." : ""}${off}${gone}`;
     }
+    if (l.type === "trace")
+      return `<b>${esc(l.label)}</b> (${file}${l.valueName ? `, column <i>${esc(l.valueName)}</i>` : ""}), a trace: the line is the file's ${num(l.samples)} samples, ${hz(l.rate)} a second; the notes are ${num(l.notes)}, one every 1 / ${l.perS} s on <b>${esc(instrumentName(l.program))}</b>: the trace smoothed by a Gaussian of 0.1 s, its value in 36 equal steps (semitones, which the Scale and Key of Sound settings then move) from its 5th percentile (${hz(l.lo)}, the lowest row) to its 99th (${hz(l.hi)}, the highest), and none where it is under its 5th percentile (${num(l.silentTicks)} of ${num(l.ticks)} ticks are silent).${off}${gone}`;
     const same = !VISOND.tracks.some((t) => t.program !== VISOND.tracks[0].program);
     return `<b>${esc(l.label)}</b> (${file}), spikes as notes: one note for each of its ${num(l.notes)} spikes, at its time, on <b>${same ? esc(instrumentName(VISOND.tracks[0].program)) : "the instruments of its tracks"}</b>; one row for each of its ${num(l.units)} units in the picture under the lanes.${off}${gone}`;
   }
@@ -97,6 +103,8 @@ const DropShim = (() => {
     return `${order}${own}${one} <b>Colors</b>: each unit between its own 5th and 95th percentile firing rate, counted in whole seconds over the time the spike file covers, as on every other page.${left}${over}`;
   }
 
+  // how many drum samples a pulse interval lane of this page may play as instruments (0: none)
+  const sampleLanes = (V) => ((V.rolls || []).some((r) => r.sample_instruments) && V.drum_samples ? (V.drum_samples.instruments || []).length : 0);
   function help() {
     const V = VISOND, D = V.drop, lanes = D.lanes;
     const listed = lanes.filter((l) => l.type !== "spikes").map(laneHelp).join("<br>");
@@ -110,7 +118,7 @@ const DropShim = (() => {
   ${VisondMode.helpLoop()}<br><br>
   <b>Your lanes</b>, from the top, as set in the left column. A change there builds this page again on the same view, and your marks, the loop and the open panels stay; an offset moves its lane at once.<br>
   ${listed}${listed && sp ? "<br>" : ""}${sp ? laneHelp(sp) + cut : ""}<br><br>
-  <b>Play:</b> the picture scrolls under a line and each event crossing it plays its note. <b>Speed</b>, next to Play, is how fast it goes compared with real time. In <b>Sound settings</b> each lane can be switched off or given another instrument or drum; a change made there is kept when the left column changes something else.
+  <b>Play:</b> the picture scrolls under a line and each event crossing it plays its note. <b>Speed</b>, next to Play, is how fast it goes compared with real time. In <b>Sound settings</b> each lane can be switched off or given another instrument or drum${sampleLanes(V) ? `; a pulse interval lane's instruments also include the ${sampleLanes(V)} samples of <b>${esc(V.drum_samples.name)}</b>, each played at the pitch of the note (faster for a higher note), once, to its end` : ""}, and each pulse interval and trace lane has its own <b>Notes</b> (how many notes its rows are lumped into, in equal runs, from its lowest note: all its rows when it says so) and <b>Octave</b>; a change made there is kept when the left column changes something else. The <b>Black background</b> box puts the page on black.
   Nothing is filtered, smoothed or averaged: an event is a note at the time it happened.<br><br>
   <b>Video</b> (when there is one): above the lanes. It shows the frame at the time under the pointer, otherwise at the middle of the view; while playing it follows the playhead. To check an offset, point at an event's mark: the video shows the frame at that time. Drag the bar under it to change its height (double-click: back).<br>
   Your files stay in this browser tab: they are read here and are not sent anywhere. The view and the sound settings are saved in the address.`;
@@ -141,6 +149,8 @@ const DropShim = (() => {
       if (rolls.length) {
         p.set("vrollOn", rolls.map((r) => (on.has(r.key) ? "1" : "0")).join("")); p.set("vrollProg", rolls.map((r) => r.program).join("."));
         p.set("vrollVol", rolls.map((r) => r.volume_cc).join("."));
+        // each lane's own Notes (0: all its rows) and Octave, as the person set them in Sound settings (the slots keep them from one build to the next)
+        p.set("vrollNotes", rolls.map((r) => r.notes || 0).join(".")); p.set("vrollOct", rolls.map((r) => r.octave || 0).join("."));
       }
       for (const e of VISOND.events || []) {
         if (e.grows) continue;
@@ -165,13 +175,14 @@ const DropShim = (() => {
     build,                                         // the number of the build this document was loaded for (the parent trusts only its own)
     ready: false,
     get asked() { return asked.slice(); },
-    // The sound settings as they are now, by lane key: { rolls: [{ key, program, on }], events: [{ key, note, on }],
+    // The sound settings as they are now, by lane key: { rolls: [{ key, program, on, volume, notes, octave }], events: [{ key, note, on }],
     // spikes: { program, on, len, progs, ons } | null } (len: the spikes' note length in ms; progs and ons: the instrument and the
     // switch of each track, the clusters of the units; program and on are the first track's).
     readSound() {
       const cfg = Sonify.debug.cfg;
       return {
-        rolls: (VISOND.rolls || []).map((r, l) => ({ key: r.key, program: cfg.rollProg[l], on: !!cfg.rollOn[l], volume: cfg.rollVol ? cfg.rollVol[l] : null })),
+        rolls: (VISOND.rolls || []).map((r, l) => ({ key: r.key, program: cfg.rollProg[l], on: !!cfg.rollOn[l], volume: cfg.rollVol ? cfg.rollVol[l] : null,
+                                                    notes: cfg.rollNotes[l], octave: cfg.rollOct[l] })),
         events: (VISOND.events || []).filter((e) => !e.grows).map((e) => ({ key: e.key, note: cfg[`ev_${e.key}_note`], on: !!cfg[`ev_${e.key}_on`] })),
         spikes: VISOND.raster !== false ? { program: cfg.prog[0], on: !!cfg.on[0], len: cfg.len, progs: cfg.prog.slice(), ons: cfg.on.map(Boolean) } : null,
       };

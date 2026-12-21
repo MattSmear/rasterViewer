@@ -5,8 +5,8 @@
 // buildSession as spec.rules. The drop page (drop_page.js) calls this in the person's own browser tab, and
 // tools/test_drop_build.js calls it in deno. Nothing here reads or sends a file anywhere.
 //
-// Three kinds of lane (Matt, 2026-12-09, "straight event->drum, and pulse interval plot to pitch", and the neurons-as-notes
-// spikes mode of the other pages):
+// Four kinds of lane (Matt, 2026-12-09, "straight event->drum, and pulse interval plot to pitch", and the neurons-as-notes
+// spikes mode of the other pages; the trace lane, 2026-12-20, "Let's do traces ... ready for Leah ... video and photometry"):
 //   drum    one hit of one drum sound for every event, at the time it happened (the blink lane's kind).
 //   pulse   a note for every event after the first, its pitch the rate 1 / (the gap since the previous event in the SAME
 //           list), in log steps: Bullock & Diecke's pulse interval plot (J. Physiol. 134: 47-87, 1956) with the vertical
@@ -23,7 +23,12 @@
 //           "show unplayed notes" is ticked ("the option to keep the unplayed notes visually present"). A unit whose 95th
 //           percentile firing rate is 0 is left out (the area page's rule: Matt, 2026-12-17, "if a unit's 95th percentile == 0,
 //           exclude"), and a "max mean firing rate" leaves out the units above it (the area page's menu).
-// A lane never filters, smooths or averages the events it is given. What is computed (the gaps, the rows, the cut
+//   trace   a signal sampled evenly in time (photometry, a speed, a coordinate): a line, and notes by the rule of the Datta lab page
+//           (builders/datta.py dff_notes, run unchanged by standard.py: Matt, 2026-12-16, "you quantize the timeseries into semitone
+//           steps and we pass that through the selected scale"; "keep the notes at a constant tempo"; "under the 5th percentile are
+//           silent"; 2026-12-17, "note rate"): the trace smoothed by a Gaussian of 0.1 s, a note every 1 / rate s, its row the trace
+//           in 36 equal steps from its 5th to its 99th percentile.
+// A lane never filters, smooths or averages the events it is given (the trace lane's notes are said in the page's Help). What is computed (the gaps, the rows, the cut
 // into note groups, the units' similarity) is said in the page's Help.
 //
 // buildSession() turns the lanes into the five files the viewer fetches (player.json, meta.json, ticks.u32, rows.u16,
@@ -47,13 +52,22 @@ const DropBuild = (() => {
     // every unit of a note plays it (oneUnit false), and with one unit a note the others are not drawn (showUnplayed false); each
     // cluster's notes flipped, the top row lowest (flip true: Matt, 2026-12-18, "flip the order of the sorting into notes").
     spikes: { program: 0, noteMs: 10, velocity: 100, sortBy: "cosine", clusters: 3, maxRate: 0, oneUnit: false, showUnplayed: false, flip: true },
+    // the Datta lab page's own: the harp, C3 for the lowest row, a note of 40 ms at loudness 100, 20 notes a second (Matt, 2026-12-16 and
+    // 17: his words where he gave them, the rest mine); the page's Sound settings change the instrument, the Scale and the Key
+    trace: { program: 46, noteMs: 40, velocity: 100, low: 48, volume: 127, perS: 20 },
     notes: 15,                    // notes the units are shared among when the page opens (the other pages' default)
   };
+  const TRACE_NOTES_PER_S = [5, 10, 20, 30, 60, 120];    // the notes a second the Datta page offers (standard.py TRACE_NOTES_PER_S)
+  const TRACE_ROWS = 36;                                 // standard.py TRACE_ROWS: three octaves, a semitone a row
   const SORTS = ["correlation", "cosine", "emd", "number"];   // how the units are ordered: three distances, or their numbers
   // Each cluster's notes and octave, as the area page's (webview.py AREA_MAX_NOTES and AREA_DEFAULT_OCTAVE; Matt, 2026-12-13:
   // "I want the options to go up to 36")
   const MAX_CLUSTER_NOTES = 36, DEFAULT_OCTAVE = 3;
   const MAX_CLUSTERS = 12;        // the 4131/3 notebook's "max tracks" menu: 1 to 12
+  // A pulse or trace lane's own Notes (0: all its rows) and Octave, as the viewer's Sound settings have them (visond_player.js OCT_OFFSETS: -4 to 4 octaves;
+  // a lane's Notes menu runs to its rows, at most 256 in an address); the slots keep what the person chose there from one build to the next
+  const MAX_LANE_NOTES = 256, OCT_RANGE = [-4, 4];
+  const lanePart = (x, lo, hi) => (Number.isInteger(x) && x >= lo && x <= hi ? x : 0);
   // The "Max mean firing rate (spikes/s)" menu of the area page (visond_player.js MAX_RATES; 0 is "none")
   const MAX_RATES = [50, 40, 30, 20, 15, 10, 5, 2, 1];
 
@@ -357,7 +371,7 @@ const DropBuild = (() => {
     const dc = decimalCommas(probe);
     if (dc && dc.refuse) throw new DropError(dc.refuse);
     const pick = chooseSpikeColumns(probe, unitCol, timeCol);
-    const whole = (vals) => (Number.isInteger(vals[0]) ? null : `has the unit "${clip(vals[0], 12)}", which is not a whole number: unit numbers are whole numbers (is column ${pick.unit + 1} really the unit?)`);
+    const whole = (vals) => (Number.isInteger(vals[0]) ? null : `has the unit "${clip(vals[0], 12)}", which is not a whole number: unit numbers are whole numbers (is column ${pick.unit + 1} really the unit? A signal over time is a Trace as notes lane: change the kind of the lane)`);
     const { cols, bad, nBad } = extractColumns(text, probe, [pick.unit, pick.time], whole);
     if (nBad) throw parseProblem(bad, nBad);
     const n = cols[0].length;
@@ -385,6 +399,107 @@ const DropBuild = (() => {
       warnings.push(`There are ${unique.length.toLocaleString("en-US")} different unit numbers in ${n.toLocaleString("en-US")} lines: unit numbers should repeat. Is column ${pick.unit + 1} really the unit, and column ${pick.time + 1} the time?`);
     return { kind: "spikes", n, times, unitIdx, unitIds: unique, first: times[0], last: times[n - 1], nCols: probe.nCols,
              unitCol: pick.unit + 1, timeCol: pick.time + 1, header: probe.header, wasSorted: sorted, warnings };
+  }
+
+  // ------------------------------------------------------------ a trace: a signal sampled evenly in time
+  // The column of values of a table that has a time column: the one asked for (1-based), else the first whose header does not name a
+  // time, else the first that is not the time column.
+  function chooseValueColumn(probe, timeIdx, asked = null) {
+    if (asked !== null && asked !== undefined && asked !== "") {
+      const k = Math.round(Number(asked));
+      if (!(k >= 1 && k <= probe.nCols)) throw new DropError(`There is no column ${asked}: the file has ${plural(probe.nCols, "column")}.`);
+      if (k - 1 === timeIdx) throw new DropError("The value column and the time column are the same column.");
+      return { index: k - 1, how: "asked" };
+    }
+    const named = probe.header ? probe.header.findIndex((hd, j) => j !== timeIdx && !TIME_NAMES.test(hd)) : -1;
+    if (named >= 0) return { index: named, how: "named" };
+    for (let j = 0; j < probe.nCols; j++) if (j !== timeIdx) return { index: j, how: "first" };
+    throw new DropError("The file has no column of values besides the time.");
+  }
+  // A trace from a file: { kind: "trace", n, t0, dt, values (Float64Array), first, last (the time of the first and last sample, s), ... }:
+  // sample i is at t0 + i dt, as the viewer draws a line. A file of one column (or one line) is the values, one for each sample, at `rate`
+  // samples a second, the first at time 0. A file of several columns has the time in one (col, 1-based; else the column whose header
+  // names a time, else the first), through the unit (seconds, milliseconds, or samples at `rate`), and the values in another (valueCol;
+  // else the first column whose header does not name a time). Times more than a quarter of a step off the straight line through them (a
+  // dropped frame, a clock that wanders) are put on an even grid of their median step, the values between samples by straight lines,
+  // and the lane says so.
+  function readTrace(text, { unit = "s", rate = 30, col = null, valueCol = null } = {}) {
+    text = stripBom(String(text));
+    assertText(text);
+    const probe = probeTable(text);
+    const dc = decimalCommas(probe);
+    if (dc && dc.refuse) throw new DropError(dc.refuse);
+    const warnings = [], oneColumn = probe.nCols === 1 || !!probe.singleRow;
+    let values, times = null, pick = null, vpick = null;
+    if (oneColumn) {
+      if (probe.singleRow) {
+        const cells = splitCells(text.split(/\r\n|\n|\r/)[probe.firstDataLine - 1], probe.delimiter);
+        values = cells.map((c) => (NUM.test(c) ? Number(c) : NaN));
+        const k = values.findIndex((x) => !Number.isFinite(x));
+        if (k >= 0) throw new DropError(`Line ${probe.firstDataLine}: value ${k + 1} ${badNumber(cells[k])}.`);
+      } else {
+        const { cols, bad, nBad } = extractColumns(text, probe, [0]);
+        if (nBad) throw parseProblem(bad, nBad);
+        values = cols[0];
+      }
+    } else {
+      pick = chooseTimeColumn(probe, col);
+      vpick = chooseValueColumn(probe, pick.index, valueCol);
+      const { cols, bad, nBad } = extractColumns(text, probe, [pick.index, vpick.index]);
+      if (nBad) throw parseProblem(bad, nBad);
+      times = cols[0]; values = cols[1];
+    }
+    const nRead = values.length;
+    if (nRead < 2) throw new DropError(`A trace needs two samples or more: this file has ${nRead === 0 ? `none${probe.header ? ", only a header line" : ""}` : "one"}.`);
+    let dt, t0, vals = Float64Array.from(values), resampled = null;
+    if (oneColumn) {
+      const r = Number(rate);
+      if (!(Number.isFinite(r) && r > 0)) throw new DropError("A file of one column is the values, one for each sample: how many samples are there in a second?");
+      dt = 1 / r; t0 = 0;
+      warnings.push(`One column: the values, read as ${r.toLocaleString("en-US")} samples a second, the first at time 0 (Samples a second, on the lane, says how fast they came).`);
+    } else {
+      const div = divisor(unit, rate);
+      let tv = Float64Array.from(times, (x) => x / div), vv = vals, sorted = true;
+      for (let i = 1; i < nRead; i++) if (tv[i] < tv[i - 1]) { sorted = false; break; }
+      if (!sorted) {
+        const order = Uint32Array.from({ length: nRead }, (_, i) => i).sort((a, b) => tv[a] - tv[b] || a - b);
+        const t2 = Float64Array.from(order, (i) => tv[i]), v2 = Float64Array.from(order, (i) => vals[i]);
+        tv = t2; vv = v2;
+        warnings.push("The times were not in time order: the samples were sorted by time.");
+      }
+      const span = tv[nRead - 1] - tv[0];
+      if (!(span > 0)) throw new DropError("All the times are the same: a trace needs time to pass.");
+      const mean = span / (nRead - 1);
+      let dev = 0;
+      for (let i = 0; i < nRead; i++) { const d = Math.abs(tv[i] - (tv[0] + i * mean)); if (d > dev) dev = d; }
+      if (dev <= 0.25 * mean) { dt = mean; t0 = tv[0]; vals = vv; }
+      else {
+        const gaps = [];
+        for (let i = 1; i < nRead; i++) if (tv[i] > tv[i - 1]) gaps.push(tv[i] - tv[i - 1]);
+        gaps.sort((a, b) => a - b);
+        dt = gaps[Math.floor((gaps.length - 1) / 2)];
+        const m = Math.floor(span / dt + 1e-9) + 1, g = new Float64Array(m);
+        let j = 0;
+        for (let k = 0; k < m; k++) {
+          const x = tv[0] + k * dt;
+          while (j < nRead - 2 && tv[j + 1] < x) j++;
+          const a = tv[j], b = tv[j + 1], w = b > a ? Math.min(1, Math.max(0, (x - a) / (b - a))) : 0;
+          g[k] = vv[j] + (vv[j + 1] - vv[j]) * w;
+        }
+        t0 = tv[0]; vals = g;
+        resampled = { from: nRead, to: m, dt, off: dev };
+        warnings.push(`The times are not evenly spaced (up to ${fmtS(dev)} s off a straight line, more than a quarter of a step): the trace was put on an even grid of ${fmtS(dt)} s (the median step), ${(1 / dt).toLocaleString("en-US", { maximumFractionDigits: 3 })} samples a second, with straight lines between its samples: ${nRead.toLocaleString("en-US")} samples became ${m.toLocaleString("en-US")}.`);
+      }
+      const hn = probe.header ? probe.header : null;
+      warnings.push(`${probe.nCols} columns: the time is in column ${pick.index + 1}${hn ? ` ("${clip(hn[pick.index], 16)}")` : ""}${pick.how === "first" ? " (the first)" : ""}, the values in column ${vpick.index + 1}${hn ? ` ("${clip(hn[vpick.index], 16)}")` : ""}.`);
+    }
+    if (probe.header) warnings.unshift("A header line was skipped.");
+    if (dc && dc.warn) warnings.push(dc.warn);
+    if (notUtf8(text)) warnings.push(notUtf8(text));
+    const valueName = vpick && probe.header ? probe.header[vpick.index] : null;
+    return { kind: "trace", n: vals.length, nRead, t0, dt, values: vals, first: t0, last: t0 + (vals.length - 1) * dt, nCols: oneColumn ? 1 : probe.nCols,
+             singleRow: !!probe.singleRow, timeCol: pick ? pick.index + 1 : 0, valueCol: vpick ? vpick.index + 1 : 1, valueName, header: probe.header,
+             resampled, warnings };
   }
 
   // ------------------------------------------------------------ Kilosort and Phy output: .npy files
@@ -697,6 +812,11 @@ const DropBuild = (() => {
              flip: !!want("flip", DEFAULTS.spikes.flip), showUnplayed: !!l.showUnplayed,
              ...(Number(l.simWorkLimit) > 0 ? { simWorkLimit: Number(l.simWorkLimit) } : {}) };     // (a test's: a small file too big)
   }
+  // What the trace lane asks for: the notes a second and the note length (the rest of the rule is the Datta page's, fixed)
+  function traceSettings(l) {
+    const want = (k, d) => (l[k] === undefined || l[k] === null || l[k] === "" ? d : l[k]);
+    return { perS: Number(want("perS", DEFAULTS.trace.perS)), noteMs: Number(l.noteMs) };
+  }
   // The rules' problems, in plain words
   const allQuiet = (an) => `Every one of the ${an.nUsed.toLocaleString("en-US")} units fires in fewer than 1 second in 20 (its 95th percentile rate in 1 s bins is 0), and a unit like that is left out of the picture and the sound, so there is nothing to show. Is the time unit right (seconds, milliseconds or samples)?`;
   const sameTime = (g) => `${plural(g.n, "pair")} of events happen at the same time (the first at ${fmtS(g.first)} s), so there is no gap to turn into a pitch. Use a drum lane for this file, or take out the repeats.`;
@@ -720,6 +840,10 @@ const DropBuild = (() => {
 
   // ------------------------------------------------------------ the session
   const inRange = (x, lo, hi) => Number.isInteger(x) && x >= lo && x <= hi;
+  // A pulse lane may be played by one of the server's drum samples as an instrument (Matt, 2026-12-21: "the 808 samples in the pulse and
+  // drum lanes"): the viewer numbers them SAMPLE_BASE + their place in the template's drum_samples.instruments (visond_player.js SAMPLE_BASE)
+  const SAMPLE_BASE = 128;
+  const sampleInstruments = (T) => ((T && T.drum_samples && T.drum_samples.instruments) || []).length;
   // The viewer holds time as whole samples of 1/30000 s in 32 bits (2^32 samples: 39.8 hours); a lane or a video must end a
   // million samples (33 s) before that, so that a note's length or a spike's last sample still fits.
   const TIME_LIMIT = 2 ** 32 - 1e6;
@@ -743,6 +867,10 @@ const DropBuild = (() => {
     let end = 0;
     for (const l of lanes) {
       if (l.type === "spikes") end = Math.max(end, (Math.round((l.times[l.times.length - 1] + Number(l.offset)) * FS) + 1) / FS);
+      else if (l.type === "trace") {          // the line's last sample lasts one step; the last note ends after its length
+        if (l.an) end = Math.max(end, l.an.last + l.an.dt);
+        if (l.t && l.t.length) end = Math.max(end, l.t[l.t.length - 1] + Number(l.noteMs) / 1000);
+      }
       else if (l.t && l.t.length) end = Math.max(end, l.t[l.t.length - 1] + Number(l.noteMs) / 1000);
     }
     if (video && Number.isFinite(Number(video.duration_s)) && video.duration_s > 0) end = Math.max(end, Number(video.offset_s || 0) + Number(video.duration_s));
@@ -750,13 +878,17 @@ const DropBuild = (() => {
   }
 
   // Checks one lane's own settings: returns the problem in plain words, or null.
-  function laneSettingsProblem(l) {
+  function laneSettingsProblem(l, T) {
+    const samples = l.type === "pulse" ? sampleInstruments(T) : 0;
     if (l.type === "drum") {
       if (!inRange(l.drumNote, 35, 81)) return "The drum sound has to be one of the 47 General MIDI drum sounds.";
-    } else if (!inRange(l.program, 0, 127)) return "The instrument has to be one of the 128 General MIDI instruments.";
+    } else if (!inRange(l.program, 0, 127) && !inRange(l.program, SAMPLE_BASE, SAMPLE_BASE + samples - 1))
+      return `The instrument has to be one of the 128 General MIDI instruments${samples ? ` or one of the ${samples} drum samples` : ""}.`;
     if (!(Number(l.noteMs) >= 1 && Number(l.noteMs) <= 5000)) return "The note length has to be between 1 and 5000 ms.";
     if (!inRange(l.velocity, 1, 127)) return "The loudness has to be a whole number from 1 to 127.";
-    if (l.type === "pulse" && !inRange(l.low, 0, 127)) return "The lowest note has to be a whole number from 0 to 127 (MIDI note numbers).";
+    if ((l.type === "pulse" || l.type === "trace") && !inRange(l.low, 0, 127)) return "The lowest note has to be a whole number from 0 to 127 (MIDI note numbers).";
+    if (l.type === "trace" && !TRACE_NOTES_PER_S.includes(Number(l.perS === undefined || l.perS === null || l.perS === "" ? DEFAULTS.trace.perS : l.perS)))
+      return `Notes a second has to be one of ${TRACE_NOTES_PER_S.join(", ")}.`;
     if (l.type === "spikes") {
       const has = (k) => l[k] !== undefined && l[k] !== null && l[k] !== "";
       if (has("sortBy") && !SORTS.includes(l.sortBy)) return "The units are sorted by correlation, cosine distance or earth mover's distance, or by their numbers.";
@@ -768,11 +900,11 @@ const DropBuild = (() => {
   }
 
   // The hidden rows of a session of lanes alone (the page has no units then, but wants a clock and a count of what is in
-  // view): a row for every pulse lane and one for all the drum lanes together, every event a tick of its row, in time
+  // view): a row for every pulse lane and trace lane (its notes) and one for all the drum lanes together, every event a tick of its row, in time
   // order. lanes: built lanes in the order given, each with `type` and `t` (its events' times now, offset added). The
   // drop page calls this too when it moves a lane at once, so the count follows.
   function hiddenRows(lanes) {
-    const pulse = lanes.filter((l) => l.type === "pulse"), drums = lanes.filter((l) => l.type === "drum");
+    const pulse = lanes.filter((l) => l.type === "pulse" || l.type === "trace"), drums = lanes.filter((l) => l.type === "drum");
     const groups = pulse.map((l) => l.t);
     if (drums.length) groups.push(Float64Array.from(drums.flatMap((l) => Array.from(l.t))).sort());
     const total = groups.reduce((s, t) => s + t.length, 0), tk = new Float64Array(total), rw = new Uint16Array(total);
@@ -799,11 +931,15 @@ const DropBuild = (() => {
     let nPulse = 0, nSpikes = 0;
     for (const l of spec.lanes) {
       if (lanes.length >= MAX_LANES) { problem(l, `This page takes at most ${MAX_LANES} lanes.`); continue; }
-      const bad = laneSettingsProblem(l);
+      const bad = laneSettingsProblem(l, T);
       if (bad) { problem(l, bad); continue; }
-      if (l.type === "pulse" && ++nPulse > MAX_PULSE) { problem(l, `This page takes at most ${MAX_PULSE} pulse interval lanes (the player has one channel for each).`); continue; }
+      if ((l.type === "pulse" || l.type === "trace") && ++nPulse > MAX_PULSE) { problem(l, `This page takes at most ${MAX_PULSE} pulse interval and trace lanes together (the player has one channel for each).`); continue; }
       if (l.type === "spikes" && ++nSpikes > 1) { problem(l, "This page takes one spikes lane: its units are the picture under the lanes."); continue; }
       if (l.type === "spikes" && !(l.times && l.times.length && l.unitIdx)) { problem(l, "This lane has no spikes."); continue; }
+      if (l.type === "trace") {
+        if (!(l.values && l.values.length >= 2)) { problem(l, "This trace has fewer than two samples."); continue; }
+        lanes.push({ ...l, key: `L${l.id}` }); continue;
+      }
       if (!(l.times && l.times.length)) { problem(l, "This lane has no events."); continue; }
       lanes.push({ ...l, key: `L${l.id}` });
     }
@@ -812,6 +948,21 @@ const DropBuild = (() => {
     // anything the lanes share, so that a lane left out here has no say in it (the pulse lanes' range of rates).
     for (const l of lanes.slice()) {
       const off = Number(l.offset), drop = (text) => { problem(l, text); lanes.splice(lanes.indexOf(l), 1); };
+      if (l.type === "trace") {
+        // the samples before time 0 once the offset is added are left out; the notes are standard.py's (trace_of)
+        const lastSample = l.t0 + (l.values.length - 1) * l.dt + off;
+        if (lastSample * FS >= TIME_LIMIT) {
+          drop(`These times run to ${lastSample.toLocaleString("en-US", { maximumFractionDigits: 0 })} s, past the viewer's limit of about ${LIMIT_HOURS} hours (it holds time as whole samples of 1/30000 s in 32 bits). Is the time unit right (seconds, milliseconds or samples)?`);
+          continue;
+        }
+        const up = scaleUp(T.scale_maps), down = scaleDown(T.scale_maps), topLow = 127 - up - (TRACE_ROWS - 1);
+        if (l.low > topLow) { drop(`With ${TRACE_ROWS} rows the lowest note can be at most ${topLow}: the top row would be above note 127${up ? ` once a scale chosen in Sound settings moves it up (by as much as ${up})` : ""}.`); continue; }
+        if (l.low < down) { drop(`The lowest note can be no lower than ${down}: a scale chosen in Sound settings can move the bottom row down by as much as ${down}, below note 0, where it would play nothing.`); continue; }
+        const an = await spec.rules.trace(l, traceSettings(l));
+        if (an.problem) { drop(an.problem); continue; }
+        l.an = an; l.i0 = an.i0; l.t = an.times; l.kept = an.nNotes; l.leftOut = an.i0;
+        continue;
+      }
       if (l.type === "pulse" && l.times.length < 2) { drop("A pulse interval lane needs at least two events: each note's pitch comes from the gap since the event before it."); continue; }
       const last = l.times[l.times.length - 1] + off;
       if (last * FS >= TIME_LIMIT) {
@@ -901,6 +1052,7 @@ const DropBuild = (() => {
     }
     if (!lanes.length) return { ok: false, problems, files: {}, player: null, meta: null, laneOrder: [], info: null };
     const pulseLanes = lanes.filter((l) => l.type === "pulse");
+    const traceLanes = lanes.filter((l) => l.type === "trace");
     const drumLanes = lanes.filter((l) => l.type === "drum");
     const spikesLane = lanes.find((l) => l.type === "spikes") || null;
 
@@ -914,10 +1066,17 @@ const DropBuild = (() => {
     const rolls = pulseLanes.map((l) => ({
       key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), n_rows: rowsN, edges: pulseInfo.edges, low: l.low,
       program: l.program, volume: inRange(l.volume, 0, 127) ? l.volume : 127, note_ms: Number(l.noteMs), velocity: l.velocity,
+      notes: lanePart(l.laneNotes, 0, MAX_LANE_NOTES), octave: lanePart(l.laneOct, OCT_RANGE[0], OCT_RANGE[1]),
       times_s: Array.from(l.t), rows: Array.from(l.rowsOf.subarray(l.i0 - 1)) }));   // event i (from 1) has the rate of the gap before it: rates[i - 1]
     const events = drumLanes.map((l) => ({ key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), noun: "event",
       times_s: Array.from(l.t), drum_note: l.drumNote, note_ms: Number(l.noteMs), velocity: l.velocity }));
-    const laneOrder = lanes.filter((l) => l.type !== "spikes").map((l) => (l.type === "pulse" ? "roll_" : "events_") + l.key);
+    // each trace lane is two lanes of the viewer: its line (a trace of traces.json, named trace_<key>) and its notes (a piano-roll lane)
+    const traces = traceLanes.map((l) => ({ slot: l.id, version: l.dataVersion, key: l.key, name: "trace_" + l.key,
+      label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), unit: l.valueName || "", offset: Number(l.offset), per_s: traceSettings(l).perS,
+      program: Number(l.program), volume: inRange(l.volume, 0, 127) ? l.volume : 127, note_ms: Number(l.noteMs), velocity: l.velocity, low: Number(l.low),
+      notes: lanePart(l.laneNotes, 0, MAX_LANE_NOTES), octave: lanePart(l.laneOct, OCT_RANGE[0], OCT_RANGE[1]),
+      description: `${l.file || ""}${l.valueName ? `, column ${l.valueName}` : ""}` }));
+    const laneOrder = lanes.filter((l) => l.type !== "spikes").flatMap((l) => (l.type === "pulse" ? ["roll_" + l.key] : l.type === "trace" ? ["trace_" + l.key, "roll_" + l.key] : ["events_" + l.key]));
 
     let ticks, rows, n, raster = null, hidden = null, spikesTrackOn = null;
     if (spikesLane) {
@@ -936,7 +1095,7 @@ const DropBuild = (() => {
       // lanes alone: the page draws no units; every event is a "spike" of a hidden row so that the page has a clock and a count
       const hr = hiddenRows(lanes);
       ticks = hr.ticks; rows = hr.rows; n = hr.n;
-      hidden = { names: pulseLanes.map((l) => shortLabel(l.name, "Lane")).concat(drumLanes.length ? ["Drums"] : []),
+      hidden = { names: lanes.filter((l) => l.type === "pulse" || l.type === "trace").map((l) => shortLabel(l.name, "Lane")).concat(drumLanes.length ? ["Drums"] : []),
                  ticks: Array.from(ticks), rows: Array.from(rows),
                  note_ms: pulseLanes.length ? Number(pulseLanes[0].noteMs) : DEFAULTS.pulse.noteMs, velocity: DEFAULTS.pulse.velocity };
     }
@@ -945,8 +1104,12 @@ const DropBuild = (() => {
       lanes: lanes.map((l) => ({
         id: l.id, key: l.key, type: l.type, name: l.name, label: labelOf(l, lanes.indexOf(l)), file: l.file, offset: Number(l.offset),
         // a drum lane's drum: the one chosen in Sound settings (a drum sample has a number of 128 and up), else its note; a pulse lane's volume
-        sound: l.sound !== false, program: l.program, drumNote: l.drumPick ?? l.drumNote, drumPick: l.drumPick ?? null, volume: l.volume ?? null, events: l.times.length,
+        sound: l.sound !== false, program: l.program, drumNote: l.drumPick ?? l.drumNote, drumPick: l.drumPick ?? null, volume: l.volume ?? null,
+        events: l.type === "trace" ? l.values.length : l.times.length,
         notes: l.type === "spikes" ? l.notes : l.kept, firstWithoutGap: l.type === "pulse" ? 1 : 0, beforeZero: l.leftOut || 0, i0: l.i0,
+        // a trace lane: its samples (the ones from time 0 on), the notes a second, the trace at the edges of the rows, the ticks that are silent
+        ...(l.type === "trace" ? { samples: l.an.n, samplesRead: l.values.length, rate: 1 / l.dt, perS: l.an.perS, valueName: l.valueName || null, low: Number(l.low),
+          lo: l.an.lo, hi: l.an.hi, step: l.an.step, silentTicks: l.an.silent, ticks: l.an.ticks, resampled: l.resampled || null } : {}),
         // a spikes lane: the units shown, how they were sorted and cut, and what was left out
         ...(l.type === "spikes" ? { units: l.an.n, sort: l.an.sortUsed, sortAsked: l.an.sortAsked, clusters: l.an.K, clustersAsked: l.an.clustersAsked,
           clusterSizes: l.an.sizes.slice(), unitsInFile: l.an.nUsed, unitsLeftOut: l.an.nLeft, leftOutIds: l.an.leftOut.slice(0, 20),
@@ -957,18 +1120,22 @@ const DropBuild = (() => {
     // --- the files: player.json, meta.json and orderings.json are written by ViSoND's Python (standard.session, with
     // webview.py's own pieces); ticks.u32 and rows.u16 are the arrays in hand
     const written = await spec.rules.session(JSON.stringify({
-      title: spec.title || "browser_visond, your data", t_end: tEnd, template: T, video, rolls, events, lane_order: laneOrder, raster, lanes: hidden,
+      title: spec.title || "browser_visond, your data", t_end: tEnd, template: T, video, rolls, events, traces, lane_order: laneOrder, raster, lanes: hidden,
       drop: { version: 1, lanes: info.lanes, pulse: pulseInfo && { rows: pulseInfo.rows, lo: pulseInfo.lo, hi: pulseInfo.hi, widened: pulseInfo.widened,
               userLo: pulseInfo.userLo, userHi: pulseInfo.userHi }, spikes: !!spikesLane, unmuted: lanes.filter((l) => l.sound !== false).map((l) => l.key),
               trackOn: spikesTrackOn } }));
     const player = JSON.parse(written.player), meta = JSON.parse(written.meta);
     const files = { "player.json": written.player, "meta.json": written.meta, "ticks.u32": ticks.buffer, "rows.u16": rows.buffer,
                     "orderings.json": written.orderings };
+    if (written.traces) {                      // the trace lanes' lines: traces.json and a float32 file for each (standard.py writes them)
+      files["traces.json"] = written.traces;
+      for (const [name, a] of Object.entries(written.trace_files)) files[name] = a.buffer.slice(a.byteOffset, a.byteOffset + a.byteLength);
+    }
     return { ok: true, problems, files, player, meta, laneOrder, info, ticks, rows, built: lanes };
   }
 
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
-           probeTable, readEvents, readSpikes, readNpy, readKilosort, sampleRateOf, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
+           probeTable, readEvents, readSpikes, readTrace, readNpy, readKilosort, sampleRateOf, TRACE_NOTES_PER_S, TRACE_ROWS, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
            hiddenRows, sessionEnd, scaleUp, scaleDown, TIME_LIMIT, buildSession, spikeSettings,
            MAX_CLUSTERS, MAX_RATES, SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE,
            readNpyArray, readMat, matPick, tableText, isList, listOf, readList, arrayUnit, arrayNote, TIMES_NAME, UNITS_NAME, MAX_TABLE_NUMBERS };

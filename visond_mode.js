@@ -14,11 +14,12 @@ const THEMES = {
            hoverLine: "rgba(0,0,0,0.35)", head: "rgba(0,0,0,0.85)",
            burst: "#b000a0", tonic: "#00802a", chip: "#c4cad1", loop: "#1f6fd0" },
   // a ViSoND page switched to a black background (VisondMode.blackSwitch): paper and frame replace a lane's own white
-  // and its edge, veil the white behind a lane's name in a narrow window
+  // and its edge, veil the white behind a lane's name in a narrow window; rollInk: the marks of a lane of notes that has no color of its
+  // own (near-black on white) are drawn in it (the drop-in page's pulse and trace lanes)
   black: { ink: "#e6e9ed", ink2: "#b8c0c8", ink3: "#8a939c", pop: "#2f3842", strong: "#ffffff",
            hoverLine: "rgba(255,255,255,0.45)", head: "rgba(255,255,255,0.9)",
            burst: "#e05ad0", tonic: "#5ad05a", chip: "#3a424b", loop: "#4ea8ff",
-           paper: "#000000", frame: "#3a424b", veil: "rgba(0,0,0,0.78)" },
+           paper: "#000000", frame: "#3a424b", veil: "rgba(0,0,0,0.78)", rollInk: "#e6e9ed" },
 };
 let THEME = THEMES.dark;
 
@@ -125,7 +126,11 @@ const VisondMode = {
     label.title = "Show the page, and the videos saved from it, on black instead of white";
     label.append(box, document.createTextNode("Black background"));
     document.getElementById("helpBtn").before(label);
-    const set = (on) => { box.checked = on; document.body.classList.toggle("vblack", on); THEME = on ? THEMES.black : THEMES.light; };
+    // (a units picture's color map runs the other way on black: viewer.js lutOf, so the LUT is uploaded again)
+    const set = (on) => {
+      box.checked = on; document.body.classList.toggle("vblack", on); THEME = on ? THEMES.black : THEMES.light;
+      if (typeof res !== "undefined" && res && res.lut && typeof syncControls === "function") syncControls();
+    };
     set(VisondMode.initialBlack(new URLSearchParams(location.hash.slice(1)), VISOND));
     box.addEventListener("change", () => { box.blur(); set(box.checked); requestRender(); });
     Sonify.addSource({ reset() {}, schedule() {}, end() {}, toHash: (p) => p.set("vblack", box.checked ? 1 : 0) });
