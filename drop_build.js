@@ -161,7 +161,7 @@ const DropBuild = (() => {
     return { delimiter: null, nCols: 1 };
   }
 
-  // A file of binary data (a .npy, .mat, .xlsx or .h5 file, or text saved as UTF-16) read as text is a few thousand odd characters; say so
+  // A file of binary data (an .xlsx or .h5 file, or text saved as UTF-16; .npy and .mat files are read as arrays) read as text is a few thousand odd characters; say so
   // in words instead of "line 1 is not a number". A NUL is never in text; other control characters count when there are at least 4
   // of them and 2% of the first 4,096 characters. A letter that is not UTF-8 (a "ü" or "µ" saved in Latin-1, read as "\uFFFD") is
   // not binary: such a file is read, and the lane says so (notUtf8).
@@ -170,7 +170,7 @@ const DropBuild = (() => {
     let bad = 0;
     for (let i = 0; i < n; i++) { const c = text.charCodeAt(i); if (c === 0 || (c < 32 && c !== 9 && c !== 10 && c !== 13)) bad++; }
     if (bad > 0 && (text.indexOf("\u0000") >= 0 && text.indexOf("\u0000") < n || bad >= Math.max(4, 0.02 * n)))
-      throw new DropError("This does not look like a text file of numbers: it holds binary data (a .npy, .mat, .xlsx or .h5 file, or text saved as UTF-16). The page reads text files such as .csv, .tsv and .txt (save the times as text in UTF-8), and a Kilosort folder: spike_times.npy with spike_clusters.npy.");
+      throw new DropError("This does not look like a text file of numbers: it holds binary data (an .xlsx or .h5 file, or text saved as UTF-16). The page reads text files such as .csv, .tsv and .txt (save the times as text in UTF-8), .npy and .mat files, and a Kilosort folder: spike_times.npy with spike_clusters.npy.");
   }
 
   // What a file looks like, from its first lines: { delimiter, nCols, header (names or null), headerLine, firstDataLine }.
@@ -410,7 +410,7 @@ const DropBuild = (() => {
     if (!descr || !shape) throw say("its header does not say what it holds");
     const dims = shape[1].split(",").map((s) => s.trim()).filter((s) => s !== "").map(Number);
     if (dims.some((d) => !Number.isInteger(d) || d < 0)) throw say("its shape cannot be read");
-    return { descr: descr[1], dims, start };
+    return { descr: descr[1], dims, start, fortran: /'fortran_order'\s*:\s*True/.test(head) };
   }
   // A .npy file of numbers (an ArrayBuffer) as { dtype, integer, n, values (Float64Array) }. A list, a column (N, 1) or a row (1, N):
   // the files of some sorters are columns.
@@ -437,8 +437,9 @@ const DropBuild = (() => {
   // the rate of params.py (30,000 without one) where the times are whole numbers, as Kilosort writes them; seconds where they are
   // decimals (a file of times made by another program). A lane's own unit and rate otherwise.
   function readKilosort(files, { unit = "auto", rate = null } = {}) {
-    const { times: tBuf, clusters: cBuf, params = null, timesName = "spike_times.npy", clustersName = "spike_clusters.npy", labels = false, others = [] } = files;
-    const ts = readNpy(tBuf, timesName), cs = readNpy(cBuf, clustersName);
+    const { times: tBuf, clusters: cBuf, params = null, timesName = "spike_times.npy", clustersName = "spike_clusters.npy", labels = false, others = [], timesList = null, clustersList = null } = files;
+    // (timesList and clustersList: lists already read, by readList, from files that are not Kilosort's own .npy files, such as .mat files)
+    const ts = timesList || readNpy(tBuf, timesName), cs = clustersList || readNpy(cBuf, clustersName);
     if (!ts.n) throw new DropError(`${timesName} has no spikes in it.`);
     if (ts.n !== cs.n) throw new DropError(`${timesName} has ${plural(ts.n, "spike")} and ${clustersName} has ${plural(cs.n, "number")}: there has to be one unit for each spike, in step.`);
     const warnings = [], fileRate = sampleRateOf(params), auto = unit === "auto";
@@ -464,13 +465,219 @@ const DropBuild = (() => {
     }
     const where = !auto ? "as set on the lane" : fileRate ? "params.py" : params === null ? "no params.py was dropped: 30,000 assumed" : "params.py has no sample_rate: 30,000 assumed";
     const how = unit === "samples" ? `${rate.toLocaleString("en-US")} samples a second (${where})` : unit === "ms" ? "times in milliseconds" : auto ? "times in seconds (the numbers are decimals, not whole samples)" : "times in seconds";
-    warnings.unshift(`Read as Kilosort's output: ${timesName} (${ts.dtype}) and ${clustersName}, ${how}.`);
+    const named = (nm, l) => `${nm} (${l.variable ? `variable ${l.variable}, ` : ""}${l.dtype})`;
+    warnings.unshift(timesName === "spike_times.npy" && /^spike_(clusters|templates)\.npy$/.test(clustersName)
+      ? `Read as Kilosort's output: ${timesName} (${ts.dtype}) and ${clustersName}, ${how}.`
+      : `Read as spike times and unit numbers: ${named(timesName, ts)} and ${named(clustersName, cs)}, ${how}.`);
     if (clustersName === "spike_templates.npy") warnings.push("spike_templates.npy was used: it holds the template of each spike, before any merging or splitting in Phy (spike_clusters.npy was not given).");
     if (labels) warnings.push("No unit is left out for its label: cluster_group.tsv or cluster_KSLabel.tsv (good, mua, noise) is not used.");
     if (others.length) warnings.push(`${plural(others.length, "other file")} (${others.slice(0, 3).join(", ")}${others.length > 3 ? ", ..." : ""}) ${others.length === 1 ? "was" : "were"} not read: only the spike times, the units and the sample rate are used.`);
     if (unit === "samples" && times[n - 1] < 1 && n > 50) warnings.push(`All the spikes are in the first second (the last is at ${fmtS(times[n - 1])} s): is the sample rate right?`);
     return { kind: "spikes", n, times, unitIdx, unitIds: unique, first: times[0], last: times[n - 1], nCols: 2, unitCol: 0, timeCol: 0, header: null,
              wasSorted: sorted, warnings, source: "kilosort", unit, rate: unit === "samples" ? rate : null };
+  }
+
+  // ------------------------------------------------------------ arrays: .npy and .mat files
+  // A .npy file, or a variable of a .mat file, is an array of numbers. The page reads one as the numbers of a text file (Matt, 2026-12-21:
+  // "now do .mat and .npy files please"): a list (one column or one row) is a column of numbers; a table's rows are lines and its
+  // columns are columns. So a lane's kind, its unit, its column boxes and its offset work as they do for a .csv. A list of whole numbers
+  // (an integer type: the sample numbers of spikes, as Kilosort writes them) is read as samples at 30,000 a second, and decimals as seconds
+  // (arrayUnit; the lane's unit box changes it). A list named for spike times with a list named for unit numbers, in two files, is one
+  // spikes lane (readKilosort, which the page's grouping of files and folders calls).
+  const MAX_TABLE_NUMBERS = 30e6;      // the most numbers one array gives the readers: as text they are about 12 bytes each
+  const TIMES_NAME = /^spike_?times?$/i;                                                                  // spike_times, SpikeTimes
+  const UNITS_NAME = /^(spike_?)?(clusters?|cluster_?ids?|units?|unit_?ids?)$|^spike_?templates?$/i;      // spike_clusters, cluster_ids, clusters, spike_templates
+  const n2 = (x) => Number(x).toLocaleString("en-US");
+  const listSome = (xs, k = 4, sep = "; ") => xs.slice(0, k).join(sep) + (xs.length > k ? `${sep}and ${xs.length - k} more` : "");
+  const typedView = (u8, off, T, n) => ((u8.byteOffset + off) % T.BYTES_PER_ELEMENT === 0 ? new T(u8.buffer, u8.byteOffset + off, n) : new T(u8.slice(off, off + n * T.BYTES_PER_ELEMENT).buffer));
+  // An array from a file: { format ("npy" or "mat"), name, dtype ("<f8", "uint64"), integer, rows, cols, order ("C": a row after a row, as NumPy
+  // writes; "F": a column after a column, as MATLAB does), at(i, j), data() (every number in that order, as a Float64Array) }
+  function makeArray(p, view) {
+    const big = view instanceof BigInt64Array || view instanceof BigUint64Array;
+    return { ...p,
+      at: (i, j) => Number(view[p.order === "F" ? j * p.rows + i : i * p.cols + j]),
+      nth: (k) => Number(view[k]),                                           // the k-th number in the file's order
+      data() {
+        const out = new Float64Array(view.length);
+        if (big) for (let i = 0; i < out.length; i++) out[i] = Number(view[i]); else for (let i = 0; i < out.length; i++) out[i] = view[i];
+        return out;
+      } };
+  }
+  const isList = (a) => a.rows === 1 || a.cols === 1;
+  // A .npy file (an ArrayBuffer) as an array: one or two dimensions, C or Fortran order, the types readNpy reads
+  function readNpyArray(buf, name = "the file") {
+    const u8 = new Uint8Array(buf), h = npyHeader(u8, name), T = NPY_TYPES[h.descr];
+    if (!T) throw new DropError(`${name} holds numbers of type "${h.descr}", which the page does not read (whole numbers of 1 to 8 bytes and decimals of 4 or 8 bytes, the little-endian way a PC or Mac writes them).`);
+    if (h.dims.length === 0) throw new DropError(`${name} holds one number, not a list or a table.`);
+    if (h.dims.length > 2) throw new DropError(`${name} has ${h.dims.length} dimensions (${h.dims.join(" x ")}): the page reads a list or a table, which has one or two.`);
+    const rows = h.dims[0], cols = h.dims.length === 2 ? h.dims[1] : 1, n = rows * cols;
+    if (!n) throw new DropError(`${name} has no numbers in it.`);
+    if (n === 1) throw new DropError(`${name} holds one number, not a list or a table.`);
+    if (u8.length < h.start + n * T.BYTES_PER_ELEMENT) throw new DropError(`${name} is cut short: its header says ${n2(n)} numbers, and the file holds ${n2(Math.max(0, Math.floor((u8.length - h.start) / T.BYTES_PER_ELEMENT)))}.`);
+    return makeArray({ format: "npy", name, dtype: h.descr, integer: /^[|<][iu]/.test(h.descr), rows, cols, order: h.fortran ? "F" : "C" }, typedView(u8, h.start, T, n));
+  }
+
+  // MATLAB .mat files, level 5: what MATLAB writes by default and with -v7 (every variable packed with zlib) and -v6 (not packed), as the
+  // MathWorks' "MAT-File Format" describes it. Little-endian files, and arrays of real numbers (also logical): a table, a list, and the
+  // numeric fields of a struct. Cell arrays, struct arrays, text, sparse and complex arrays are left out, and the lane says which. Version 7.3
+  // files are HDF5 files and version 4 files are older: both are refused in words.
+  const MAT_TYPES = { 1: Int8Array, 2: Uint8Array, 3: Int16Array, 4: Uint16Array, 5: Int32Array, 6: Uint32Array, 7: Float32Array, 9: Float64Array, 12: BigInt64Array, 13: BigUint64Array };
+  const MAT_CLASS = { 6: "double", 7: "single", 8: "int8", 9: "uint8", 10: "int16", 11: "uint16", 12: "int32", 13: "uint32", 14: "int64", 15: "uint64" };
+  const baseOf = (n) => String(n).replace(/\.[^.]*$/, "");
+  const matBad = (name, why = "it is damaged or cut short") => new DropError(`${name} is not a MATLAB file the page can read: ${why}.`);
+  // The tag of the data element at pos: { type, n (bytes), data (where they begin), next }. A small element keeps up to 4 bytes inside its tag.
+  function matTag(dv, pos, end, name) {
+    if (pos + 8 > end) throw matBad(name);
+    const w = dv.getUint32(pos, true);
+    if (w >>> 16) return { type: w & 0xffff, n: w >>> 16, data: pos + 4, next: pos + 8 };
+    const n = dv.getUint32(pos + 4, true);
+    if (pos + 8 + n > end) throw matBad(name);
+    return { type: w, n, data: pos + 8, next: pos + 8 + Math.ceil(n / 8) * 8 };
+  }
+  async function matInflate(bytes, name) {
+    if (typeof DecompressionStream !== "function") throw new DropError(`This browser cannot unpack ${name}, a compressed MATLAB file (it has no DecompressionStream): use a current Chrome, Firefox or Safari, or save the file with the -v6 option of MATLAB's save.`);
+    try { return new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer()); }
+    catch (e) { throw matBad(name, "a packed part of it is damaged"); }
+  }
+  // One miMATRIX element at u8[start, start + size): { name, code, dims, count, why (why it is not read), cls, integer, array (a numeric
+  // array of the file: see makeArray), fields (a struct of one element: its matrices, named name.field) }. label: the name to give it.
+  function matMatrix(u8, dv, start, size, file, depth, label = null) {
+    const end = start + size;
+    let t = matTag(dv, start, end, file);
+    if (t.type !== 6 || t.n < 8) throw matBad(file);
+    const w = dv.getUint32(t.data, true), code = w & 0xff, flags = (w >>> 8) & 0xff;
+    t = matTag(dv, t.next, end, file);                                        // the dimensions
+    if (t.type !== 5 || t.n < 8 || t.n % 4) throw matBad(file);
+    const dims = Array.from({ length: t.n / 4 }, (_, k) => dv.getInt32(t.data + 4 * k, true));
+    if (dims.some((d) => d < 0)) throw matBad(file);
+    t = matTag(dv, t.next, end, file);                                        // the name
+    const name = label !== null ? label : t.n ? new TextDecoder().decode(u8.subarray(t.data, t.data + t.n)) : "";
+    const count = dims.reduce((a, b) => a * b, 1), logical = !!(flags & 0x02), out = { name, code, dims, count };
+    let p = t.next;
+    if (code >= 6 && code <= 15) {                                            // an array of numbers
+      out.cls = logical ? "logical" : MAT_CLASS[code];
+      out.integer = code >= 8 && !logical;
+      if (flags & 0x08) { out.why = "complex numbers"; return out; }
+      if (dims.length > 2) { out.why = `${dims.length} dimensions`; return out; }
+      t = matTag(dv, p, end, file);
+      const T = MAT_TYPES[t.type];
+      if (!T || t.n !== count * T.BYTES_PER_ELEMENT) throw matBad(file);
+      if (count) out.array = makeArray({ format: "mat", name, dtype: out.cls, integer: out.integer, rows: dims[0], cols: dims[1], order: "F" }, typedView(u8, t.data, T, count));
+      return out;
+    }
+    if (code === 2) {                                                         // a struct: its fields, when it is one element
+      if (count !== 1) { out.why = `a struct array of ${n2(count)}`; return out; }
+      if (depth >= 8) { out.why = "a struct nested too deep"; return out; }
+      let f = matTag(dv, p, end, file);                                       // the length of each field's name
+      const L = dv.getInt32(f.data, true);
+      f = matTag(dv, f.next, end, file);                                      // the names, each padded with zeros to that length
+      const names = [];
+      for (let k = 0; L > 0 && k + L <= f.n; k += L) { const s = new TextDecoder().decode(u8.subarray(f.data + k, f.data + k + L)), z = s.indexOf("\0"); names.push(z < 0 ? s : s.slice(0, z)); }
+      p = f.next;
+      out.fields = [];
+      for (const fn of names) {
+        const m = matTag(dv, p, end, file);
+        if (m.type !== 14) throw matBad(file);
+        out.fields.push(matMatrix(u8, dv, m.data, m.n, file, depth + 1, name ? `${name}.${fn}` : fn));
+        p = m.next;
+      }
+      return out;
+    }
+    out.why = code === 1 ? `a cell array, ${dims.join(" x ")}` : code === 4 ? "text" : code === 5 ? "a sparse matrix" : "a MATLAB object (a table, a string, a function)";
+    return out;
+  }
+  function matCollect(m, vars, skipped) {
+    if (m.array) { if (m.count >= 2) vars.push(m); }                          // (a single number is not data)
+    else if (m.fields) for (const f of m.fields) matCollect(f, vars, skipped);
+    else if (m.why) skipped.push(`${m.name} (${m.why})`);
+  }
+  // A .mat file (an ArrayBuffer): { vars: [the variables of numbers, in the file's order: { name, cls, dims, integer, array }],
+  // skipped: ["x (a cell array, 1 x 5)"] }
+  async function readMat(buf, name = "the file") {
+    const u8 = new Uint8Array(buf);
+    if (u8.length < 128) throw matBad(name, "it is shorter than the 128 bytes of a MATLAB file's header");
+    const head = new TextDecoder("latin1").decode(u8.subarray(0, 116));
+    if (/^MATLAB 7\.3 MAT-file/.test(head))
+      throw new DropError(`${name} is a MATLAB version 7.3 file (an HDF5 file), which the page cannot read yet. In MATLAB, save the variables again with save('${baseOf(name)}.mat', 'x', '-v7') (a variable of 2 GB or more cannot be saved that way), or write the numbers to a text file or a .npy file.`);
+    if (!/^MATLAB 5\.0 MAT-file/.test(head)) throw new DropError(`${name} does not start as a MATLAB (version 5, 6 or 7) MAT-file does, so the page cannot read it (MATLAB's version 4 and version 7.3 files are not read).`);
+    if (!(u8[126] === 0x49 && u8[127] === 0x4d)) throw matBad(name, "it was saved on a big-endian computer, which the page does not read");
+    const vars = [], skipped = [], dv0 = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let pos = 128;
+    while (pos + 8 <= u8.length) {
+      const t = matTag(dv0, pos, u8.length, name);
+      if (t.type === 15) {                                                    // a variable packed with zlib: unpacked, it is one data element
+        const inner = await matInflate(u8.subarray(t.data, t.data + t.n), name), dv = new DataView(inner.buffer, inner.byteOffset, inner.byteLength);
+        const e = matTag(dv, 0, inner.length, name);
+        if (e.type !== 14) throw matBad(name);
+        matCollect(matMatrix(inner, dv, e.data, e.n, name, 0), vars, skipped);
+        pos = t.data + t.n;                                                   // (a packed element is not padded)
+      } else if (t.type === 14) { matCollect(matMatrix(u8, dv0, t.data, t.n, name, 0), vars, skipped); pos = t.next; }
+      else throw matBad(name);
+    }
+    return { vars, skipped };
+  }
+  // The variable of a .mat file a lane reads: the one asked for, else the first
+  function matPick(m, asked, name) {
+    if (!m.vars.length) throw new DropError(`${name} holds no array of numbers the page can read${m.skipped.length ? ` (${listSome(m.skipped)})` : ""}.`);
+    return (asked && m.vars.find((v) => v.name === asked)) || m.vars[0];
+  }
+  // The text of an array's numbers, as a text file of numbers holds them: a list is one number a line, a table one row a line, a tab
+  // between its columns (a comma would make the readers ask whether it is a decimal comma). maxLines: only the first lines (what a lane's kind is guessed from).
+  function tableText(a, maxLines = Infinity) {
+    const list = isList(a), lines = list ? a.rows * a.cols : a.rows, take = Math.min(lines, maxLines);
+    if (take === lines && a.rows * a.cols > MAX_TABLE_NUMBERS)
+      throw new DropError(`${a.name} holds ${n2(a.rows * a.cols)} numbers (${n2(a.rows)} x ${n2(a.cols)}), more than this page reads from one array (${MAX_TABLE_NUMBERS / 1e6} million). Save the part you want, a column or some rows, as a file of its own.`);
+    const out = new Array(take);
+    if (take < lines) {                                                       // the first lines alone
+      const C = Math.min(a.cols, 64);                                         // (of a wide table, 64 columns)
+      for (let i = 0; i < take; i++) {
+        if (list) out[i] = String(a.rows === 1 ? a.at(0, i) : a.at(i, 0));
+        else { let s = String(a.at(i, 0)); for (let j = 1; j < C; j++) s += "\t" + a.at(i, j); out[i] = s; }
+      }
+      return out.join("\n");
+    }
+    const d = a.data();
+    if (list) for (let i = 0; i < take; i++) out[i] = String(d[i]);
+    else if (a.order === "F") for (let i = 0; i < take; i++) { let s = String(d[i]); for (let j = 1; j < a.cols; j++) s += "\t" + d[j * a.rows + i]; out[i] = s; }
+    else for (let i = 0; i < take; i++) { const o = i * a.cols; let s = String(d[o]); for (let j = 1; j < a.cols; j++) s += "\t" + d[o + j]; out[i] = s; }
+    return out.join("\n");
+  }
+  // The numbers of an array that is one list (a column or a row): { dtype, integer, n, values (Float64Array) }, as readNpy gives them
+  function listOf(a) {
+    if (!isList(a)) throw new DropError(`${a.name} is a table of ${n2(a.rows)} x ${n2(a.cols)} numbers: the page needs one number for each spike, a list or a column.`);
+    const values = a.data();
+    return { dtype: a.dtype, integer: a.integer, n: values.length, values };
+  }
+  // A list from a .npy or .mat file, for the spikes pair: role "times" or "units" picks the variable of a .mat file that is named for it
+  // (else its first list)
+  async function readList(buf, name, role) {
+    if (!/\.mat$/i.test(name)) return readNpy(buf, name);
+    const m = await readMat(buf, name), lists = m.vars.filter((v) => isList(v.array));
+    const v = lists.find((x) => (role === "times" ? TIMES_NAME : UNITS_NAME).test(x.name)) || lists[0];
+    if (!v) {
+      const t = m.vars[0];
+      throw new DropError(t ? `${name} holds no list of numbers: its variable ${t.name} is a table of ${n2(t.array.rows)} x ${n2(t.array.cols)} numbers, and the page needs one number for each spike, a list or a column.`
+        : `${name} holds no array of numbers the page can read${m.skipped.length ? ` (${listSome(m.skipped)})` : ""}.`);
+    }
+    return { ...listOf(v.array), variable: v.name };
+  }
+  // How an array's numbers are read when the lane has not been told: whole numbers (an integer type) are samples, decimals seconds.
+  // `whole`: decimals that are all whole numbers (MATLAB's double holds sample numbers too): the lane says to set samples if they are.
+  function arrayUnit(a) {
+    if (a.integer) return { unit: "samples", rate: FS, whole: true };
+    let whole = true;
+    for (let k = 0, n = Math.min(a.rows * a.cols, 200000); k < n && whole; k++) whole = Number.isInteger(a.nth(k));
+    return { unit: "s", rate: FS, whole };
+  }
+  // What the lane says first about an array it read: where the numbers came from, what the file also holds, and how the unit was chosen
+  function arrayNote(file, a, { variable = null, others = [], skipped = [], unit = null } = {}) {
+    const shape = isList(a) ? `a list of ${n2(a.rows * a.cols)} numbers` : `${n2(a.rows)} rows of ${n2(a.cols)} columns`;
+    let s = `Read ${variable ? `the variable ${variable} of ${file}` : file}: ${shape} (${a.dtype}), as the numbers of a text file.`;
+    if (others.length) s += ` The file also has ${listSome(others, 6, ", ")}: the Variable box picks another.`;
+    if (skipped.length) s += ` Not read: ${listSome(skipped)}.`;
+    if (unit) s += unit.unit === "samples" ? ` Whole numbers are read as samples, ${n2(unit.rate)} a second; the Time unit box changes it.`
+      : unit.whole ? " The numbers are all whole, and read as seconds: if they are sample numbers, set the Time unit to samples (and the rate)." : " Decimals are read as seconds; the Time unit box changes it.";
+    return s;
   }
 
   // ------------------------------------------------------------ the note rules: ViSoND's Python
@@ -763,7 +970,8 @@ const DropBuild = (() => {
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
            probeTable, readEvents, readSpikes, readNpy, readKilosort, sampleRateOf, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
            hiddenRows, sessionEnd, scaleUp, scaleDown, TIME_LIMIT, buildSession, spikeSettings,
-           MAX_CLUSTERS, MAX_RATES, SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE };
+           MAX_CLUSTERS, MAX_RATES, SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE,
+           readNpyArray, readMat, matPick, tableText, isList, listOf, readList, arrayUnit, arrayNote, TIMES_NAME, UNITS_NAME, MAX_TABLE_NUMBERS };
 })();
 
 if (typeof globalThis !== "undefined") globalThis.DropBuild = DropBuild;

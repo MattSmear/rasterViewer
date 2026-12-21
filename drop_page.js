@@ -68,7 +68,7 @@ const DropPage = (() => {
     // dirty: the sound fields the column changed since the last build (the viewer does not have them yet: absorbFromViewer leaves them)
     return { id: S.nextId++, type, name: "", nameEdited: false, file: null, fileName: "", dataFile: "", data: null, dataVersion: 0, parseError: "",
              warnings: [], notes: [], reading: false, parseToken: 0, kilosort: null, unit: "s", rate: 30000, col: "", unitCol: "", timeCol: "", offset: 0, sound: true,
-             problem: "", summary: "", dirty: new Set(), ui: null, ...soundDefaults(type) };
+             problem: "", summary: "", dirty: new Set(), ui: null, matVar: "", matInfo: null, autoUnit: false, arrayNote: "", ...soundDefaults(type) };
   }
   const baseName = (f) => f.replace(/\.[^.]*$/, "");
 
@@ -332,6 +332,46 @@ const DropPage = (() => {
     try { return await file.arrayBuffer(); }
     catch (e) { throw new B.DropError(e instanceof RangeError ? `${file.name} is too big to read in a browser tab (${(file.size / 1e6).toFixed(0)} MB).` : `${file.name} could not be read: ${String(e.message || e).replace(/\.+$/, "")}.`); }
   }
+  // .npy and .mat files are arrays of numbers: the lane reads one as the numbers of a text file (drop_build.js, "arrays"). A file's arrays
+  // are read once for as long as the File lasts (the guess of the lane's kind and the lane itself ask).
+  const ARRAY_FILE = /\.(npy|mat)$/i;
+  const isArrayFile = (f) => !!f && ARRAY_FILE.test(f.name);
+  const ARRAYS = new WeakMap();
+  function arraysOf(file) {
+    if (!ARRAYS.has(file)) {
+      const p = readBuffer(file).then((buf) => (/\.npy$/i.test(file.name) ? { npy: B.readNpyArray(buf, file.name) } : B.readMat(buf, file.name).then((mat) => ({ mat }))));
+      p.catch(() => ARRAYS.delete(file));                    // (a file that could not be read is read again)
+      ARRAYS.set(file, p);
+    }
+    return ARRAYS.get(file);
+  }
+  // The text a lane's reader reads: a text file's own, or the numbers of an array as a text file of numbers has them. The first time an
+  // array is read, its unit is chosen from its type (whole numbers: samples; decimals: seconds), and the lane says so.
+  async function textOf(slot) {
+    slot.arrayNote = "";
+    if (!isArrayFile(slot.file)) { slot.matInfo = null; return readText(slot.file); }
+    const parsed = await arraysOf(slot.file);
+    let a = parsed.npy, variable = null, others = [], skipped = [];
+    slot.matInfo = null;
+    if (parsed.mat) {
+      const v = B.matPick(parsed.mat, slot.matVar, slot.file.name);
+      a = v.array; variable = v.name; slot.matVar = v.name;
+      others = parsed.mat.vars.filter((x) => x !== v).map((x) => x.name);
+      skipped = parsed.mat.skipped;
+      slot.matInfo = { vars: parsed.mat.vars.map((x) => ({ name: x.name, label: `${x.name} (${num(x.array.rows)} x ${num(x.array.cols)}, ${x.cls})` })) };
+    }
+    let unit = null;
+    if (slot.autoUnit) { unit = B.arrayUnit(a); slot.unit = unit.unit; slot.rate = unit.rate; slot.autoUnit = false; }
+    slot.arrayNote = B.arrayNote(slot.file.name, a, { variable, others, skipped, unit });
+    return B.tableText(a);
+  }
+  // The first lines of a file as text (what its kind is guessed from): a text file's first 64 KB, or an array's first rows
+  async function headOf(file) {
+    if (!isArrayFile(file)) return file.slice(0, 65536).text();
+    setStatus(`Reading ${file.name}…`);                  // (an array is read whole to say what it is: the lane's card comes after)
+    const parsed = await arraysOf(file);
+    return B.tableText(parsed.npy || B.matPick(parsed.mat, "", file.name).array, 8);
+  }
   const tick = () => new Promise((r) => setTimeout(r, 0));
   async function parseSlot(slot) {
     if (!slot.file) { slot.data = null; syncSlot(slot); return; }
@@ -346,17 +386,21 @@ const DropPage = (() => {
         const [times, clusters, params] = await Promise.all([readBuffer(k.times), readBuffer(k.clusters), k.params ? readText(k.params) : null]);
         if (token !== slot.parseToken) return;
         await tick();
-        r = B.readKilosort({ times, clusters, params, timesName: k.times.name, clustersName: k.clusters.name, labels: k.labels, others: k.others }, k.auto ? { unit: "auto" } : { unit: slot.unit, rate: slot.rate });
+        // (the two lists: Kilosort's .npy files, or .npy and .mat files named for spike times and for unit numbers)
+        const [timesList, clustersList] = await Promise.all([B.readList(times, k.times.name, "times"), B.readList(clusters, k.clusters.name, "units")]);
+        if (token !== slot.parseToken) return;
+        r = B.readKilosort({ timesList, clustersList, params, timesName: k.times.name, clustersName: k.clusters.name, labels: k.labels, others: k.others }, k.auto ? { unit: "auto" } : { unit: slot.unit, rate: slot.rate });
         if (token !== slot.parseToken) return;
         if (k.auto) { slot.unit = r.unit; if (r.rate) slot.rate = r.rate; k.auto = false; }       // (the lane opens on what the files say; a person's change after that is kept)
       } else {
-        const text = await readText(slot.file);
+        const text = await textOf(slot);
         if (token !== slot.parseToken) return;
         await tick();
         r = slot.type === "spikes"
           ? B.readSpikes(text, { unit: slot.unit, rate: slot.rate, unitCol: slot.unitCol, timeCol: slot.timeCol })
           : B.readEvents(text, { unit: slot.unit, rate: slot.rate, col: slot.col });
         if (token !== slot.parseToken) return;
+        if (slot.arrayNote) r.warnings = [slot.arrayNote, ...r.warnings];          // (a .npy or .mat file: where its numbers came from)
       }
       slot.data = r; slot.dataFile = slot.fileName; slot.dataVersion++; slot.parseError = ""; slot.warnings = r.warnings;
       if (slot.nameFromFile && !slot.nameEdited) slot.name = slot.nameFromFile;
@@ -365,7 +409,7 @@ const DropPage = (() => {
       if (token !== slot.parseToken) return;
       if (!(e instanceof B.DropError)) { console.error(e); slot.parseError = `Something went wrong reading this file (${e.message || e}).`; }
       else slot.parseError = e.message;
-      slot.data = null; slot.dataVersion++; slot.warnings = [];
+      slot.data = null; slot.dataVersion++; slot.warnings = slot.arrayNote ? [slot.arrayNote] : [];          // (an array that could not be read as this kind still says what was read)
     } finally {
       if (token === slot.parseToken) { slot.reading = false; }
       S.busy--;
@@ -377,7 +421,7 @@ const DropPage = (() => {
   // The kind of lane a file probably is, from its first lines: two columns with unit-like and time-like names are spikes; anything else a list of events
   async function guessType(file) {
     try {
-      const head = await file.slice(0, 65536).text();
+      const head = await headOf(file);
       const p = B.probeTable(head.replace(/^﻿/, ""));
       if (p.nCols >= 2 && p.header && p.header.some((x) => /^(unit|units|unit_id|cluster|cluster_id|neuron|neuron_id|cell|cell_id|spike_clusters)$/i.test(x))) return "spikes";
     } catch (e) { /* the real reading will say what is wrong */ }
@@ -430,6 +474,10 @@ const DropPage = (() => {
     u.rowUnplayed = h("label", { class: "wide" }, u.showUnplayed, "show unplayed notes");
     u.rowMaxRate = lab("Max mean firing rate (spikes/s) ", u.maxRate);
     u.rowMaxRate.className = "wide";
+    // a .mat file's own: which of its variables the lane reads (shown when the file has more than one)
+    u.matVar = h("select", { "aria-label": "Variable of the file", title: "Which variable of the .mat file this lane reads" });
+    u.rowVar = lab("Variable ", u.matVar);
+    u.rowVar.className = "wide";
     u.msgs = h("div", {});
     u.el = h("div", { class: "card slot", "data-id": String(slot.id) },
       h("div", { class: "head" }, u.handle, u.name, u.type, u.up, u.down, u.remove), u.rule, u.filebox,
@@ -454,6 +502,8 @@ const DropPage = (() => {
     u.oneUnit.addEventListener("change", () => edit(slot, () => { slot.oneUnit = u.oneUnit.value === "one"; }));
     u.showUnplayed.addEventListener("change", () => edit(slot, () => { slot.showUnplayed = u.showUnplayed.checked; }));
     u.flip.addEventListener("change", () => edit(slot, () => { slot.flip = u.flip.checked; }));
+    u.matVar.addEventListener("change", () => edit(slot, () => { slot.matVar = u.matVar.value; }, { reparse: true }));
+    u.el.querySelector(".grid").prepend(u.rowVar);
     let offTimer = 0;
     const offsetNow = () => { clearTimeout(offTimer); offsetChanged(slot); };
     u.offset.addEventListener("input", () => { clearTimeout(offTimer); offTimer = setTimeout(offsetNow, 120); });
@@ -524,6 +574,13 @@ const DropPage = (() => {
     u.clusters.disabled = slot.sortBy === "number";
     u.showUnplayed.disabled = !slot.oneUnit;                    // (with every unit playing there is none to show)
     for (const row of [u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate]) row.style.display = slot.type === "spikes" ? "" : "none";
+    const vars = slot.matInfo && !slot.kilosort ? slot.matInfo.vars : [];                 // (a .mat file with more than one variable of numbers)
+    u.rowVar.style.display = vars.length > 1 ? "" : "none";
+    if (vars.length > 1 && document.activeElement !== u.matVar) {
+      const sig = vars.map((v) => v.name + v.label).join("\0");
+      if (u.matVar.dataset.sig !== sig) { u.matVar.replaceChildren(...vars.map((v) => h("option", { value: v.name, text: v.label }))); u.matVar.dataset.sig = sig; }
+      u.matVar.value = slot.matVar;
+    }
     u.rule.textContent = T.rule;
     u.rateBox.style.display = slot.unit === "samples" ? "" : "none";
     u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
@@ -583,6 +640,10 @@ const DropPage = (() => {
   // A folder's top level: { name, files (a File for each file the page reads), names (every file's name), folders (the names of its folders) }
   const KILOSORT_FILES = new Set(["spike_times.npy", "spike_clusters.npy", "spike_templates.npy", "params.py"]);
   const LABEL_FILES = ["cluster_group.tsv", "cluster_KSLabel.tsv"];
+  // A .npy or .mat file named for spike times (spike_times.mat) or for unit numbers (cluster_ids.mat, clusters.npy): the two are one spikes lane
+  const stemOf = (name) => name.replace(/\.(npy|mat)$/i, "");
+  const isPairFile = (name) => ARRAY_FILE.test(name) && (B.TIMES_NAME.test(stemOf(name)) || B.UNITS_NAME.test(stemOf(name)));
+  const wantedFile = (name) => KILOSORT_FILES.has(name) || isPairFile(name);
   async function listFolder(entry) {
     const out = { name: entry.name, files: [], names: new Set(), folders: [] };
     const reader = entry.createReader();
@@ -591,7 +652,7 @@ const DropPage = (() => {
       if (!batch.length) break;
       for (const e of batch) {
         if (e.isDirectory) out.folders.push(e.name);
-        else { out.names.add(e.name); if (KILOSORT_FILES.has(e.name)) out.files.push(await new Promise((ok, no) => e.file(ok, no))); }
+        else { out.names.add(e.name); if (wantedFile(e.name)) out.files.push(await new Promise((ok, no) => e.file(ok, no))); }
       }
     }
     return out;
@@ -600,9 +661,13 @@ const DropPage = (() => {
   // spike_clusters.npy nor spike_templates.npy came), params (or null), labels (a cluster_group.tsv or cluster_KSLabel.tsv came too), from, used }
   function kilosortOf(files, from = "", names = null) {
     const by = new Map(files.map((f) => [f.name, f]));
-    const times = by.get("spike_times.npy");
+    // Kilosort's own names first; then any .npy or .mat file named for spike times, with one named for unit numbers
+    const pair = files.filter((f) => isPairFile(f.name));
+    const times = by.get("spike_times.npy") || pair.find((f) => B.TIMES_NAME.test(stemOf(f.name))) || null;
     if (!times) return null;
-    const clusters = by.get("spike_clusters.npy") || by.get("spike_templates.npy") || null, params = by.get("params.py") || null;
+    const clusters = by.get("spike_clusters.npy") || by.get("spike_templates.npy") || pair.find((f) => f !== times && B.UNITS_NAME.test(stemOf(f.name))) || null;
+    if (!clusters && times.name !== "spike_times.npy") return null;            // (a list of times with no units is a lane like any other; Kilosort's is refused: noClusters)
+    const params = by.get("params.py") || null;
     const all = names || new Set(by.keys()), used = [times, clusters, params].filter(Boolean), usedNames = new Set(used.map((f) => f.name));
     // others: the names of the other files of the folder (they are not read)
     return { times, clusters, params, labels: LABEL_FILES.some((n) => all.has(n)), from, auto: true, used, others: from ? [...all].filter((n) => !usedNames.has(n) && !LABEL_FILES.includes(n) && !n.startsWith(".")) : [] };
@@ -617,7 +682,7 @@ const DropPage = (() => {
         if (ks && ks.clusters) found.push(ks);
         else if (ks) notes.push(noClusters(`The folder "${f.name}"`));
         else if (f.folders.length) notes.push(`"${f.name}" is a folder of ${f.folders.length} ${f.folders.length === 1 ? "folder" : "folders"} (${f.folders.slice(0, 4).join(", ")}${f.folders.length > 4 ? ", ..." : ""}): drop the one that has spike_times.npy in it.`);
-        else notes.push(`"${f.name}" is a folder with no spike_times.npy in it: the page reads a Kilosort folder (spike_times.npy with spike_clusters.npy), and files.`);
+        else notes.push(`"${f.name}" is a folder with no spike_times.npy in it (nor a spike_times.mat with a cluster_ids.mat): the page reads a Kilosort folder (spike_times.npy with spike_clusters.npy), and files.`);
       } catch (e) { notes.push(`The folder "${entry.name}" could not be read (${String(e.message || e)}).`); }
     }
     const note = $("dropNote");
@@ -637,6 +702,7 @@ const DropPage = (() => {
     slot.fileName = `${ks.from ? ks.from + "/" : ""}${ks.used.map((f) => f.name).join(", ")}`;
     const label = ks.from || "spikes";
     if (!slot.nameEdited) { if (slot.data) slot.nameFromFile = label; else slot.name = label; }
+    slot.matVar = ""; slot.matInfo = null; slot.autoUnit = false; slot.arrayNote = "";
     slot.problem = ""; slot.parseError = ""; slot.warnings = []; slot.summary = "";
     renderSlots();
     parseSlot(slot);
@@ -648,11 +714,12 @@ const DropPage = (() => {
   async function addFiles(files, { into = null } = {}) {
     files = files.filter((f) => f && f.name !== undefined);
     // Kilosort's files among them (dropped or chosen together) are one spikes lane, and no other lane
-    const ks = kilosortOf(files.filter((f) => KILOSORT_FILES.has(f.name) || LABEL_FILES.includes(f.name)), "", new Set(files.map((f) => f.name)));
+    const ks = kilosortOf(files.filter((f) => wantedFile(f.name) || LABEL_FILES.includes(f.name)), "", new Set(files.map((f) => f.name)));
     if (ks) {
       // (a person who chooses a whole Phy folder's files gets one lane, not one that cannot be read for every .npy file: the other .npy files, the
       // cluster_*.tsv labels and phy.log are not read, and the lane says so)
-      const phy = (f) => /\.npy$/i.test(f.name) || /^cluster_.*\.tsv$/i.test(f.name) || f.name === "phy.log" || f.name.startsWith(".");     // (.DS_Store and the like)
+      // (only for Kilosort's own files: with spike_times.mat and cluster_ids.mat, another .npy or .mat file is a lane of its own)
+      const phy = (f) => (ks.times.name === "spike_times.npy" && /\.npy$/i.test(f.name)) || /^cluster_.*\.tsv$/i.test(f.name) || f.name === "phy.log" || f.name.startsWith(".");     // (.DS_Store and the like)
       const skipped = files.filter((f) => !ks.used.includes(f) && phy(f) && !LABEL_FILES.includes(f.name));
       files = files.filter((f) => !ks.used.includes(f) && !phy(f));
       ks.others = skipped.map((f) => f.name).filter((n) => !n.startsWith("."));
@@ -674,6 +741,7 @@ const DropPage = (() => {
       }
       after = slot;
       slot.file = f; slot.fileName = f.name; slot.kilosort = null;
+      slot.matVar = ""; slot.matInfo = null; slot.autoUnit = isArrayFile(f);          // (a .npy or .mat file opens on the unit its numbers' type says)
       // (a slot given another file keeps its name, as its numbers, until the new file is read: parseSlot)
       if (!slot.nameEdited) { if (slot.data) slot.nameFromFile = baseName(f.name); else slot.name = baseName(f.name); }
       // (a slot given another file keeps the numbers of its last one until the new file is read: a build meanwhile keeps its lane)
