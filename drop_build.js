@@ -54,7 +54,7 @@ const DropBuild = (() => {
     spikes: { program: 0, noteMs: 10, velocity: 100, sortBy: "cosine", clusters: 3, maxRate: 0, oneUnit: false, showUnplayed: false, flip: true },
     // the Datta lab page's own: the harp, C3 for the lowest row, a note of 40 ms at loudness 100, 20 notes a second (Matt, 2026-12-16 and
     // 17: his words where he gave them, the rest mine); the page's Sound settings change the instrument, the Scale and the Key
-    trace: { program: 46, noteMs: 40, velocity: 100, low: 48, volume: 127, perS: 20 },
+    trace: { program: 46, noteMs: 40, velocity: 100, low: 48, volume: 127, perS: 20, silent: true },   // (silent: under the 5th percentile)
     notes: 15,                    // notes the units are shared among when the page opens (the other pages' default)
   };
   const TRACE_NOTES_PER_S = [5, 10, 20, 30, 60, 120];    // the notes a second the Datta page offers (standard.py TRACE_NOTES_PER_S)
@@ -280,6 +280,38 @@ const DropBuild = (() => {
     const named = probe.header ? probe.header.findIndex((h) => TIME_NAMES.test(h)) : -1;
     return named >= 0 ? { index: named, how: "named" } : { index: 0, how: "first" };
   }
+  // A column taken as the time that no name and no person says is the time ("first"), with a value below zero: more likely a coordinate or a
+  // signal (a UMAP table played as nonsense, silently) than a time. The file is refused and the lane asks which column is the time (Matt,
+  // 2026-12-22, "Fix and build"). e.askTime: the page then shows the lane's column boxes; a column typed there is taken, below zero or not.
+  function askIfNotTime(probe, pick, values) {
+    if (pick.how !== "first") return;
+    let lo = Infinity;
+    for (let i = 0; i < values.length; i++) if (values[i] < lo) lo = values[i];
+    if (!(lo < 0)) return;
+    const nm = colName(probe, pick.index);
+    const e = new DropError(`Which column is the time? No column has a name such as "time", so column ${pick.index + 1}${nm ? ` ("${clip(nm, 16)}")` : ""} was taken as the time, but it goes below zero (to ${fmtS(lo)}). Type the number of the time column in the time column box on this lane (1 is the first column).`);
+    e.askTime = true;
+    throw e;
+  }
+  // Whether a file can only be a signal over time, from its first lines: the column a spikes lane would read as the unit has decimals (a unit
+  // number is a whole number, so readSpikes would refuse the file), and so has the column a trace lane would read as its values. A file of
+  // (unit, time) is not one, whatever the decimals of its times. (Matt, 2026-12-22, "Fix and build": such a file starts as a trace.)
+  function looksLikeTrace(text) {
+    text = stripBom(String(text));
+    const probe = probeTable(text);
+    if (probe.nCols < 2 || probe.singleRow) return false;
+    const unit = chooseSpikeColumns(probe).unit, value = chooseValueColumn(probe, chooseTimeColumn(probe).index).index;
+    let unitDec = false, valueDec = false;
+    const dec = (c) => NUM.test(c) && !Number.isInteger(Number(c));
+    forEachLine(text, (line, no) => {
+      if (skippable(line) || no === probe.headerLine) return false;
+      const cells = splitCells(line, probe.delimiter);
+      if (cells.length !== probe.nCols) return false;                 // (the last line of the first 64 KB may be cut)
+      unitDec = unitDec || dec(cells[unit]); valueDec = valueDec || dec(cells[value]);
+      return unitDec && valueDec;
+    });
+    return unitDec && valueDec;
+  }
   // The columns of a spikes file: the unit number and the time. The paper's event file is (identity, time), so with no
   // header to say otherwise, column 1 is the unit and column 2 the time.
   function chooseSpikeColumns(probe, askedUnit = null, askedTime = null) {
@@ -288,16 +320,16 @@ const DropBuild = (() => {
     for (const [v, what] of [[u, "unit"], [t, "time"]])
       if (v !== null && !(v >= 1 && v <= probe.nCols)) throw new DropError(`There is no ${what} column ${v}: the file has ${plural(probe.nCols, "column")}.`);
     if (probe.nCols < 2) throw new DropError("A spikes file needs two columns, the unit number and the time. This file has one.");
-    let unit = u === null ? null : u - 1, time = t === null ? null : t - 1;
+    let unit = u === null ? null : u - 1, time = t === null ? null : t - 1, timeHow = t === null ? "first" : "asked";
     if (probe.header) {
-      if (time === null) { const i = probe.header.findIndex((h, j) => TIME_NAMES.test(h) && j !== unit); if (i >= 0) time = i; }
+      if (time === null) { const i = probe.header.findIndex((h, j) => TIME_NAMES.test(h) && j !== unit); if (i >= 0) { time = i; timeHow = "named"; } }
       if (unit === null) { const i = probe.header.findIndex((h, j) => UNIT_NAMES.test(h) && j !== time); if (i >= 0) unit = i; }
     }
     if (unit === null && time === null) { unit = 0; time = 1; }
     else if (unit === null) unit = time === 0 ? 1 : 0;
     else if (time === null) time = unit === 0 ? 1 : 0;
     if (unit === time) throw new DropError("The unit column and the time column are the same column.");
-    return { unit, time };
+    return { unit, time, timeHow };
   }
   const divisor = (unit, rate) => {
     if (unit === "s") return 1;
@@ -339,6 +371,7 @@ const DropBuild = (() => {
       const { cols, bad, nBad } = extractColumns(text, probe, [pick.index]);
       if (nBad) throw parseProblem(bad, nBad);
       v = cols[0];
+      askIfNotTime(probe, pick, v);
     }
     if (!v.length) throw new DropError(`The file has no events in it${probe.header ? ", only a header line" : ""}.`);
     const times = new Float64Array(v.length);
@@ -376,6 +409,7 @@ const DropBuild = (() => {
     if (nBad) throw parseProblem(bad, nBad);
     const n = cols[0].length;
     if (!n) throw new DropError(`The file has no spikes in it${probe.header ? ", only a header line" : ""}.`);
+    askIfNotTime(probe, { index: pick.time, how: pick.timeHow }, cols[1]);
     const ids = Float64Array.from(cols[0]);
     const unique = Array.from(new Set(cols[0])).sort((a, b) => a - b);
     if (unique.length > 65535)
@@ -448,6 +482,7 @@ const DropBuild = (() => {
       const { cols, bad, nBad } = extractColumns(text, probe, [pick.index, vpick.index]);
       if (nBad) throw parseProblem(bad, nBad);
       times = cols[0]; values = cols[1];
+      askIfNotTime(probe, pick, times);
     }
     const nRead = values.length;
     if (nRead < 2) throw new DropError(`A trace needs two samples or more: this file has ${nRead === 0 ? `none${probe.header ? ", only a header line" : ""}` : "one"}.`);
@@ -812,10 +847,11 @@ const DropBuild = (() => {
              flip: !!want("flip", DEFAULTS.spikes.flip), showUnplayed: !!l.showUnplayed,
              ...(Number(l.simWorkLimit) > 0 ? { simWorkLimit: Number(l.simWorkLimit) } : {}) };     // (a test's: a small file too big)
   }
-  // What the trace lane asks for: the notes a second and the note length (the rest of the rule is the Datta page's, fixed)
+  // What the trace lane asks for: the notes a second, the note length, and whether it is silent under the 5th percentile (false:
+  // the rows start at the trace's lowest value; the rest of the rule is the Datta page's, fixed)
   function traceSettings(l) {
     const want = (k, d) => (l[k] === undefined || l[k] === null || l[k] === "" ? d : l[k]);
-    return { perS: Number(want("perS", DEFAULTS.trace.perS)), noteMs: Number(l.noteMs) };
+    return { perS: Number(want("perS", DEFAULTS.trace.perS)), noteMs: Number(l.noteMs), silent: l.silent !== false };
   }
   // The rules' problems, in plain words
   const allQuiet = (an) => `Every one of the ${an.nUsed.toLocaleString("en-US")} units fires in fewer than 1 second in 20 (its 95th percentile rate in 1 s bins is 0), and a unit like that is left out of the picture and the sound, so there is nothing to show. Is the time unit right (seconds, milliseconds or samples)?`;
@@ -1072,7 +1108,7 @@ const DropBuild = (() => {
       times_s: Array.from(l.t), drum_note: l.drumNote, note_ms: Number(l.noteMs), velocity: l.velocity }));
     // each trace lane is two lanes of the viewer: its line (a trace of traces.json, named trace_<key>) and its notes (a piano-roll lane)
     const traces = traceLanes.map((l) => ({ slot: l.id, version: l.dataVersion, key: l.key, name: "trace_" + l.key,
-      label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), unit: l.valueName || "", offset: Number(l.offset), per_s: traceSettings(l).perS,
+      label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), unit: l.valueName || "", offset: Number(l.offset), per_s: traceSettings(l).perS, silent: traceSettings(l).silent,
       program: Number(l.program), volume: inRange(l.volume, 0, 127) ? l.volume : 127, note_ms: Number(l.noteMs), velocity: l.velocity, low: Number(l.low),
       notes: lanePart(l.laneNotes, 0, MAX_LANE_NOTES), octave: lanePart(l.laneOct, OCT_RANGE[0], OCT_RANGE[1]),
       description: `${l.file || ""}${l.valueName ? `, column ${l.valueName}` : ""}` }));
@@ -1109,7 +1145,7 @@ const DropBuild = (() => {
         notes: l.type === "spikes" ? l.notes : l.kept, firstWithoutGap: l.type === "pulse" ? 1 : 0, beforeZero: l.leftOut || 0, i0: l.i0,
         // a trace lane: its samples (the ones from time 0 on), the notes a second, the trace at the edges of the rows, the ticks that are silent
         ...(l.type === "trace" ? { samples: l.an.n, samplesRead: l.values.length, rate: 1 / l.dt, perS: l.an.perS, valueName: l.valueName || null, low: Number(l.low),
-          lo: l.an.lo, hi: l.an.hi, step: l.an.step, silentTicks: l.an.silent, ticks: l.an.ticks, resampled: l.resampled || null } : {}),
+          lo: l.an.lo, hi: l.an.hi, step: l.an.step, silent: traceSettings(l).silent, silentTicks: l.an.silent, ticks: l.an.ticks, resampled: l.resampled || null } : {}),
         // a spikes lane: the units shown, how they were sorted and cut, and what was left out
         ...(l.type === "spikes" ? { units: l.an.n, sort: l.an.sortUsed, sortAsked: l.an.sortAsked, clusters: l.an.K, clustersAsked: l.an.clustersAsked,
           clusterSizes: l.an.sizes.slice(), unitsInFile: l.an.nUsed, unitsLeftOut: l.an.nLeft, leftOutIds: l.an.leftOut.slice(0, 20),
@@ -1135,7 +1171,7 @@ const DropBuild = (() => {
   }
 
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
-           probeTable, readEvents, readSpikes, readTrace, readNpy, readKilosort, sampleRateOf, TRACE_NOTES_PER_S, TRACE_ROWS, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
+           probeTable, readEvents, readSpikes, readTrace, readNpy, readKilosort, sampleRateOf, TRACE_NOTES_PER_S, TRACE_ROWS, looksLikeTrace, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
            hiddenRows, sessionEnd, scaleUp, scaleDown, TIME_LIMIT, buildSession, spikeSettings,
            MAX_CLUSTERS, MAX_RATES, SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE,
            readNpyArray, readMat, matPick, tableText, isList, listOf, readList, arrayUnit, arrayNote, TIMES_NAME, UNITS_NAME, MAX_TABLE_NUMBERS };

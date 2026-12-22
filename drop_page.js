@@ -40,7 +40,7 @@ const DropPage = (() => {
     drum: { label: "Drum", rule: "One hit of one drum sound for every event, at the time it happened." },
     pulse: { label: "Pulse interval", rule: "One note for every event after the first. Its pitch is how fast the events came: 1 over the time since the event before it in this same list (a short gap is a high note)." },
     spikes: { label: "Spikes as notes", rule: "One note for every spike and one row for every unit. The file has two columns: the unit number and the time. The units are sorted by how alike they fire and cut into clusters, each its own track, as on the 4131/3 page." },
-    trace: { label: "Trace as notes", rule: "A signal over time (photometry, a speed, a coordinate): its line, and a note every 1 / (notes a second) s, in 36 equal steps from the trace's 5th to its 99th percentile, silent under the 5th (as on the Datta page). The file has the time in one column and the values in another, or the values alone with a rate." },
+    trace: { label: "Trace as notes", rule: "A signal over time (photometry, a speed, a coordinate): its line, and a note every 1 / (notes a second) s, in 36 equal steps from the trace's 5th to its 99th percentile, silent under the 5th (as on the Datta page); with that box unticked, the steps start at the trace's lowest value and nothing is silent. The file has the time in one column and the values in another, or the values alone with a rate." },
   };
   // A lane's sound is set in the viewer's Sound settings, as on the other pages; the slot keeps what is chosen there (drumPick: a drum
   // chosen there, else the viewer's own opening; volume: a pulse lane's slider), so that a build gives the lane its own sound again.
@@ -48,7 +48,7 @@ const DropPage = (() => {
     const d = B.DEFAULTS[type];
     return type === "drum" ? { drumNote: d.note, drumPick: null, noteMs: d.noteMs, velocity: d.velocity }
       : type === "pulse" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: 127, laneNotes: 0, laneOct: 0 }
-      : type === "trace" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: d.volume, perS: d.perS, laneNotes: 0, laneOct: 0 }
+      : type === "trace" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: d.volume, perS: d.perS, silent: d.silent, laneNotes: 0, laneOct: 0 }
       : { program: d.program, noteMs: d.noteMs, velocity: d.velocity, sortBy: d.sortBy, clusters: d.clusters, maxRate: d.maxRate, oneUnit: d.oneUnit,
           showUnplayed: d.showUnplayed, flip: d.flip, trackProg: null, trackOn: null };
   };
@@ -426,13 +426,14 @@ const DropPage = (() => {
         if (token !== slot.parseToken) return;
         if (slot.arrayNote) r.warnings = [slot.arrayNote, ...r.warnings];          // (a .npy or .mat file: where its numbers came from)
       }
-      slot.data = r; slot.dataFile = slot.fileName; slot.dataVersion++; slot.parseError = ""; slot.warnings = r.warnings;
+      slot.data = r; slot.dataFile = slot.fileName; slot.dataVersion++; slot.parseError = ""; slot.askTime = false; slot.warnings = r.warnings;
       if (slot.nameFromFile && !slot.nameEdited) slot.name = slot.nameFromFile;
       slot.nameFromFile = "";
     } catch (e) {
       if (token !== slot.parseToken) return;
       if (!(e instanceof B.DropError)) { console.error(e); slot.parseError = `Something went wrong reading this file (${e.message || e}).`; }
       else slot.parseError = e.message;
+      slot.askTime = !!e.askTime;
       slot.data = null; slot.dataVersion++; slot.warnings = slot.arrayNote ? [slot.arrayNote] : [];          // (an array that could not be read as this kind still says what was read)
     } finally {
       if (token === slot.parseToken) { slot.reading = false; }
@@ -443,12 +444,14 @@ const DropPage = (() => {
   }
 
   // The kind of lane a file starts as (Matt, 2026-12-20: "a dropped file should start as spikes as notes"): spikes, but for a file of one column (or one
-  // row), which has no unit to give a spike: a list of events, a drum lane. A person can change the kind.
+  // row), which has no unit to give a spike: a list of events, a drum lane; and a file whose "unit" numbers would have decimals, which a spikes lane
+  // can only refuse: a trace lane (Matt, 2026-12-22, "Fix and build"; drop_build.js looksLikeTrace). A person can change the kind.
   async function guessType(file) {
     try {
       const head = await headOf(file);
       const p = B.probeTable(head.replace(/^﻿/, ""));
       if (p.nCols === 1 || p.singleRow) return "drum";
+      if (B.looksLikeTrace(head)) return "trace";
     } catch (e) { /* the real reading will say what is wrong (the same words, as a spikes lane or a drum lane) */ }
     return "spikes";
   }
@@ -476,8 +479,9 @@ const DropPage = (() => {
     u.timeCol = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of times" });
     // a trace lane's own: which column holds the values (the time column is the "Time column" box), and the notes a second
     u.valueCol = h("input", { type: "number", min: "1", step: "1", placeholder: "auto", "aria-label": "Column of values", title: "Which column holds the values of the trace, when the file has several (1 is the first)" });
-    u.perS = h("select", { "aria-label": "Notes a second", title: "A note every 1 / this many seconds: the trace, smoothed by a Gaussian of 0.1 s, in 36 equal steps from its 5th to its 99th percentile; none under the 5th. A note is as long as the lane's note length, at most 0.8 of its tick." },
+    u.perS = h("select", { "aria-label": "Notes a second", title: "A note every 1 / this many seconds: the trace, smoothed by a Gaussian of 0.1 s, in 36 equal steps from its 5th to its 99th percentile, none under the 5th (or, with the box below unticked, from its lowest value, none silent). A note is as long as the lane's note length, at most 0.8 of its tick." },
       B.TRACE_NOTES_PER_S.map((v) => h("option", { value: String(v), text: String(v) })));
+    u.silent = h("input", { type: "checkbox", "aria-label": "Silent under the 5th percentile", title: "Ticked: the trace plays no note while it is under its 5th percentile. Unticked: the lowest step is the trace's lowest value, so it always plays." });
     // a spikes lane's own: how its units are sorted, how many clusters (tracks) at most, and the mean rate above which a unit is left out
     u.sortBy = h("select", { "aria-label": "How the units are sorted", title: "Units that fire alike next to each other, on the first axis of a classical multidimensional scaling of a distance between their 0.1 s spike counts: correlation (cosine with each unit's average subtracted), cosine, or earth mover's (how far in time the spikes of one would have to move to become the other's). Or by unit number, the lowest on top." },
       [["correlation", "by correlation"], ["cosine", "by cosine"], ["emd", "by earth mover's"], ["number", "by unit number"]].map(([v, t]) => h("option", { value: v, text: t })));
@@ -496,6 +500,7 @@ const DropPage = (() => {
     u.rowCols = lab("Unit column ", u.unitCol, " time column ", u.timeCol);
     u.rowValueCol = lab("Value column ", u.valueCol);
     u.rowPerS = lab("Notes a second ", u.perS);
+    u.rowSilent = h("label", { class: "wide" }, u.silent, "silent under the 5th percentile");
     u.rowSort = lab("Sort units ", u.sortBy);
     u.rowClusters = lab("Clusters, at most ", u.clusters);
     u.rowOne = lab("Each note played by ", u.oneUnit);
@@ -512,7 +517,7 @@ const DropPage = (() => {
     u.msgs = h("div", {});
     u.el = h("div", { class: "card slot", "data-id": String(slot.id) },
       h("div", { class: "head" }, u.handle, u.name, u.type, u.up, u.down, u.remove), u.rule, u.filebox,
-      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowValueCol, u.rowPerS, u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate), u.msgs);
+      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowValueCol, u.rowPerS, u.rowSilent, u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate), u.msgs);
 
     // --- what a person does
     u.name.addEventListener("change", () => edit(slot, () => { slot.name = u.name.value; slot.nameEdited = true; }));
@@ -528,6 +533,7 @@ const DropPage = (() => {
     u.timeCol.addEventListener("change", () => edit(slot, () => { slot.timeCol = u.timeCol.value; }, { reparse: true }));
     u.valueCol.addEventListener("change", () => edit(slot, () => { slot.valueCol = u.valueCol.value; }, { reparse: true }));
     u.perS.addEventListener("change", () => edit(slot, () => { slot.perS = Number(u.perS.value); }));
+    u.silent.addEventListener("change", () => edit(slot, () => { slot.silent = u.silent.checked; }));
     // a spikes lane's units: new clusters are new tracks, so a track's own instrument and switch (Sound settings) go back to the lane's
     u.sortBy.addEventListener("change", () => edit(slot, () => { slot.sortBy = u.sortBy.value; slot.trackProg = null; slot.trackOn = null; }));
     u.clusters.addEventListener("change", () => edit(slot, () => { slot.clusters = Number(u.clusters.value); slot.trackProg = null; slot.trackOn = null; }));
@@ -599,10 +605,11 @@ const DropPage = (() => {
   // Brings a slot's element in line with its state (never while a field is being typed in)
   function syncSlot(slot) {
     if (!slot.ui) return;
-    const u = slot.ui, T = TYPES[slot.type], multi = slot.data && slot.data.nCols > 1 && !slot.data.singleRow;
+    const u = slot.ui, T = TYPES[slot.type], multi = slot.askTime || (slot.data && slot.data.nCols > 1 && !slot.data.singleRow);     // (askTime: the lane asks which column is the time)
     setVal(u.name, slot.name); setVal(u.type, slot.type); setVal(u.unit, slot.unit); setVal(u.rate, slot.rate);
     setVal(u.offset, slot.offset); setVal(u.col, slot.col); setVal(u.unitCol, slot.unitCol); setVal(u.timeCol, slot.timeCol);
     setVal(u.valueCol, slot.valueCol); setVal(u.perS, slot.perS);
+    u.silent.checked = slot.silent !== false;
     setVal(u.sortBy, slot.sortBy); setVal(u.clusters, slot.clusters); setVal(u.maxRate, slot.maxRate); setVal(u.oneUnit, slot.oneUnit ? "one" : "all");
     u.flip.checked = !!slot.flip; u.showUnplayed.checked = !!slot.showUnplayed;
     u.clusters.disabled = slot.sortBy === "number";
@@ -619,6 +626,7 @@ const DropPage = (() => {
     u.rateBox.style.display = slot.unit === "samples" || (slot.type === "trace" && slot.data && slot.data.nCols === 1) ? "" : "none";     // (a trace of one column: the rate is its samples a second)
     u.rowValueCol.style.display = slot.type === "trace" && (multi || slot.valueCol !== "") ? "" : "none";
     u.rowPerS.style.display = slot.type === "trace" ? "" : "none";
+    u.rowSilent.style.display = slot.type === "trace" ? "" : "none";
     u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
     u.rowCols.style.display = slot.type === "spikes" && !slot.kilosort ? "" : "none";          // (Kilosort's files are not columns)
     u.type.disabled = !!slot.kilosort;                                                          // (and are a spikes lane)
@@ -915,7 +923,7 @@ const DropPage = (() => {
     if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote), drumPick: s.drumPick };
     if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume, laneNotes: Number(s.laneNotes) || 0, laneOct: Number(s.laneOct) || 0 };
     if (s.type === "trace") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume, laneNotes: Number(s.laneNotes) || 0, laneOct: Number(s.laneOct) || 0,
-                                     perS: Number(s.perS), values: s.data.values, t0: s.data.t0, dt: s.data.dt,
+                                     perS: Number(s.perS), silent: s.silent !== false, values: s.data.values, t0: s.data.t0, dt: s.data.dt,
                                      valueName: s.data.valueName, resampled: s.data.resampled };
     return { ...base, program: Number(s.program), unitIds: s.data.unitIds, unitIdx: s.data.unitIdx,
              sortBy: s.sortBy, clusters: Number(s.clusters), maxRate: Number(s.maxRate), oneUnit: !!s.oneUnit, showUnplayed: !!s.showUnplayed, flip: !!s.flip,
@@ -1160,8 +1168,8 @@ const DropPage = (() => {
       if (!r.ok) throw new Error("HTTP " + r.status);
       S.template = await r.json();
     } catch (e) {
-      setStatus(`The page could not load its scale tables (${e.message}). Is tools/serve_drop.py running?`, "err");
-      showPlaceholder("This page needs ViSoND/tools/serve_drop.py running on this Mac (see its first lines).");
+      setStatus(`The page could not load its scale tables (${e.message}). Load the page again.`, "err");
+      showPlaceholder("The page could not load one of its own files. Load the page again. (On a computer that serves this page itself, ViSoND/tools/serve_drop.py has to be running.)");
       return;
     }
     showPlaceholder(DEFAULT_PLACEHOLDER);
