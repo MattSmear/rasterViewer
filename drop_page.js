@@ -41,12 +41,13 @@ const DropPage = (() => {
     pulse: { label: "Pulse interval", rule: "One note for every event after the first. Its pitch is how fast the events came: 1 over the time since the event before it in this same list (a short gap is a high note)." },
     spikes: { label: "Spikes as notes", rule: "One note for every spike and one row for every unit. The file has two columns: the unit number and the time. The units are sorted by how alike they fire and cut into clusters, each its own track, as on the 4131/3 page." },
     trace: { label: "Trace as notes", rule: "A signal over time (photometry, a speed, a coordinate): its line, and a note every 1 / (notes a second) s, in 36 equal steps from the trace's 5th to its 99th percentile, silent under the 5th (as on the Datta page); with that box unticked, the steps start at the trace's lowest value and nothing is silent. The file has the time in one column and the values in another, or the values alone with a rate." },
+    ethogram: { label: "Ethogram", rule: "Behavioral syllables: the file is a whole number for each frame. They are a strip of colors, one for each syllable, and one drum, the same for all, on every change (as on the Datta page)." },
   };
   // A lane's sound is set in the viewer's Sound settings, as on the other pages; the slot keeps what is chosen there (drumPick: a drum
   // chosen there, else the viewer's own opening; volume: a pulse lane's slider), so that a build gives the lane its own sound again.
   const soundDefaults = (type) => {
     const d = B.DEFAULTS[type];
-    return type === "drum" ? { drumNote: d.note, drumPick: null, noteMs: d.noteMs, velocity: d.velocity }
+    return type === "drum" || type === "ethogram" ? { drumNote: d.note, drumPick: null, noteMs: d.noteMs, velocity: d.velocity }
       : type === "pulse" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: 127, laneNotes: 0, laneOct: 0 }
       : type === "trace" ? { program: d.program, noteMs: d.noteMs, velocity: d.velocity, low: d.low, volume: d.volume, perS: d.perS, silent: d.silent, laneNotes: 0, laneOct: 0 }
       : { program: d.program, noteMs: d.noteMs, velocity: d.velocity, sortBy: d.sortBy, clusters: d.clusters, maxRate: d.maxRate, oneUnit: d.oneUnit,
@@ -69,7 +70,7 @@ const DropPage = (() => {
   function newSlot(type) {
     // dirty: the sound fields the column changed since the last build (the viewer does not have them yet: absorbFromViewer leaves them)
     return { id: S.nextId++, type, name: "", nameEdited: false, file: null, fileName: "", dataFile: "", data: null, dataVersion: 0, parseError: "",
-             warnings: [], notes: [], reading: false, parseToken: 0, kilosort: null, unit: "s", rate: 30000, col: "", unitCol: "", timeCol: "", valueCol: "", offset: 0, sound: true,
+             warnings: [], notes: [], reading: false, parseToken: 0, kilosort: null, unit: "s", rate: 30000, col: "", fps: "", unitCol: "", timeCol: "", valueCol: "", offset: 0, sound: true,
              problem: "", summary: "", dirty: new Set(), ui: null, matVar: "", matInfo: null, autoUnit: false, arrayNote: "", ...soundDefaults(type) };
   }
   const baseName = (f) => f.replace(/\.[^.]*$/, "");
@@ -137,6 +138,10 @@ const DropPage = (() => {
               .catch(() => held.delete(l.id));
           }
           return send({ type: "spikes", slot: l.id, version: l.dataVersion, offset: l.offset, i0: l.i0, settings }, build);
+        },
+        ethogram(labels, fps, offset) {                   // (small: sent for each build)
+          const copy = Float64Array.from(labels);
+          return send({ type: "ethogram", labels: copy, fps, offset }, build, [copy.buffer]);
         },
         trace(l, settings) {                              // (a trace's samples are kept in Python's memory too, once for each file read)
           if (held.get(l.id) !== l.dataVersion) {
@@ -383,7 +388,7 @@ const DropPage = (() => {
       slot.matInfo = { vars: parsed.mat.vars.map((x) => ({ name: x.name, label: `${x.name} (${num(x.array.rows)} x ${num(x.array.cols)}, ${x.cls})` })) };
     }
     let unit = null;
-    if (slot.autoUnit) { unit = B.arrayUnit(a); slot.unit = unit.unit; slot.rate = unit.rate; slot.autoUnit = false; }
+    if (slot.autoUnit && slot.type !== "ethogram") { unit = B.arrayUnit(a); slot.unit = unit.unit; slot.rate = unit.rate; slot.autoUnit = false; }
     slot.arrayNote = B.arrayNote(slot.file.name, a, { variable, others, skipped, unit });
     return B.tableText(a);
   }
@@ -392,7 +397,7 @@ const DropPage = (() => {
     if (!isArrayFile(file)) return file.slice(0, 65536).text();
     setStatus(`Reading ${file.name}…`);                  // (an array is read whole to say what it is: the lane's card comes after)
     const parsed = await arraysOf(file);
-    return B.tableText(parsed.npy || B.matPick(parsed.mat, "", file.name).array, 8);
+    return B.tableText(parsed.npy || B.matPick(parsed.mat, "", file.name).array, 2000);
   }
   const tick = () => new Promise((r) => setTimeout(r, 0));
   async function parseSlot(slot) {
@@ -422,6 +427,7 @@ const DropPage = (() => {
           ? B.readSpikes(text, { unit: slot.unit, rate: slot.rate, unitCol: slot.unitCol, timeCol: slot.timeCol })
           : slot.type === "trace"
             ? B.readTrace(text, { unit: slot.unit, rate: slot.rate, col: slot.col, valueCol: slot.valueCol })
+            : slot.type === "ethogram" ? B.readEthogram(text, { valueCol: slot.valueCol })
             : B.readEvents(text, { unit: slot.unit, rate: slot.rate, col: slot.col });
         if (token !== slot.parseToken) return;
         if (slot.arrayNote) r.warnings = [slot.arrayNote, ...r.warnings];          // (a .npy or .mat file: where its numbers came from)
@@ -445,11 +451,13 @@ const DropPage = (() => {
 
   // The kind of lane a file starts as (Matt, 2026-12-20: "a dropped file should start as spikes as notes"): spikes, but for a file of one column (or one
   // row), which has no unit to give a spike: a list of events, a drum lane; and a file whose "unit" numbers would have decimals, which a spikes lane
-  // can only refuse: a trace lane (Matt, 2026-12-22, "Fix and build"; drop_build.js looksLikeTrace). A person can change the kind.
+  // can only refuse: a trace lane (Matt, 2026-12-22, "Fix and build"; drop_build.js looksLikeTrace); and one whole number for each frame, an ethogram
+  // (looksLikeEthogram, 2026-12-23). A person can change the kind.
   async function guessType(file) {
     try {
       const head = await headOf(file);
       const p = B.probeTable(head.replace(/^﻿/, ""));
+      if (B.looksLikeEthogram(head)) return "ethogram";
       if (p.nCols === 1 || p.singleRow) return "drum";
       if (B.looksLikeTrace(head)) return "trace";
     } catch (e) { /* the real reading will say what is wrong (the same words, as a spikes lane or a drum lane) */ }
@@ -482,6 +490,8 @@ const DropPage = (() => {
     u.perS = h("select", { "aria-label": "Notes a second", title: "A note every 1 / this many seconds: the trace, smoothed by a Gaussian of 0.1 s, in 36 equal steps from its 5th to its 99th percentile, none under the 5th (or, with the box below unticked, from its lowest value, none silent). A note is as long as the lane's note length, at most 0.8 of its tick." },
       B.TRACE_NOTES_PER_S.map((v) => h("option", { value: String(v), text: String(v) })));
     u.silent = h("input", { type: "checkbox", "aria-label": "Silent under the 5th percentile", title: "Ticked: the trace plays no note while it is under its 5th percentile. Unticked: the lowest step is the trace's lowest value, so it always plays." });
+    // an ethogram lane's own: the frame rate (empty: the video's)
+    u.fps = h("input", { type: "number", min: "0", step: "any", "aria-label": "Frames a second of the ethogram", title: "Left empty, the numbers are the video's frames: its frame rate, and its offset. A number typed here is this lane's own rate, its first frame at time 0 (plus this lane's offset)." });
     // a spikes lane's own: how its units are sorted, how many clusters (tracks) at most, and the mean rate above which a unit is left out
     u.sortBy = h("select", { "aria-label": "How the units are sorted", title: "Units that fire alike next to each other, on the first axis of a classical multidimensional scaling of a distance between their 0.1 s spike counts: correlation (cosine with each unit's average subtracted), cosine, or earth mover's (how far in time the spikes of one would have to move to become the other's). Or by unit number, the lowest on top." },
       [["correlation", "by correlation"], ["cosine", "by cosine"], ["emd", "by earth mover's"], ["number", "by unit number"]].map(([v, t]) => h("option", { value: v, text: t })));
@@ -498,7 +508,9 @@ const DropPage = (() => {
     u.rowOffset = lab("Offset (s) ", u.offset);
     u.rowCol = lab("Time column ", u.col);
     u.rowCols = lab("Unit column ", u.unitCol, " time column ", u.timeCol);
-    u.rowValueCol = lab("Value column ", u.valueCol);
+    u.valueColName = h("span", { text: "Value column " });
+    u.rowValueCol = h("label", {}, u.valueColName, u.valueCol);
+    u.rowFps = lab("Frames a second ", u.fps);
     u.rowPerS = lab("Notes a second ", u.perS);
     u.rowSilent = h("label", { class: "wide" }, u.silent, "silent under the 5th percentile");
     u.rowSort = lab("Sort units ", u.sortBy);
@@ -517,7 +529,7 @@ const DropPage = (() => {
     u.msgs = h("div", {});
     u.el = h("div", { class: "card slot", "data-id": String(slot.id) },
       h("div", { class: "head" }, u.handle, u.name, u.type, u.up, u.down, u.remove), u.rule, u.filebox,
-      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowValueCol, u.rowPerS, u.rowSilent, u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate), u.msgs);
+      h("div", { class: "grid" }, u.rowTime, u.rowOffset, u.rowCol, u.rowCols, u.rowFps, u.rowValueCol, u.rowPerS, u.rowSilent, u.rowSort, u.rowFlip, u.rowClusters, u.rowOne, u.rowUnplayed, u.rowMaxRate), u.msgs);
 
     // --- what a person does
     u.name.addEventListener("change", () => edit(slot, () => { slot.name = u.name.value; slot.nameEdited = true; }));
@@ -532,6 +544,7 @@ const DropPage = (() => {
     u.unitCol.addEventListener("change", () => edit(slot, () => { slot.unitCol = u.unitCol.value; }, { reparse: true }));
     u.timeCol.addEventListener("change", () => edit(slot, () => { slot.timeCol = u.timeCol.value; }, { reparse: true }));
     u.valueCol.addEventListener("change", () => edit(slot, () => { slot.valueCol = u.valueCol.value; }, { reparse: true }));
+    u.fps.addEventListener("change", () => edit(slot, () => { slot.fps = u.fps.value; }));
     u.perS.addEventListener("change", () => edit(slot, () => { slot.perS = Number(u.perS.value); }));
     u.silent.addEventListener("change", () => edit(slot, () => { slot.silent = u.silent.checked; }));
     // a spikes lane's units: new clusters are new tracks, so a track's own instrument and switch (Sound settings) go back to the lane's
@@ -608,7 +621,7 @@ const DropPage = (() => {
     const u = slot.ui, T = TYPES[slot.type], multi = slot.askTime || (slot.data && slot.data.nCols > 1 && !slot.data.singleRow);     // (askTime: the lane asks which column is the time)
     setVal(u.name, slot.name); setVal(u.type, slot.type); setVal(u.unit, slot.unit); setVal(u.rate, slot.rate);
     setVal(u.offset, slot.offset); setVal(u.col, slot.col); setVal(u.unitCol, slot.unitCol); setVal(u.timeCol, slot.timeCol);
-    setVal(u.valueCol, slot.valueCol); setVal(u.perS, slot.perS);
+    setVal(u.valueCol, slot.valueCol); setVal(u.perS, slot.perS); setVal(u.fps, slot.fps);
     u.silent.checked = slot.silent !== false;
     setVal(u.sortBy, slot.sortBy); setVal(u.clusters, slot.clusters); setVal(u.maxRate, slot.maxRate); setVal(u.oneUnit, slot.oneUnit ? "one" : "all");
     u.flip.checked = !!slot.flip; u.showUnplayed.checked = !!slot.showUnplayed;
@@ -624,10 +637,15 @@ const DropPage = (() => {
     }
     u.rule.textContent = T.rule;
     u.rateBox.style.display = slot.unit === "samples" || (slot.type === "trace" && slot.data && slot.data.nCols === 1) ? "" : "none";     // (a trace of one column: the rate is its samples a second)
-    u.rowValueCol.style.display = slot.type === "trace" && (multi || slot.valueCol !== "") ? "" : "none";
+    const etho = slot.type === "ethogram", timing = etho ? frameTiming(slot) : null;
+    u.rowTime.style.display = etho ? "none" : "";                  // (its times are its frames)
+    u.rowFps.style.display = etho ? "" : "none";
+    if (etho) u.fps.placeholder = fmt(timing.fps);
+    u.valueColName.textContent = etho ? "Syllable column " : "Value column ";
+    u.rowValueCol.style.display = (slot.type === "trace" || etho) && (multi || slot.valueCol !== "") ? "" : "none";
     u.rowPerS.style.display = slot.type === "trace" ? "" : "none";
     u.rowSilent.style.display = slot.type === "trace" ? "" : "none";
-    u.rowCol.style.display = slot.type !== "spikes" && (multi || slot.col !== "") ? "" : "none";
+    u.rowCol.style.display = slot.type !== "spikes" && !etho && (multi || slot.col !== "") ? "" : "none";
     u.rowCols.style.display = slot.type === "spikes" && !slot.kilosort ? "" : "none";          // (Kilosort's files are not columns)
     u.type.disabled = !!slot.kilosort;                                                          // (and are a spikes lane)
     u.el.classList.toggle("has", !!slot.file);
@@ -643,6 +661,14 @@ const DropPage = (() => {
     u.up.disabled = S.slots.indexOf(slot) === 0;
     u.down.disabled = S.slots.indexOf(slot) === S.slots.length - 1;
   }
+  // An ethogram's frames in time: { fps, shift (s: where its first frame is, before the lane's own offset), from }. With no rate typed on the lane they
+  // are the video's frames, at its rate and its offset; with no video (or one whose rate could not be read), 30 a second from time 0
+  function frameTiming(s) {
+    if (s.fps !== "" && s.fps !== null) return { fps: Number(s.fps), shift: 0, from: "typed" };
+    const v = videoSpec();
+    return v && v.fps > 0 ? { fps: v.fps, shift: v.offset_s, from: "video" } : { fps: B.DEFAULTS.ethogram.fps, shift: 0, from: "default" };
+  }
+  const onVideoFrames = () => S.slots.some((s) => s.type === "ethogram" && s.data && frameTiming(s).from === "video");
   const syncAll = () => { for (const s of S.slots) syncSlot(s); syncVideo(); };
 
   // edit(slot, fn, { reparse }): what a person's change does: first take what the viewer's Sound settings say into the slots (so that
@@ -903,6 +929,7 @@ const DropPage = (() => {
   // or was): the session is what a fresh build of the slots gives (drop_build.js sessionEnd), without building again.
   function videoOffsetChanged() {
     const L = live(), b = S.built;
+    if (onVideoFrames()) { scheduleBuild(); return; }              // (an ethogram on the video's frames moves with it: its strip is made again)
     if (L && S.viewerReady && !S.buildTimer && !S.building && !L.saving && b && b.version === S.viewerVersion && b.player.video) {
       const end = B.sessionEnd(b.built, { ...b.player.video, offset_s: S.video.offset });
       if (!(end * B.FS < B.TIME_LIMIT)) { scheduleBuild(); return; }             // (the build says what is wrong with it)
@@ -920,6 +947,10 @@ const DropPage = (() => {
   function laneSpec(s) {
     const base = { id: s.id, type: s.type, name: s.name, file: s.dataFile || s.fileName, offset: s.offset === "" ? 0 : Number(s.offset), sound: s.sound,
                    noteMs: Number(s.noteMs), velocity: Number(s.velocity), times: s.data.times, dataVersion: s.dataVersion };
+    if (s.type === "ethogram") {
+      const t = frameTiming(s);
+      return { ...base, drumNote: Number(s.drumNote), drumPick: s.drumPick, labels: s.data.labels, fps: t.fps, shift: t.shift, fpsFrom: t.from };
+    }
     if (s.type === "drum") return { ...base, drumNote: Number(s.drumNote), drumPick: s.drumPick };
     if (s.type === "pulse") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume, laneNotes: Number(s.laneNotes) || 0, laneOct: Number(s.laneOct) || 0 };
     if (s.type === "trace") return { ...base, program: Number(s.program), low: Number(s.low), volume: s.volume, laneNotes: Number(s.laneNotes) || 0, laneOct: Number(s.laneOct) || 0,
@@ -959,7 +990,7 @@ const DropPage = (() => {
       return;
     }
     // a slot's numbers count when they are of its kind (a kind just changed is read again first)
-    const kindOf = (t) => (t === "spikes" ? "spikes" : t === "trace" ? "trace" : "events");
+    const kindOf = (t) => (t === "spikes" ? "spikes" : t === "trace" || t === "ethogram" ? t : "events");
     const ready = S.slots.filter((s) => s.data && !s.parseError && s.data.kind === kindOf(s.type));
     if (!S.template) { setStatus("Waiting for the scale tables from the server…"); return; }
     const build = ++S.buildToken;
@@ -1028,6 +1059,11 @@ const DropPage = (() => {
       const s = slotById(l.id);
       if (!s) continue;
       s.summary = summaryOf(l, s);
+      if (l.type === "ethogram") {
+        const v = videoSpec(), frames = v ? Math.round(v.duration_s * l.fps) : 0;
+        if (l.fpsFrom === "default") s.notes.push(`${v ? "The video's frame rate could not be read: the" : "There is no video: the"} numbers are read as ${l.fps} frames a second. Type the right rate in the Frames a second box.`);
+        else if (l.fpsFrom === "video" && Math.abs(frames - l.events) > 2) s.notes.push(`This file has ${num(l.events)} numbers, and the video about ${num(frames)} frames (${fmt(v.duration_s)} s at ${fmt(l.fps)} a second). If the numbers are not one for each frame of this video, type their rate in the Frames a second box.`);
+      }
       if (l.type !== "spikes") continue;
       if (l.unitsLeftOut) {
         const ids = l.leftOutIds.slice(0, 8).join(", ") + (l.unitsLeftOut > 8 ? ", …" : "");
@@ -1052,6 +1088,8 @@ const DropPage = (() => {
   }
   function summaryOf(l, s) {
     const d = s.data;
+    if (l.type === "ethogram")
+      return `${num(l.events)} frames, ${fmt(l.fps)} a second${l.fpsFrom === "video" ? " (the video's)" : ""} · ${num(l.syllables)} ${l.syllables === 1 ? "syllable" : "syllables"}, ${num(l.notes)} ${l.notes === 1 ? "change" : "changes"} · ${fmt(l.first)} to ${fmt(l.last)} s${l.beforeZero ? ` · ${num(l.beforeZero)} frames before time 0 left out` : ""}`;
     const span = `${fmt(d.first + l.offset)} to ${fmt(d.last + l.offset)} s`;
     if (l.type === "spikes") {
       const shown = l.units < l.unitsInFile ? `${num(l.notes)} of ${num(l.events)} spikes, ${num(l.units)} of ${num(l.unitsInFile)} units shown` : `${num(l.events)} spikes of ${num(l.units)} units`;
@@ -1090,7 +1128,7 @@ const DropPage = (() => {
     // (a viewer still loading will not have this change, nor will a build on its way; one saving a clip waits)
     if (!L || !b || !S.viewerReady || b.version !== S.viewerVersion || !slot.data || S.buildTimer || S.building || L.saving) return false;
     const bl = b.built.find((l) => l.id === slot.id);
-    if (!bl || bl.type === "spikes" || bl.type === "trace") return false;           // (a trace's notes are worked out in Python again)
+    if (!bl || bl.type === "spikes" || bl.type === "trace" || bl.type === "ethogram") return false;           // (a trace's notes and an ethogram's strip are worked out in Python again)
     const { i0, t } = B.laneEvents(slot.data.times, slot.offset, bl.type);
     if (i0 !== bl.i0 || t.length !== bl.t.length) return false;
     const end = B.sessionEnd(b.built.map((l) => (l === bl ? { ...l, t } : l)), b.player.video);

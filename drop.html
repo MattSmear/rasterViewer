@@ -85,6 +85,7 @@
       <pre>unit,time_s
 3,0.03555
 5,0.05516</pre>
+      <p><b>Ethograms</b> (behavioral syllables): a whole number for each frame, one a line. Drop the video too, and the numbers are its frames, at its frame rate and its offset; without one, or for numbers at another rate, type the <i>Frames a second</i> on the lane. It shows a strip with a color for each syllable, and plays one drum, the same for all, on every change. A negative number or NaN is a frame with no syllable, drawn gray. Of a file with several columns, each row is a frame, and the numbers are in the column named <code>syllable</code>, or the last. A list of whole numbers in which most repeat the one before starts as an ethogram; for any other, set the lane's kind to it.</p>
       <p><b>Traces</b> (photometry, a speed, a coordinate: a signal sampled evenly in time): a text file with the time in one column and the values in another, a header line naming them if you like; or the values alone, one a line, and you say how many samples there are in a second. A file with a time column and a column of values with decimals starts as <i>Trace as notes</i>; for any other, set the lane's kind to it. It shows the line and plays a note every 1 / (notes a second) s, in 36 equal steps from the trace's 5th to its 99th percentile, silent under the 5th. To have it play all the way down, untick <i>silent under the 5th percentile</i> on the lane: the steps then start at its lowest value.
       <pre>time_s,dFF
 0.00,0.0132
@@ -106,6 +107,7 @@
       <button type="button" data-add="pulse" title="One note for every event, its pitch from the time since the event before it in the same list">+ Pulse interval lane</button>
       <button type="button" data-add="spikes" title="One note for every spike, one row for every unit">+ Spikes lane</button>
       <button type="button" data-add="trace" title="A signal over time (photometry, a speed): its line, and notes">+ Trace lane</button>
+      <button type="button" data-add="ethogram" title="Behavioral syllables, a number for each frame: a strip of colors, and a drum on every change">+ Ethogram lane</button>
     </div>
     <div id="dropAll">Drop files here: each one becomes a lane (a video goes at the top).<br><button type="button" id="chooseAll">Choose files…</button></div>
     <div id="dropNote" class="msg warn" style="display:none"></div>

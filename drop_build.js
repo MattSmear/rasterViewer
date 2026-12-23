@@ -5,7 +5,7 @@
 // buildSession as spec.rules. The drop page (drop_page.js) calls this in the person's own browser tab, and
 // tools/test_drop_build.js calls it in deno. Nothing here reads or sends a file anywhere.
 //
-// Four kinds of lane (Matt, 2026-12-09, "straight event->drum, and pulse interval plot to pitch", and the neurons-as-notes
+// Five kinds of lane (Matt, 2026-12-09, "straight event->drum, and pulse interval plot to pitch", and the neurons-as-notes
 // spikes mode of the other pages; the trace lane, 2026-12-20, "Let's do traces ... ready for Leah ... video and photometry"):
 //   drum    one hit of one drum sound for every event, at the time it happened (the blink lane's kind).
 //   pulse   a note for every event after the first, its pitch the rate 1 / (the gap since the previous event in the SAME
@@ -28,6 +28,9 @@
 //           steps and we pass that through the selected scale"; "keep the notes at a constant tempo"; "under the 5th percentile are
 //           silent"; 2026-12-17, "note rate"): the trace smoothed by a Gaussian of 0.1 s, a note every 1 / rate s, its row the trace
 //           in 36 equal steps from its 5th to its 99th percentile.
+//   ethogram  a whole number for each frame, the behavioral syllable (Matt, 2026-12-23: "call it 'ethogram lane'. takes a sequence of
+//           numbers, one per frame"), as the Datta lab page has them: a strip of solid colors, and one drum, the same for all, on every
+//           change (2026-12-16, "just sounding the transitions"). Its frames are the video's, unless the lane is given a rate of its own.
 // A lane never filters, smooths or averages the events it is given (the trace lane's notes are said in the page's Help). What is computed (the gaps, the rows, the cut
 // into note groups, the units' similarity) is said in the page's Help.
 //
@@ -55,9 +58,12 @@ const DropBuild = (() => {
     // the Datta lab page's own: the harp, C3 for the lowest row, a note of 40 ms at loudness 100, 20 notes a second (Matt, 2026-12-16 and
     // 17: his words where he gave them, the rest mine); the page's Sound settings change the instrument, the Scale and the Key
     trace: { program: 46, noteMs: 40, velocity: 100, low: 48, volume: 127, perS: 20, silent: true },   // (silent: under the 5th percentile)
+    // the Datta page's: a closed hi-hat of 50 ms, as loud as MIDI goes, on every change; fps: with no video and no rate typed (mine)
+    ethogram: { note: 42, noteMs: 50, velocity: 127, fps: 30 },
     notes: 15,                    // notes the units are shared among when the page opens (the other pages' default)
   };
   const TRACE_NOTES_PER_S = [5, 10, 20, 30, 60, 120];    // the notes a second the Datta page offers (standard.py TRACE_NOTES_PER_S)
+  const MAX_SYLLABLES = 255;                             // standard.py MAX_SYLLABLES: the viewer's strip holds 256 colors, one of them for no syllable
   const TRACE_ROWS = 36;                                 // standard.py TRACE_ROWS: three octaves, a semitone a row
   const SORTS = ["correlation", "cosine", "emd", "number"];   // how the units are ordered: three distances, or their numbers
   // Each cluster's notes and octave, as the area page's (webview.py AREA_MAX_NOTES and AREA_DEFAULT_OCTAVE; Matt, 2026-12-13:
@@ -450,6 +456,86 @@ const DropBuild = (() => {
     for (let j = 0; j < probe.nCols; j++) if (j !== timeIdx) return { index: j, how: "first" };
     throw new DropError("The file has no column of values besides the time.");
   }
+  // ------------------------------------------------------------ an ethogram: a whole number for each frame
+  const SYLLABLE_NAMES = /^(syllables?|syllable_?(id|ids|index|label|labels)|ethogram)$/i;
+  const NOT_A_NUMBER = /^[+-]?nan$/i;                                      // (a frame with no number, as MATLAB and NumPy write it)
+  // What the file looks like (probeTable), except that a first line of NaN is a frame, not a header (a name): read as a header, it would put every
+  // frame after it one frame early
+  function probeEthogram(text) {
+    const probe = probeTable(text);
+    return probe.header && probe.header.every((c) => NOT_A_NUMBER.test(c)) ? { ...probe, header: null, headerLine: 0, firstDataLine: probe.headerLine } : probe;
+  }
+  // An ethogram from a file: { kind: "ethogram", n, labels (Float64Array: each frame's number, NaN for none), nNone, nCols, valueCol, ... }.
+  // A file of one column (or one line) is the numbers, one for each frame. Of several columns, a row is a frame, and the numbers are in the
+  // column asked for (1-based), else the one whose header names a syllable, else the last (a frame number or a time comes first).
+  // A negative number or NaN is a frame with no syllable; a decimal is refused, and so is an empty line between two frames (a frame left out
+  // without a word would put the rest at the wrong time).
+  function readEthogram(text, { valueCol = null } = {}) {
+    text = stripBom(String(text));
+    assertText(text);
+    const probe = probeEthogram(text), warnings = [], labels = [], bad = [];
+    const dc = decimalCommas(probe);
+    if (dc && dc.refuse) throw new DropError(dc.refuse);
+    const oneColumn = probe.nCols === 1 || !!probe.singleRow;
+    let col = 0, how = "only", nBad = 0, nNone = 0;
+    if (!oneColumn) {
+      if (valueCol !== null && valueCol !== undefined && valueCol !== "") {
+        const k = Math.round(Number(valueCol));
+        if (!(k >= 1 && k <= probe.nCols)) throw new DropError(`There is no column ${valueCol}: the file has ${plural(probe.nCols, "column")}.`);
+        col = k - 1; how = "asked";
+      } else {
+        const named = probe.header ? probe.header.findIndex((c) => SYLLABLE_NAMES.test(c)) : -1;
+        col = named >= 0 ? named : probe.nCols - 1; how = named >= 0 ? "named" : "last";
+      }
+    }
+    const fail = (no, why) => { nBad++; if (bad.length < 3) bad.push({ no, why }); };
+    const take = (tok, no, at = "") => {
+      const x = NOT_A_NUMBER.test(tok) ? -1 : NUM.test(tok) ? Number(tok) : NaN;
+      if (Number.isNaN(x)) return fail(no, at + badNumber(tok));
+      if (!Number.isInteger(x)) return fail(no, `${at}"${clip(tok, 20)}" is not a whole number: an ethogram is one whole number for each frame`);
+      if (x < 0) { nNone++; labels.push(NaN); } else labels.push(x);
+    };
+    let empty = 0, begun = false;
+    forEachLine(text, (line, no) => {
+      if (line.trim() === "") { empty = empty || no; return false; }
+      if (skippable(line) || no === probe.headerLine) return false;
+      if (empty && begun) fail(empty, "is empty: every frame needs a number (NaN or -1 for a frame with no syllable)");
+      empty = 0; begun = true;
+      const cells = probe.nCols === 1 ? [cleanCell(line)] : splitCells(line, probe.delimiter);
+      if (cells.length !== probe.nCols) fail(no, `has ${plural(cells.length, "value")}, but the first line of numbers has ${probe.nCols}`);
+      else if (probe.singleRow) cells.forEach((c, k) => take(c, no, `value ${k + 1}, `));
+      else take(cells[col], no);
+      return false;
+    });
+    if (nBad) throw parseProblem(bad, nBad);
+    if (labels.length < 2) throw new DropError(`An ethogram needs two frames or more: this file has ${labels.length ? "one" : `none${probe.header ? ", only a header line" : ""}`}.`);
+    if (probe.header) warnings.push("A header line was skipped.");
+    if (!oneColumn) warnings.push(`${probe.nCols} columns: each row is a frame, and the numbers are in column ${col + 1}${colName(probe, col) ? ` ("${clip(colName(probe, col), 16)}")` : ""}${how === "last" ? " (the last)" : ""}.`);
+    if (nNone) warnings.push(`${plural(nNone, "frame")} ${nNone === 1 ? "has" : "have"} a negative number or NaN: no syllable, drawn gray.`);
+    if (notUtf8(text)) warnings.push(notUtf8(text));
+    return { kind: "ethogram", n: labels.length, labels: Float64Array.from(labels), nNone, nCols: oneColumn ? 1 : probe.nCols,
+             singleRow: !!probe.singleRow, valueCol: col + 1, header: probe.header, warnings };
+  }
+  // Whether a file starts as an ethogram, from its first lines: one list of whole numbers in which at least half of the numbers are the same as
+  // the one before (a syllable lasts many frames; event times do not repeat so), or a table with a column named for syllables.
+  function looksLikeEthogram(text) {
+    text = stripBom(String(text));
+    const probe = probeEthogram(text);
+    if (probe.nCols > 1 && !probe.singleRow) return !!probe.header && probe.header.some((c) => SYLLABLE_NAMES.test(c));
+    let n = 0, same = 0, last = null, whole = true;
+    forEachLine(text, (line, no) => {
+      if (skippable(line) || no === probe.headerLine) return false;
+      for (const c of probe.singleRow ? splitCells(line, probe.delimiter) : [cleanCell(line)]) {
+        if (NOT_A_NUMBER.test(c)) { if (last === "nan") same++; last = "nan"; n++; continue; }
+        if (!NUM.test(c) || !Number.isInteger(Number(c))) { whole = false; return true; }
+        if (last === Number(c)) same++;
+        last = Number(c); n++;
+      }
+      return false;
+    });
+    return whole && n >= 10 && same >= (n - 1) / 2;
+  }
+
   // A trace from a file: { kind: "trace", n, t0, dt, values (Float64Array), first, last (the time of the first and last sample, s), ... }:
   // sample i is at t0 + i dt, as the viewer draws a line. A file of one column (or one line) is the values, one for each sample, at `rate`
   // samples a second, the first at time 0. A file of several columns has the time in one (col, 1-based; else the column whose header
@@ -836,6 +922,7 @@ const DropBuild = (() => {
   //   rules.pulse(times, rows, rateLo, rateHi)   times: each pulse lane's; standard.pulse's answer
   //   rules.spikes(lane, settings)               lane: the spikes lane (times, unitIdx, unitIds, offset, i0);
   //                                              standard.spikes' answer
+  //   rules.ethogram(labels, fps, offset)       labels: the ethogram lane's numbers; standard.ethogram's answer
   //   rules.session(json)                        what the session is written from; standard.session's three files
   // In the page they run in a worker of this tab (drop_worker.js); in the tests, in Python on this Mac.
   // What the spikes lane asks for, with the page's starting values where nothing is chosen
@@ -907,6 +994,10 @@ const DropBuild = (() => {
         if (l.an) end = Math.max(end, l.an.last + l.an.dt);
         if (l.t && l.t.length) end = Math.max(end, l.t[l.t.length - 1] + Number(l.noteMs) / 1000);
       }
+      else if (l.type === "ethogram") {       // the end of its last frame; the last change's drum
+        if (l.an) end = Math.max(end, l.an.last);
+        if (l.t && l.t.length) end = Math.max(end, l.t[l.t.length - 1] + Number(l.noteMs) / 1000);
+      }
       else if (l.t && l.t.length) end = Math.max(end, l.t[l.t.length - 1] + Number(l.noteMs) / 1000);
     }
     if (video && Number.isFinite(Number(video.duration_s)) && video.duration_s > 0) end = Math.max(end, Number(video.offset_s || 0) + Number(video.duration_s));
@@ -916,8 +1007,9 @@ const DropBuild = (() => {
   // Checks one lane's own settings: returns the problem in plain words, or null.
   function laneSettingsProblem(l, T) {
     const samples = l.type === "pulse" ? sampleInstruments(T) : 0;
-    if (l.type === "drum") {
+    if (l.type === "drum" || l.type === "ethogram") {
       if (!inRange(l.drumNote, 35, 81)) return "The drum sound has to be one of the 47 General MIDI drum sounds.";
+      if (l.type === "ethogram" && !(Number.isFinite(l.fps) && l.fps > 0)) return "Frames a second has to be a number above 0.";
     } else if (!inRange(l.program, 0, 127) && !inRange(l.program, SAMPLE_BASE, SAMPLE_BASE + samples - 1))
       return `The instrument has to be one of the 128 General MIDI instruments${samples ? ` or one of the ${samples} drum samples` : ""}.`;
     if (!(Number(l.noteMs) >= 1 && Number(l.noteMs) <= 5000)) return "The note length has to be between 1 and 5000 ms.";
@@ -939,8 +1031,9 @@ const DropBuild = (() => {
   // view): a row for every pulse lane and trace lane (its notes) and one for all the drum lanes together, every event a tick of its row, in time
   // order. lanes: built lanes in the order given, each with `type` and `t` (its events' times now, offset added). The
   // drop page calls this too when it moves a lane at once, so the count follows.
+  const isDrums = (l) => l.type === "drum" || l.type === "ethogram";          // (an ethogram's changes are hits of a drum)
   function hiddenRows(lanes) {
-    const pulse = lanes.filter((l) => l.type === "pulse" || l.type === "trace"), drums = lanes.filter((l) => l.type === "drum");
+    const pulse = lanes.filter((l) => l.type === "pulse" || l.type === "trace"), drums = lanes.filter(isDrums);
     const groups = pulse.map((l) => l.t);
     if (drums.length) groups.push(Float64Array.from(drums.flatMap((l) => Array.from(l.t))).sort());
     const total = groups.reduce((s, t) => s + t.length, 0), tk = new Float64Array(total), rw = new Uint16Array(total);
@@ -976,6 +1069,10 @@ const DropBuild = (() => {
         if (!(l.values && l.values.length >= 2)) { problem(l, "This trace has fewer than two samples."); continue; }
         lanes.push({ ...l, key: `L${l.id}` }); continue;
       }
+      if (l.type === "ethogram") {
+        if (!(l.labels && l.labels.length >= 2)) { problem(l, "This ethogram has fewer than two frames."); continue; }
+        lanes.push({ ...l, key: `L${l.id}` }); continue;
+      }
       if (!(l.times && l.times.length)) { problem(l, "This lane has no events."); continue; }
       lanes.push({ ...l, key: `L${l.id}` });
     }
@@ -997,6 +1094,18 @@ const DropBuild = (() => {
         const an = await spec.rules.trace(l, traceSettings(l));
         if (an.problem) { drop(an.problem); continue; }
         l.an = an; l.i0 = an.i0; l.t = an.times; l.kept = an.nNotes; l.leftOut = an.i0;
+        continue;
+      }
+      if (l.type === "ethogram") {
+        const at = off + Number(l.shift || 0), end = l.labels.length / l.fps + at;       // (shift: the video's own offset, when the frames are the video's)
+        if (end * FS >= TIME_LIMIT) { drop(`At ${l.fps.toLocaleString("en-US")} frames a second these frames run to ${end.toLocaleString("en-US", { maximumFractionDigits: 0 })} s, past the viewer's limit of about ${LIMIT_HOURS} hours. Is the frame rate right?`); continue; }
+        const an = await spec.rules.ethogram(l.labels, l.fps, at);
+        if (an.problem) { drop(an.problem); continue; }
+        // every ethogram lane shares one set of colors (a number has one color in all of them), and the viewer holds MAX_SYLLABLES of them
+        const all = new Set(an.numbers);
+        for (const o of lanes) if (o !== l && o.type === "ethogram" && o.an) for (const x of o.an.numbers) all.add(x);
+        if (all.size > MAX_SYLLABLES) { drop(`With this lane the ethograms have ${all.size} different numbers together, and the page has colors for ${MAX_SYLLABLES}.`); continue; }
+        l.an = an; l.i0 = an.i0; l.t = an.changes; l.kept = an.changes.length; l.leftOut = an.i0;
         continue;
       }
       if (l.type === "pulse" && l.times.length < 2) { drop("A pulse interval lane needs at least two events: each note's pitch comes from the gap since the event before it."); continue; }
@@ -1089,7 +1198,7 @@ const DropBuild = (() => {
     if (!lanes.length) return { ok: false, problems, files: {}, player: null, meta: null, laneOrder: [], info: null };
     const pulseLanes = lanes.filter((l) => l.type === "pulse");
     const traceLanes = lanes.filter((l) => l.type === "trace");
-    const drumLanes = lanes.filter((l) => l.type === "drum");
+    const drumLanes = lanes.filter(isDrums), ethogramLanes = lanes.filter((l) => l.type === "ethogram");
     const spikesLane = lanes.find((l) => l.type === "spikes") || null;
 
     // --- the session's end: the last event and its note, the last spike's sample, the video's end
@@ -1104,15 +1213,18 @@ const DropBuild = (() => {
       program: l.program, volume: inRange(l.volume, 0, 127) ? l.volume : 127, note_ms: Number(l.noteMs), velocity: l.velocity,
       notes: lanePart(l.laneNotes, 0, MAX_LANE_NOTES), octave: lanePart(l.laneOct, OCT_RANGE[0], OCT_RANGE[1]),
       times_s: Array.from(l.t), rows: Array.from(l.rowsOf.subarray(l.i0 - 1)) }));   // event i (from 1) has the rate of the gap before it: rates[i - 1]
-    const events = drumLanes.map((l) => ({ key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), noun: "event",
-      times_s: Array.from(l.t), drum_note: l.drumNote, note_ms: Number(l.noteMs), velocity: l.velocity }));
+    const events = drumLanes.map((l) => ({ key: l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), noun: l.type === "ethogram" ? "change" : "event",
+      times_s: Array.from(l.t), drum_note: l.drumNote, note_ms: Number(l.noteMs), velocity: l.velocity, ...(l.type === "ethogram" ? { color_by: "ethogram_" + l.key } : {}) }));
+    // each ethogram lane is two lanes of the viewer: its strip of colors, and a drum on every change, in the color of the syllable that begins
+    const ethograms = ethogramLanes.map((l) => ({ name: "ethogram_" + l.key, label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), description: l.file || "",
+      bounds: Array.from(l.an.bounds), labels: Array.from(l.an.labels) }));
     // each trace lane is two lanes of the viewer: its line (a trace of traces.json, named trace_<key>) and its notes (a piano-roll lane)
     const traces = traceLanes.map((l) => ({ slot: l.id, version: l.dataVersion, key: l.key, name: "trace_" + l.key,
       label: shortLabel(l.name, `Lane ${lanes.indexOf(l) + 1}`), unit: l.valueName || "", offset: Number(l.offset), per_s: traceSettings(l).perS, silent: traceSettings(l).silent,
       program: Number(l.program), volume: inRange(l.volume, 0, 127) ? l.volume : 127, note_ms: Number(l.noteMs), velocity: l.velocity, low: Number(l.low),
       notes: lanePart(l.laneNotes, 0, MAX_LANE_NOTES), octave: lanePart(l.laneOct, OCT_RANGE[0], OCT_RANGE[1]),
       description: `${l.file || ""}${l.valueName ? `, column ${l.valueName}` : ""}` }));
-    const laneOrder = lanes.filter((l) => l.type !== "spikes").flatMap((l) => (l.type === "pulse" ? ["roll_" + l.key] : l.type === "trace" ? ["trace_" + l.key, "roll_" + l.key] : ["events_" + l.key]));
+    const laneOrder = lanes.filter((l) => l.type !== "spikes").flatMap((l) => (l.type === "pulse" ? ["roll_" + l.key] : l.type === "trace" ? ["trace_" + l.key, "roll_" + l.key] : l.type === "ethogram" ? ["ethogram_" + l.key, "events_" + l.key] : ["events_" + l.key]));
 
     let ticks, rows, n, raster = null, hidden = null, spikesTrackOn = null;
     if (spikesLane) {
@@ -1141,11 +1253,14 @@ const DropBuild = (() => {
         id: l.id, key: l.key, type: l.type, name: l.name, label: labelOf(l, lanes.indexOf(l)), file: l.file, offset: Number(l.offset),
         // a drum lane's drum: the one chosen in Sound settings (a drum sample has a number of 128 and up), else its note; a pulse lane's volume
         sound: l.sound !== false, program: l.program, drumNote: l.drumPick ?? l.drumNote, drumPick: l.drumPick ?? null, volume: l.volume ?? null,
-        events: l.type === "trace" ? l.values.length : l.times.length,
+        events: l.type === "trace" ? l.values.length : l.type === "ethogram" ? l.labels.length : l.times.length,
         notes: l.type === "spikes" ? l.notes : l.kept, firstWithoutGap: l.type === "pulse" ? 1 : 0, beforeZero: l.leftOut || 0, i0: l.i0,
         // a trace lane: its samples (the ones from time 0 on), the notes a second, the trace at the edges of the rows, the ticks that are silent
         ...(l.type === "trace" ? { samples: l.an.n, samplesRead: l.values.length, rate: 1 / l.dt, perS: l.an.perS, valueName: l.valueName || null, low: Number(l.low),
           lo: l.an.lo, hi: l.an.hi, step: l.an.step, silent: traceSettings(l).silent, silentTicks: l.an.silent, ticks: l.an.ticks, resampled: l.resampled || null } : {}),
+        // an ethogram lane: its frames (from time 0 on), the frame rate and where it is from, the different syllables, the frames with none
+        ...(l.type === "ethogram" ? { frames: l.an.n, fps: l.fps, fpsFrom: l.fpsFrom || "typed", shift: Number(l.shift || 0), syllables: l.an.numbers.length, noSyllable: l.an.nNone,
+          first: l.an.bounds[0], last: l.an.last } : {}),
         // a spikes lane: the units shown, how they were sorted and cut, and what was left out
         ...(l.type === "spikes" ? { units: l.an.n, sort: l.an.sortUsed, sortAsked: l.an.sortAsked, clusters: l.an.K, clustersAsked: l.an.clustersAsked,
           clusterSizes: l.an.sizes.slice(), unitsInFile: l.an.nUsed, unitsLeftOut: l.an.nLeft, leftOutIds: l.an.leftOut.slice(0, 20),
@@ -1156,14 +1271,14 @@ const DropBuild = (() => {
     // --- the files: player.json, meta.json and orderings.json are written by ViSoND's Python (standard.session, with
     // webview.py's own pieces); ticks.u32 and rows.u16 are the arrays in hand
     const written = await spec.rules.session(JSON.stringify({
-      title: spec.title || "browser_visond, your data", t_end: tEnd, template: T, video, rolls, events, traces, lane_order: laneOrder, raster, lanes: hidden,
+      title: spec.title || "browser_visond, your data", t_end: tEnd, template: T, video, rolls, events, traces, ethograms, lane_order: laneOrder, raster, lanes: hidden,
       drop: { version: 1, lanes: info.lanes, pulse: pulseInfo && { rows: pulseInfo.rows, lo: pulseInfo.lo, hi: pulseInfo.hi, widened: pulseInfo.widened,
               userLo: pulseInfo.userLo, userHi: pulseInfo.userHi }, spikes: !!spikesLane, unmuted: lanes.filter((l) => l.sound !== false).map((l) => l.key),
               trackOn: spikesTrackOn } }));
     const player = JSON.parse(written.player), meta = JSON.parse(written.meta);
     const files = { "player.json": written.player, "meta.json": written.meta, "ticks.u32": ticks.buffer, "rows.u16": rows.buffer,
                     "orderings.json": written.orderings };
-    if (written.traces) {                      // the trace lanes' lines: traces.json and a float32 file for each (standard.py writes them)
+    if (written.traces) {                      // the trace lanes' lines and the ethograms' strips: traces.json and a file for each (standard.py writes them)
       files["traces.json"] = written.traces;
       for (const [name, a] of Object.entries(written.trace_files)) files[name] = a.buffer.slice(a.byteOffset, a.byteOffset + a.byteLength);
     }
@@ -1171,7 +1286,7 @@ const DropBuild = (() => {
   }
 
   return { FS, DEFAULTS, MAX_PULSE, MAX_LANES, LABEL_MAX, DropError, shortLabel, lowerBound,
-           probeTable, readEvents, readSpikes, readTrace, readNpy, readKilosort, sampleRateOf, TRACE_NOTES_PER_S, TRACE_ROWS, looksLikeTrace, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
+           probeTable, readEvents, readSpikes, readTrace, readNpy, readKilosort, sampleRateOf, TRACE_NOTES_PER_S, TRACE_ROWS, looksLikeTrace, readEthogram, looksLikeEthogram, MAX_SYLLABLES, chooseTimeColumn, chooseSpikeColumns, keptStart, laneEvents,
            hiddenRows, sessionEnd, scaleUp, scaleDown, TIME_LIMIT, buildSession, spikeSettings,
            MAX_CLUSTERS, MAX_RATES, SORTS, MAX_CLUSTER_NOTES, DEFAULT_OCTAVE,
            readNpyArray, readMat, matPick, tableText, isList, listOf, readList, arrayUnit, arrayNote, TIMES_NAME, UNITS_NAME, MAX_TABLE_NUMBERS };

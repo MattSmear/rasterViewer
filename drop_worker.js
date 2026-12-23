@@ -48,9 +48,12 @@ self.onmessage = async (e) => {
       // (a box left empty is None in Python: null would arrive as a value of its own)
       out = plain(standard.pulse_of(python.toPy(m.times), m.rows, m.rateLo ?? undefined, m.rateHi ?? undefined));
       for (const l of out.lanes) if (l.rows) { l.rows = l.rows.slice(); transfer.push(l.rows.buffer); }
+    } else if (m.type === "ethogram") {
+      out = plain(standard.ethogram(m.labels, m.fps, m.offset));
+      if (out.bounds) for (const k of ["bounds", "labels", "changes"]) { out[k] = out[k].slice(); transfer.push(out[k].buffer); }
     } else if (m.type === "session") {
       out = plain(standard.session_json(m.json));
-      if (out.trace_files) for (const k of Object.keys(out.trace_files)) { out.trace_files[k] = out.trace_files[k].slice(); transfer.push(out.trace_files[k].buffer); }   // (the lines' float32 files)
+      if (out.trace_files) for (const k of Object.keys(out.trace_files)) { out.trace_files[k] = out.trace_files[k].slice(); transfer.push(out.trace_files[k].buffer); }   // (the lines' float32 files, the ethograms' strips)
     }
     self.postMessage({ id: m.id, ok: true, out }, transfer);
   } catch (err) {

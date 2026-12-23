@@ -70,6 +70,10 @@ const DropShim = (() => {
     const file = `<i>${esc(l.file || "")}</i>`;
     if (l.type === "drum")
       return `<b>${esc(l.label)}</b> (${file}), a drum lane: one hit of <b>${esc(drumName(l.drumNote))}</b> for each of its ${num(l.events)} events, at the time it happened.${off}${gone}`;
+    if (l.type === "ethogram") {
+      const rate = `${hz(l.fps)} frames a second${l.fpsFrom === "video" ? `, the video's${l.shift ? `, the first at the video's offset (${hz(l.shift)} s)` : ""}` : ""}`;
+      return `<b>${esc(l.label)}</b> (${file}), an ethogram: ${num(l.events)} frames, one number for each (${rate}). The strip shows the behavioral syllable at each moment, one color for each of its ${num(l.syllables)} different numbers, the same in every ethogram lane${l.noSyllable ? `, gray for the ${num(l.noSyllable)} frames with none (a negative number or NaN)` : ""}; point at it to read the number, and when it starts and ends. Under it is one hit of <b>${esc(drumName(l.drumNote))}</b>, the same for all, at each of the ${num(l.notes)} moments the number changes, its mark in the color of the syllable that begins.${off}${l.beforeZero ? ` ${num(l.beforeZero)} frames before time 0 are left out.` : ""}`;
+    }
     if (l.type === "pulse") {
       const p = VISOND.drop.pulse;
       return `<b>${esc(l.label)}</b> (${file}), a pulse interval lane: one note for each event after the first (${num(l.notes)} notes; the first event has no gap before it, so it plays nothing) on <b>${esc(instrumentName(l.program))}</b>. The row, and so the pitch, of an event is 1 over the time since the previous event <b>in this same list</b>, one of ${p.rows} rows in equal steps of the logarithm of that rate, from ${hz(p.lo)} Hz (bottom row, lowest note) to ${hz(p.hi)} Hz (top row). Every pulse lane has the same rows, so a row is one rate whichever lane it is in (and one pitch, in the lanes whose lowest note is the same); a rate outside the range goes in the lowest or the highest row.${p.widened ? " Every gap was the same, so the range was opened to half and twice that rate." : ""}${off}${gone}`;
